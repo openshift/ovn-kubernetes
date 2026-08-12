@@ -60,6 +60,16 @@ var InformingTests = []string{
 	"[Feature:EgressIP][Feature:NetworkSegmentation][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type IPv6 L3 role primary [secondary-host-eip] Using different methods to disable a node or pod availability for egress [Serial][Suite:ovn-kubernetes/conformance/serial]",
 	"[Feature:EgressIP][Feature:NetworkSegmentation][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type IPv6 L3 role primary [secondary-host-eip] should send address advertisements for EgressIP [Serial][Suite:ovn-kubernetes/conformance/serial]",
 	"[Feature:EgressIP][Feature:NetworkSegmentation][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type IPv6 L3 role primary [secondary-host-eip] uses VRF routing table if EIP assigned interface is VRF slave [Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	// OTE metrics tests
+	"[Feature:Metrics][JIRA:Networking][OTP][ovn-kubernetes-ote][sig-network] OVN metrics 45841-Add OVN flow count metric",
+	"[Feature:Metrics][JIRA:Networking][OTP][ovn-kubernetes-ote][sig-network] OVN metrics 47471-Record update to cache versus port binding",
+	"[Feature:Metrics][JIRA:Networking][OTP][ovn-kubernetes-ote][sig-network] OVN metrics 52072-Add mechanism to record duration for k8 kinds",
+	"[Feature:Metrics][JIRA:Networking][OTP][ovn-kubernetes-ote][sig-network] OVN metrics 47524-Metrics for ovn-appctl stopwatch/show command",
+	"[Feature:Metrics][JIRA:Networking][OTP][ovn-kubernetes-ote][sig-network] OVN metrics 45689-Metrics for idling enable/disabled",
+	"[Feature:Metrics][JIRA:Networking][OTP][Serial][ovn-kubernetes-ote][sig-network] OVN metrics 60539-Verify metrics ovs_vswitchd_interfaces_total",
+	"[Feature:Metrics][JIRA:Networking][OTP][Serial][ovn-kubernetes-ote][sig-network] OVN metrics 60704-Verify metrics ovs_vswitchd_interface_up_wait_seconds_total",
+	"[Feature:Metrics][InducesAlert:OVNKubernetesResourceRetryFailure][JIRA:Networking][OTP][Serial][Slow][Timeout:25m][ovn-kubernetes-ote][sig-network] OVN metrics 60708-Verify metrics ovnkube_resource_retry_failures_total",
 }
 
 // BlockingTests lists tests that are considered stable and should block CI jobs
