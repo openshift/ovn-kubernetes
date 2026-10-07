@@ -211,8 +211,12 @@ func (r *labelAppender) generate(name string, node types.TestSpec) {
 		}
 	}
 
-	// Append suite name to test, if it doesn't already have one
-	if !r.excludedTestsFilter.MatchString(newName) && !strings.Contains(newName, "[Suite:") {
+	// Append suite name to test, if it doesn't already have one.
+	// Skip [OTP] specs: the ovn-kubernetes-tests-ext binary assigns their
+	// conformance suite directly from the Serial/Disruptive labels, so letting
+	// the generator add a name-derived suite here would give them two suite
+	// qualifiers and leak serial specs into the parallel lane.
+	if !r.excludedTestsFilter.MatchString(newName) && !strings.Contains(newName, "[Suite:") && !strings.Contains(newName, "[OTP]") {
 		isSerial := strings.Contains(newName, "[Serial]")
 		isConformance := strings.Contains(newName, "[Conformance]")
 		switch {
