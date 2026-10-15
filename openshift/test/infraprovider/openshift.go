@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"time"
 
 	configv1 "github.com/openshift/api/config/v1"
@@ -443,6 +444,22 @@ func findNetworkInterfaceForSubnets(links []linkInfo, v4Subnet, v6Subnet string)
 	return api.NetworkInterface{}, fmt.Errorf("no node network interface found matching subnets v4=%s v6=%s", v4Subnet, v6Subnet)
 }
 
+// nodeCommandRCMarker prefixes the line that carries the exit code of a node
+// command out of the debug pod. `oc debug` reports only that the debug
+// container exited non-zero, so without this the command's own exit code never
+// reaches the caller: a curl that timed out and one that was refused both
+// arrive as "exit status 1". Callers tell those apart, so the code is printed
+// alongside the output and re-raised below.
+const nodeCommandRCMarker = "__ovnk_exit_code="
+
+// nodeCommandScript runs the command passed to it as positional parameters and
+// prints its exit code. "$@" keeps the arguments as they were given: joining
+// them into one string would expose them to word splitting and globbing, and
+// an IPv6 target such as [fd00::1]:80 is a valid glob pattern. The shell itself
+// exits 0 so that `oc debug` stays quiet and the code below is the only thing
+// reporting on the command.
+const nodeCommandScript = `"$@"; printf '\n` + nodeCommandRCMarker + `%d\n' "$?"`
+
 func (o *OpenshiftInfraProvider) ExecK8NodeCommand(nodeName string, cmd []string) (string, error) {
 	if len(cmd) == 0 {
 		return "", fmt.Errorf("insufficient command arguments")
@@ -450,17 +467,43 @@ func (o *OpenshiftInfraProvider) ExecK8NodeCommand(nodeName string, cmd []string
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	cmd = append([]string{"debug", fmt.Sprintf("node/%s", nodeName), "--to-namespace=default",
-		"--", "chroot", "/host"}, cmd...)
-	ocDebugCmd := exec.CommandContext(ctx, "oc", cmd...)
+	args := append([]string{"debug", fmt.Sprintf("node/%s", nodeName), "--to-namespace=default",
+		"--", "chroot", "/host", "sh", "-c", nodeCommandScript, "sh"}, cmd...)
+	ocDebugCmd := exec.CommandContext(ctx, "oc", args...)
 	var stdout, stderr bytes.Buffer
 	ocDebugCmd.Stdout = &stdout
 	ocDebugCmd.Stderr = &stderr
 
-	if err := ocDebugCmd.Run(); err != nil {
-		return "", fmt.Errorf("failed to run command %q on node %s: %v, stdout: %s, stderr: %s", ocDebugCmd.String(), nodeName, err, stdout.String(), stderr.String())
+	runErr := ocDebugCmd.Run()
+	out, rc, ok := splitNodeCommandExitCode(stdout.String())
+	if !ok {
+		// No marker means the command did not run to completion, so there is
+		// no exit code of its own to report.
+		return "", fmt.Errorf("failed to run command %q on node %s: %v, stdout: %s, stderr: %s", ocDebugCmd.String(), nodeName, runErr, stdout.String(), stderr.String())
 	}
-	return stdout.String(), nil
+	if rc != 0 {
+		// Phrased the way the kind provider's exec.ExitError renders it, so
+		// that a caller matching on the exit code sees the same text on either.
+		return out, fmt.Errorf("failed to run command %q on node %s: exit status %d, stdout: %s, stderr: %s", ocDebugCmd.String(), nodeName, rc, out, stderr.String())
+	}
+	return out, nil
+}
+
+// splitNodeCommandExitCode takes the marker that nodeCommandScript appends back
+// out of a node command's output, returning the output as the command wrote it
+// and the exit code the marker carries. ok is false when the marker is absent.
+func splitNodeCommandExitCode(stdout string) (out string, rc int, ok bool) {
+	idx := strings.LastIndex(stdout, nodeCommandRCMarker)
+	if idx < 0 {
+		return stdout, 0, false
+	}
+	rc, err := strconv.Atoi(strings.TrimSpace(stdout[idx+len(nodeCommandRCMarker):]))
+	if err != nil {
+		return stdout, 0, false
+	}
+	// Drop the newline printed in front of the marker, not one of the
+	// command's own.
+	return strings.TrimSuffix(stdout[:idx], "\n"), rc, true
 }
 
 const ErrExternalInfraNotAvailable = "external container infrastructure is not available"
