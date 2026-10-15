@@ -55,8 +55,54 @@ const (
 	EIPSecondaryNetworkTestPrefix = "secondary-host-eip"
 	// nofloodMACBindingDescribe is the Describe text of the upstream no-flood
 	// MAC binding mirroring specs that run against isolated external containers.
-	nofloodMACBindingDescribe = "MAC binding mirroring with ARP/NDP flood disabled"
+	nofloodMACBindingDescribe       = "MAC binding mirroring with ARP/NDP flood disabled"
+	featureLabelNoOverlay           = "Feature:NoOverlay"
+	featureLabelRouteAdvertisements = "Feature:RouteAdvertisements"
+
+	// Upstream labels for the no-overlay specs needing, respectively, an
+	// unencapsulated default network and a cluster internal BGP fabric.
+	featureLabelNoOverlayDefaultNetwork = "Feature:NoOverlayDefaultNetwork"
+	featureLabelNoOverlayManagedRouting = "Feature:NoOverlayManagedRouting"
+
+	// defaultNetworkNoOverlaySuite matches the same specs by Describe text, for
+	// as long as this tree predates the labels. Drop it once they land here.
+	defaultNetworkNoOverlaySuite = "No-Overlay: Default network is enabled with no-overlay"
 )
+
+// Name fragments identifying specs that exercise no-overlay with managed
+// routing, where ovn-kubernetes owns the BGP configuration. They need the
+// cluster internal BGP fabric to be configured, see HasManagedBGP.
+//
+// featureLabelNoOverlayManagedRouting does not replace these: upstream nests
+// these specs in the default network Describe, so they inherit its labels and
+// carry none of their own.
+//
+// The leading space matters: without it "unmanaged routing", used by the specs
+// that bring their own RouteAdvertisements, would match too.
+var managedRoutingNameFragments = []string{
+	" managed routing",
+	" managed mode routing",
+}
+
+// isDefaultNetworkNoOverlaySpec reports whether the spec needs the cluster
+// default network itself to be unencapsulated.
+func isDefaultNetworkNoOverlaySpec(spec *extensiontests.ExtensionTestSpec) bool {
+	return spec.Labels.Has(featureLabelNoOverlayDefaultNetwork) ||
+		strings.Contains(spec.Name, defaultNetworkNoOverlaySuite)
+}
+
+// requiresManagedBGP reports whether the spec exercises managed routing.
+func requiresManagedBGP(spec *extensiontests.ExtensionTestSpec) bool {
+	if spec.Labels.Has(featureLabelNoOverlayManagedRouting) {
+		return true
+	}
+	for _, fragment := range managedRoutingNameFragments {
+		if strings.Contains(spec.Name, fragment) {
+			return true
+		}
+	}
+	return false
+}
 
 // shouldIncludeTest determines if a test should be included based on cluster capabilities
 // and test labels. When ocpInfra is nil (no cluster access), all tests are included.
@@ -76,8 +122,9 @@ func shouldIncludeTest(spec *extensiontests.ExtensionTestSpec) bool {
 	}
 
 	// EVPN tests: only include if EVPN is enabled in the cluster
+	isEVPN := spec.Labels.Has(featureLabelEVPN)
 	evpnEnabled := ocpInfra.CheckForEVPN()
-	if !evpnEnabled && spec.Labels.Has(featureLabelEVPN) {
+	if !evpnEnabled && isEVPN {
 		return false
 	}
 
@@ -118,6 +165,32 @@ func shouldIncludeTest(spec *extensiontests.ExtensionTestSpec) bool {
 		(spec.Labels.Has(featureLabelNetworkSegmentation) || strings.Contains(spec.Name, "Primary UDN") ||
 			strings.Contains(spec.Name, "disabling egress nodes with egress-assignable label")) {
 		return false
+	}
+
+	// BGP tests: only include if the cluster advertises routes through FRR and
+	// an external FRR router is reachable to inspect those routes with. EVPN
+	// specs are left to the stricter EVPN check above, so that this does not
+	// become a second way for the blocking EVPN suite to disappear.
+	if !isEVPN && spec.Labels.Has(featureLabelRouteAdvertisements) && !ocpInfra.CheckForRouteAdvertisements() {
+		return false
+	}
+
+	// No-overlay tests: only include if the cluster can run networks
+	// unencapsulated. Specs covering the cluster default network additionally
+	// require that network to have been installed with transport=NoOverlay.
+	if spec.Labels.Has(featureLabelNoOverlay) {
+		if !ocpInfra.CheckForNoOverlay() {
+			return false
+		}
+		if isDefaultNetworkNoOverlaySpec(spec) && !ocpInfra.IsDefaultNetworkNoOverlay() {
+			return false
+		}
+		// Managed routing has ovn-kubernetes create the RouteAdvertisements and
+		// the FRRConfiguration itself, which it only does once the cluster
+		// internal BGP fabric is configured.
+		if requiresManagedBGP(spec) && !ocpInfra.HasManagedBGP() {
+			return false
+		}
 	}
 
 	// FUP: not having to detect the environment, and just be able to
