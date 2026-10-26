@@ -777,7 +777,7 @@ jobs:
           # parallel kv-live-migration lane skips. Keep the full Describe name
           # as the focus so this lane does not repeat the non-Serial KubeVirt
           # migration specs already covered above.
-          make -C test control-plane WHAT="Kubevirt Virtual Machines: advertised flows survive CUDN, RA, and VM recreation"
+          make -C test control-plane WHAT="Kubevirt Virtual Machines: advertised Layer2 CUDN startup"
         elif [[ "${{ matrix.target }}" == network-segmentation* ]]; then
           make -C test control-plane WHAT="Network Segmentation"
           make -C test control-plane WHAT="ClusterNetworkConnect"

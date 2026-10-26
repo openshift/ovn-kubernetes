@@ -31,6 +31,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/feature"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
 	infraapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/engine/testcontext"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -49,6 +50,9 @@ var _ = ginkgo.Describe("BGP: advertised Layer2 CUDN creation race", feature.Rou
 	// Each repetition starts a fresh network controller. Retrying a failed
 	// request against an already running controller cannot exercise startup.
 	ginkgo.It("passes external traffic through each advertising node", ginkgo.MustPassRepeatedly(10), ginkgo.SpecTimeout(10*time.Minute), func(ctx ginkgo.SpecContext) {
+		if isDynamicUDNEnabled() {
+			ginkgo.Skip("requires the Layer2 network to be rendered on every node")
+		}
 		nodes, err := e2enode.GetBoundedReadySchedulableNodes(ctx, f.ClientSet, 3)
 		framework.ExpectNoError(err, "list schedulable nodes")
 		if len(nodes.Items) < 3 {
@@ -79,9 +83,9 @@ var _ = ginkgo.Describe("BGP: advertised Layer2 CUDN creation race", feature.Rou
 		createStartupLayer2CUDN(ctx, f, ns.Name, subnets)
 
 		ginkgo.By("waiting for network creation and advertisement acceptance")
-		gomega.Eventually(ctx, clusterUserDefinedNetworkReadyFunc(ctx, f.DynamicClient, ns.Name), 2*time.Minute, time.Second).
+		gomega.Eventually(ctx, clusterUserDefinedNetworkReadyFunc(f.DynamicClient, ns.Name), 2*time.Minute, time.Second).
 			Should(gomega.Succeed(), "wait for CUDN %s to become ready", ns.Name)
-		gomega.Eventually(ctx, routeAdvertisementsReadyFunc(ctx, *raClient, ns.Name), 2*time.Minute, time.Second).
+		gomega.Eventually(ctx, routeAdvertisementsReadyFunc(*raClient, ns.Name), 2*time.Minute, time.Second).
 			Should(gomega.Succeed(), "wait for RouteAdvertisements %s to be accepted", ns.Name)
 
 		ginkgo.By("creating a headless Service and one pod per node")
@@ -109,15 +113,17 @@ var _ = ginkgo.Describe("BGP: advertised Layer2 CUDN creation race", feature.Rou
 		}, ginkgo.NodeTimeout(2*time.Minute))
 
 		pods := make([]*corev1.Pod, 0, len(nodes.Items))
+		nodeNames := make([]string, 0, len(nodes.Items))
 		for i, node := range nodes.Items {
+			nodeNames = append(nodeNames, node.Name)
 			pod := newAgnhostPodOnNode(fmt.Sprintf("bgp-race-%d", i), node.Name, labels, getAgnHostHTTPPortBindFullCMD(8080)...)
 			pods = append(pods, e2epod.NewPodClient(f).CreateSync(ctx, pod))
 		}
 
 		ginkgo.By("checking BGP paths and probing traffic through every advertising node")
-		external := infraapi.ExternalContainer{Name: bgpExternalServerContainerName}
+		external := infraapi.ExternalContainer{Name: serverContainerName}
 		serverIPs := getBGPServerContainerIPs(f)
-		registerAdvertisedLayer2Diagnostics(f, nodes.Items, subnets)
+		registerAdvertisedLayer2Diagnostics(f, nodeNames, subnets)
 		for family, subnet := range subnets {
 			serverIP := getFirstIPStringOfFamily(family, serverIPs)
 			gomega.Expect(serverIP).NotTo(gomega.BeEmpty(), "the external BGP fixture needs a %s address", family)
@@ -142,29 +148,7 @@ var _ = ginkgo.Describe("BGP: advertised Layer2 CUDN creation race", feature.Rou
 		}
 
 		ginkgo.By("checking each node's bridge flows and SNAT rules on both routers")
-		bridge := deploymentconfig.Get().ExternalBridgeName()
-		localGateway := IsGatewayModeLocal(f.ClientSet)
-		gomega.Eventually(ctx, func(ctx context.Context) []string {
-			nodePods, err := uplinkOVSPodsByNode(ctx, f)
-			if err != nil {
-				return []string{fmt.Sprintf("list ovnkube-node pods: %v", err)}
-			}
-			var failures []string
-			for _, node := range nodes.Items {
-				pod, found := nodePods[node.Name]
-				if !found {
-					failures = append(failures, "no ovnkube-node pod on "+node.Name)
-					continue
-				}
-				if err := checkAdvertisedLayer2Flows(f, pod, bridge, subnets, localGateway); err != nil {
-					failures = append(failures, fmt.Sprintf("%s/%s: %v", node.Name, bridge, err))
-				}
-				if err := checkAdvertisedLayer2SNATs(f, pod, subnets); err != nil {
-					failures = append(failures, fmt.Sprintf("%s: %v", node.Name, err))
-				}
-			}
-			return failures
-		}, time.Minute, 2*time.Second).Should(gomega.BeEmpty(), "check advertised flows and SNATs on all three nodes")
+		waitForAdvertisedLayer2Forwarding(ctx, f, nodeNames, subnets, true)
 	})
 })
 
@@ -175,7 +159,8 @@ func reserveAdvertisedLayer2Subnets(ctx context.Context, f *framework.Framework)
 	framework.ExpectNoError(err, "create RouteAdvertisements client for cleanup")
 	frr, err := frrclient.NewForConfig(f.ClientConfig())
 	framework.ExpectNoError(err, "create FRRConfiguration client for cleanup")
-	allocation, release, err := allocators.ReserveBGP(ctx, f)
+	allocationContext := &testcontext.TestContext{}
+	allocation, err := allocators.AllocateBGP(f, allocationContext)
 	framework.ExpectNoError(err, "reserve BGP test subnets")
 	// Keep the reservation until pods/VMs, the network, and its generated
 	// advertisements are gone. A parallel spec can reuse the subnet on release.
@@ -200,7 +185,7 @@ func reserveAdvertisedLayer2Subnets(ctx context.Context, f *framework.Framework)
 			g.Expect(err).NotTo(gomega.HaveOccurred(), "list generated FRR configurations for %s", name)
 			g.Expect(exports.Items).To(gomega.BeEmpty(), "wait for %s's generated FRR configurations to disappear", name)
 		}, 2*time.Minute, time.Second).Should(gomega.Succeed())
-		framework.ExpectNoError(release(ctx), "release BGP test subnets for %s", name)
+		framework.ExpectNoError(allocationContext.CleanUp(), "release BGP test subnets for %s", name)
 	}, ginkgo.NodeTimeout(3*time.Minute))
 
 	subnets := make(map[utilnet.IPFamily]string, 2)
@@ -370,6 +355,35 @@ func familyIPFlag(family utilnet.IPFamily) string {
 	return "-4"
 }
 
+func waitForAdvertisedLayer2Forwarding(ctx context.Context, f *framework.Framework, nodeNames []string, subnets map[utilnet.IPFamily]string, checkSNAT bool) {
+	ginkgo.GinkgoHelper()
+	bridge := deploymentconfig.Get().ExternalBridgeName()
+	localGateway := IsGatewayModeLocal(f.ClientSet)
+	gomega.Eventually(ctx, func() []string {
+		nodePods, err := uplinkOVSPodsByNode(f)
+		if err != nil {
+			return []string{fmt.Sprintf("list ovnkube-node pods: %v", err)}
+		}
+		var failures []string
+		for _, node := range nodeNames {
+			pod, found := nodePods[node]
+			if !found {
+				failures = append(failures, "no ovnkube-node pod on "+node)
+				continue
+			}
+			if err := checkAdvertisedLayer2Flows(f, pod, bridge, subnets, localGateway); err != nil {
+				failures = append(failures, fmt.Sprintf("%s/%s: %v", node, bridge, err))
+			}
+			if checkSNAT {
+				if err := checkAdvertisedLayer2SNATs(f, pod, subnets); err != nil {
+					failures = append(failures, fmt.Sprintf("%s: %v", node, err))
+				}
+			}
+		}
+		return failures
+	}, time.Minute, 2*time.Second).Should(gomega.BeEmpty(), "verify advertised Layer2 forwarding on %v", nodeNames)
+}
+
 // Check the installed ports as well as the subnet. A rule for a different
 // network or the priority 103 drop rule must not satisfy the check.
 func checkAdvertisedLayer2Flows(f *framework.Framework, pod corev1.Pod, bridge string, subnets map[utilnet.IPFamily]string, localGateway bool) error {
@@ -507,31 +521,31 @@ func checkAdvertisedLayer2SNATs(f *framework.Framework, pod corev1.Pod, subnets 
 	return errors.Join(failures...)
 }
 
-func registerAdvertisedLayer2Diagnostics(f *framework.Framework, nodes []corev1.Node, subnets map[utilnet.IPFamily]string) {
+func registerAdvertisedLayer2Diagnostics(f *framework.Framework, nodeNames []string, subnets map[utilnet.IPFamily]string) {
 	ginkgo.GinkgoHelper()
-	ginkgo.DeferCleanup(func(ctx context.Context) {
+	ginkgo.DeferCleanup(func() {
 		if !ginkgo.CurrentSpecReport().Failed() {
 			return
 		}
 		bridge := deploymentconfig.Get().ExternalBridgeName()
-		pods, err := uplinkOVSPodsByNode(ctx, f)
+		pods, err := uplinkOVSPodsByNode(f)
 		if err != nil {
 			framework.Logf("find ovnkube-node pods for diagnostics: %v", err)
 			return
 		}
-		for _, node := range nodes {
-			pod, ok := pods[node.Name]
+		for _, node := range nodeNames {
+			pod, ok := pods[node]
 			if !ok {
-				framework.Logf("no ovnkube-node pod found for diagnostics on %s", node.Name)
+				framework.Logf("no ovnkube-node pod found for diagnostics on %s", node)
 				continue
 			}
 			if err := checkAdvertisedLayer2SNATs(f, pod, subnets); err != nil {
-				framework.Logf("SNAT check on %s: %v", node.Name, err)
+				framework.Logf("SNAT check on %s: %v", node, err)
 			}
 			out, stderr, err := ExecCommandInContainerWithFullOutput(f, pod.Namespace, pod.Name, "ovnkube-controller",
 				"timeout", "5", "ovs-ofctl", "dump-flows", bridge)
 			if err != nil {
-				framework.Logf("dump OpenFlow on %s/%s: %v (%s)", node.Name, bridge, err, stderr)
+				framework.Logf("dump OpenFlow on %s/%s: %v (%s)", node, bridge, err, stderr)
 				continue
 			}
 			for _, subnet := range subnets {
@@ -541,7 +555,7 @@ func registerAdvertisedLayer2Diagnostics(f *framework.Framework, nodes []corev1.
 						matches = append(matches, flow)
 					}
 				}
-				framework.Logf("OpenFlow on %s/%s for %s: %v", node.Name, bridge, subnet, matches)
+				framework.Logf("OpenFlow on %s/%s for %s: %v", node, bridge, subnet, matches)
 			}
 		}
 	}, ginkgo.NodeTimeout(time.Minute))
