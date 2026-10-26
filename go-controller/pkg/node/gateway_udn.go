@@ -1254,12 +1254,9 @@ func (udng *UserDefinedNetworkGateway) doReconcile() error {
 	udng.updateAdvertisementStatus()
 
 	if config.IsModeDPU() || config.IsModeFull() {
-		// update bridge configuration
-		netConfig := udng.openflowManager.getNetworkConfig(udng.NetInfo)
-		if netConfig == nil {
+		if udng.openflowManager.getNetworkConfig(udng.NetInfo) == nil {
 			return fmt.Errorf("missing bridge configuration for network %s", udng.GetNetworkName())
 		}
-		netConfig.Advertised.Store(udng.isNetworkAdvertised)
 	}
 
 	if config.IsModeDPU() && udng.Uplink() != "" {

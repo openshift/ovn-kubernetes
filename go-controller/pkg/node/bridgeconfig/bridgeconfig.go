@@ -48,7 +48,7 @@ type BridgeUDNConfiguration struct {
 	OutboundSNAT string
 	// UplinkName is the name of the uplink associated with the UDN configuration
 	UplinkName string
-	// Re-derive Advertised from live NetInfo on every flow rebuild.
+	// Read live advertisement state at the start of each flow rebuild.
 	netInfo util.NetInfo
 }
 
@@ -571,16 +571,23 @@ func (b *BridgeConfiguration) HasNetworkConfigs() bool {
 	return len(b.netConfig) > 0
 }
 
-// patchedNetConfigs refreshes each network's Advertised flag from live NetInfo.
+// refreshAdvertisementState snapshots each UDN's advertisement before a flow
+// rebuild. The default network is updated by its gateway.
+// Caller holds b.mutex.
+func (b *BridgeConfiguration) refreshAdvertisementState() {
+	for _, netConfig := range b.netConfig {
+		if !netConfig.IsDefaultNetwork() && netConfig.netInfo != nil {
+			netConfig.Advertised.Store(util.IsPodNetworkAdvertisedAtNode(netConfig.netInfo, b.nodeName))
+		}
+	}
+}
+
 // Caller holds b.mutex.
 func (b *BridgeConfiguration) patchedNetConfigs() []*BridgeUDNConfiguration {
 	result := make([]*BridgeUDNConfiguration, 0, len(b.netConfig))
 	for _, netConfig := range b.netConfig {
 		if netConfig.OfPortPatch == "" {
 			continue
-		}
-		if !netConfig.IsDefaultNetwork() && netConfig.netInfo != nil {
-			netConfig.Advertised.Store(util.IsPodNetworkAdvertisedAtNode(netConfig.netInfo, b.nodeName))
 		}
 		result = append(result, netConfig)
 	}
