@@ -11,6 +11,7 @@ import (
 
 // fakeRunner records the command and args passed to Run.
 type fakeRunner struct {
+	output      string
 	lastCommand string
 	lastArgs    []string
 }
@@ -18,7 +19,7 @@ type fakeRunner struct {
 func (f *fakeRunner) Run(command string, args ...string) (string, error) {
 	f.lastCommand = command
 	f.lastArgs = args
-	return "", nil
+	return f.output, nil
 }
 
 func TestExtractDevFromRouteJSON(t *testing.T) {
