@@ -718,8 +718,13 @@ func (oc *Layer3UserDefinedNetworkController) addUpdateLocalNodeEvent(node *core
 	}
 
 	klog.Infof("Adding or Updating local node %q for network %q", node.Name, oc.GetNetworkName())
+
+	// Read advertisement state once so that all SNATs and isolation configured
+	// in this pass agree with each other.
+	isUDNAdvertised := util.IsPodNetworkAdvertisedAtNode(oc, node.Name)
+
 	if nSyncs.syncNode {
-		if hostSubnets, err = oc.addNode(node); err != nil {
+		if hostSubnets, err = oc.addNode(node, isUDNAdvertised); err != nil {
 			oc.addNodeFailed.Store(node.Name, true)
 			oc.nodeClusterRouterPortFailed.Store(node.Name, true)
 			oc.mgmtPortFailed.Store(node.Name, true)
@@ -771,7 +776,7 @@ func (oc *Layer3UserDefinedNetworkController) addUpdateLocalNodeEvent(node *core
 			gwManager := oc.gatewayManagerForNode(node.Name)
 			oc.gatewayManagers.Store(node.Name, gwManager)
 
-			gwConfig, err := oc.nodeGatewayConfig(node)
+			gwConfig, err := oc.nodeGatewayConfig(node, isUDNAdvertised)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("failed to generate node GW configuration: %v", err))
 				oc.gatewaysFailed.Store(node.Name, true)
@@ -890,7 +895,7 @@ func (oc *Layer3UserDefinedNetworkController) addOrUpdateUDNNodeSubnetEgressSNAT
 	return nil
 }
 
-func (oc *Layer3UserDefinedNetworkController) addNode(node *corev1.Node) ([]*net.IPNet, error) {
+func (oc *Layer3UserDefinedNetworkController) addNode(node *corev1.Node, isUDNAdvertised bool) ([]*net.IPNet, error) {
 	// Node subnet for the layer3 UDN is allocated by cluster manager.
 	// Make sure that the node is allocated with the subnet before proceeding
 	// to create OVN Northbound resources.
@@ -904,7 +909,6 @@ func (oc *Layer3UserDefinedNetworkController) addNode(node *corev1.Node) ([]*net
 		return nil, err
 	}
 	if util.IsNetworkSegmentationSupportEnabled() && oc.IsPrimaryNetwork() {
-		isUDNAdvertised := util.IsPodNetworkAdvertisedAtNode(oc, node.Name)
 		if err := oc.addOrUpdateUDNNodeSubnetEgressSNAT(hostSubnets, node, isUDNAdvertised); err != nil {
 			return nil, err
 		}
@@ -1017,7 +1021,7 @@ func (oc *Layer3UserDefinedNetworkController) gatherJoinSwitchIPs() error {
 	return nil
 }
 
-func (oc *Layer3UserDefinedNetworkController) nodeGatewayConfig(node *corev1.Node) (*GatewayConfig, error) {
+func (oc *Layer3UserDefinedNetworkController) nodeGatewayConfig(node *corev1.Node, isPodNetworkAdvertised bool) (*GatewayConfig, error) {
 	l3GatewayConfig, err := util.ParseNodeL3GatewayAnnotation(node)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get node %s network %s L3 gateway config: %v", node.Name, oc.GetNetworkName(), err)
@@ -1076,6 +1080,7 @@ func (oc *Layer3UserDefinedNetworkController) nodeGatewayConfig(node *corev1.Nod
 		hostAddrs:                  hostAddrs,
 		externalIPs:                externalIPs,
 		ovnClusterLRPToJoinIfAddrs: oc.ovnClusterLRPToJoinIfAddrs,
+		isPodNetworkAdvertised:     isPodNetworkAdvertised,
 	}, nil
 }
 
