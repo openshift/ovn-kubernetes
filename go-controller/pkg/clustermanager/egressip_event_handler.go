@@ -119,13 +119,14 @@ func (h *egressIPClusterControllerEventHandler) UpdateResource(ctx context.Conte
 		newNodeLabels := labels.Set(newNode.GetLabels())
 		labelsChanged := !reflect.DeepEqual(oldNodeLabels, newNodeLabels)
 		isHostCIDRsAltered := util.NodeHostCIDRsAnnotationChanged(oldNode, newNode)
+		isEgressIPHostCIDRsAltered := util.NodeEgressIPHostCIDRsAnnotationChanged(oldNode, newNode)
 		isCloudEgressIPConfigAltered := util.CloudEgressIPConfigAnnotationChanged(oldNode, newNode)
 		readinessChanged := h.eIPC.isEgressNodeReady(oldNode) != h.eIPC.isEgressNodeReady(newNode)
-		if !labelsChanged && !readinessChanged && !isHostCIDRsAltered && !isCloudEgressIPConfigAltered && !inRetryCache {
+		if !labelsChanged && !readinessChanged && !isHostCIDRsAltered && !isEgressIPHostCIDRsAltered && !isCloudEgressIPConfigAltered && !inRetryCache {
 			return nil
 		}
-		klog.V(5).Infof("Node %s egress-relevant update: labels=%t readiness=%t hostCIDRs=%t cloudConfig=%t",
-			newNode.Name, labelsChanged, readinessChanged, isHostCIDRsAltered, isCloudEgressIPConfigAltered)
+		klog.V(5).Infof("Node %s egress-relevant update: labels=%t readiness=%t hostCIDRs=%t egressIPHostCIDRs=%t cloudConfig=%t",
+			newNode.Name, labelsChanged, readinessChanged, isHostCIDRsAltered, isEgressIPHostCIDRsAltered, isCloudEgressIPConfigAltered)
 
 		// Update allocator cache (labels, mgmtIPs, egressIPConfig).
 		if err := h.eIPC.initEgressIPAllocator(newNode); err != nil {
@@ -187,7 +188,7 @@ func (h *egressIPClusterControllerEventHandler) UpdateResource(ctx context.Conte
 			klog.V(5).Infof("Node: %s matches an EgressIP selector but is not ready/reachable, skipping assignment", newNode.Name)
 		}
 
-		if isHostCIDRsAltered {
+		if isHostCIDRsAltered || isEgressIPHostCIDRsAltered {
 			// We only need to consider EIPs that are assigned to networks that aren't managed by OVN.
 			if err := h.eIPC.reconcileSecondaryHostNetworkEIPs(ctx, newNode); err != nil {
 				return fmt.Errorf("failed to reconsider egress IPs that are secondary host networks: %v", err)
