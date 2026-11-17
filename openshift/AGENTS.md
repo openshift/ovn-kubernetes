@@ -17,12 +17,17 @@ openshift/
     ovn-kubernetes-tests-ext/   # Main OTE binary -- test registration, filtering, labels, suites
     annotate/                   # Generates zz_generated.annotations.go (appended labels/suites)
     list-test-names/            # Prints all test names (used by validate-test-lists.sh)
+  pkg/
+    ote/
+      utils/                    # Shared helpers for OpenShift-specific migrated tests (oc wrappers, OVN NB checks, machinesets)
+      testdata/                 # Embedded (go:embed) fixture templates for migrated tests
   test/
     tests.go                    # Hand-maintained lists: InformingTests, BlockingTests
     annotate/                   # Annotation generator logic and label rules (rules.go)
     generated/                  # zz_generated.annotations.go (auto-generated, do not edit)
     infraprovider/              # OpenShift infra provider (baremetal, cloud, base)
     deploymentconfig/           # OpenShift deployment config (images, node subnets, interface)
+    ote/                        # OpenShift-specific migrated e2e specs (e.g. SDN services)
     namespace.go                # Namespace helpers
     e2e_test.go                 # go:generate directive for annotations
   hack/
