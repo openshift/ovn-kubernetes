@@ -1,6 +1,6 @@
 module github.com/ovn-org/ovn-kubernetes/test/e2e
 
-go 1.21
+go 1.23.0
 
 replace (
 	k8s.io/api => k8s.io/api v0.29.2
