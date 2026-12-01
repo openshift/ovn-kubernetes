@@ -4,20 +4,29 @@
 package infraprovider
 
 import (
+	"errors"
+	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/engine/container"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/engine/testcontext"
 )
 
 // fakeRunner records the command and args passed to Run.
 type fakeRunner struct {
 	lastCommand string
 	lastArgs    []string
+	runFn       func(command string, args ...string) (string, error)
 }
 
 func (f *fakeRunner) Run(command string, args ...string) (string, error) {
 	f.lastCommand = command
 	f.lastArgs = args
+	if f.runFn != nil {
+		return f.runFn(command, args...)
+	}
 	return "", nil
 }
 
@@ -291,5 +300,146 @@ func TestInfrastructureNetworkExclusions(t *testing.T) {
 				t.Errorf("IPv6 set should contain %q, got %v", tt.wantV6Contains, ipv6.UnsortedList())
 			}
 		})
+	}
+}
+
+func TestHostNetworkedContainerCleanup(t *testing.T) {
+	primaryNetwork, err := buildMachineNetwork("host", &api.NetworkInterface{IPv4Prefix: "192.0.2.0/24"})
+	if err != nil {
+		t.Fatalf("failed to build primary network: %v", err)
+	}
+	secondaryNetwork, err := buildMachineNetwork(bmSecondaryNetworkName, &api.NetworkInterface{IPv4Prefix: "198.51.100.0/24"})
+	if err != nil {
+		t.Fatalf("failed to build secondary network: %v", err)
+	}
+
+	for _, tt := range []struct {
+		name           string
+		extPort        uint16
+		deleteErr      error
+		secondary      bool
+		wantCached     bool
+		wantEvents     []string
+		wantCleanupErr bool
+	}{
+		{name: "port-bearing container is deleted before release", extPort: 12000, wantEvents: []string{"delete", "release"}},
+		{name: "bare-metal secondary listener is deleted before release", extPort: 12000, secondary: true, wantEvents: []string{"delete", "release"}},
+		{name: "failed deletion retains the port", extPort: 12000, deleteErr: errors.New("delete failed"), wantCached: true, wantEvents: []string{"delete"}, wantCleanupErr: true},
+		{name: "container without a port remains cached", wantCached: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var events []string
+			containerName := "external-client"
+			if tt.extPort != 0 {
+				containerName += "-12000"
+			}
+			externalContainer := api.ExternalContainer{
+				Name:    containerName,
+				Network: primaryNetwork,
+				ExtPort: tt.extPort,
+			}
+			if tt.secondary {
+				externalContainer.Network = secondaryNetwork
+			}
+			testContext := &testcontext.TestContext{}
+			runner := &fakeRunner{runFn: func(command string, args ...string) (string, error) {
+				events = append(events, "delete")
+				return "", tt.deleteErr
+			}}
+			engine := container.NewEngine(containerRuntime, runner)
+			base := &baseInfra{
+				engine:             engine,
+				primaryNetworkName: primaryNetwork.Name(),
+				externalContainers: map[string]api.ExternalContainer{externalContainer.Name: externalContainer},
+			}
+			baseProvider := &baseContextProvider{
+				parent:  base,
+				engine:  engine.WithTestContext(testContext),
+				cleanup: testContext,
+			}
+			var provider api.ExternalContainerContextProvider = baseProvider
+			if tt.secondary {
+				provider = &baremetalContextProvider{base: baseProvider, bm: &baremetalInfra{
+					base: base, secondaryNetwork: secondaryNetwork, secondaryHostNetInfo: &api.NetworkInterface{IPv4: "198.51.100.10"},
+				}}
+			}
+			if tt.extPort != 0 {
+				testContext.AddExternalContainerPortCleanUpFn(tt.extPort, func() error {
+					events = append(events, "release")
+					return nil
+				})
+			}
+
+			if _, err := provider.CreateExternalContainer(externalContainer); err != nil {
+				t.Fatalf("CreateExternalContainer() error = %v", err)
+			}
+			if err := testContext.CleanUp(); (err != nil) != tt.wantCleanupErr {
+				t.Fatalf("CleanUp() error = %v, want error = %v", err, tt.wantCleanupErr)
+			}
+			_, cached := base.externalContainers[externalContainer.Name]
+			if cached != tt.wantCached {
+				t.Fatalf("cached after cleanup = %v, want %v", cached, tt.wantCached)
+			}
+			if !reflect.DeepEqual(events, tt.wantEvents) {
+				t.Fatalf("cleanup events = %v, want %v", events, tt.wantEvents)
+			}
+		})
+	}
+}
+
+func TestHostNetworkedContainerPortIdentity(t *testing.T) {
+	primaryNetwork, err := buildMachineNetwork("host", &api.NetworkInterface{IPv4Prefix: "192.0.2.0/24"})
+	if err != nil {
+		t.Fatalf("failed to build primary network: %v", err)
+	}
+
+	runner := &fakeRunner{runFn: func(command string, args ...string) (string, error) {
+		if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
+			return "", errors.New("container not found")
+		}
+		return "", nil
+	}}
+	engine := container.NewEngine(containerRuntime, runner)
+	base := &baseInfra{
+		engine:             engine,
+		runner:             runner,
+		hostNetworkInfo:    &api.NetworkInterface{IPv4: "192.0.2.10"},
+		primaryNetworkName: primaryNetwork.Name(),
+		externalContainers: map[string]api.ExternalContainer{
+			"external-client": {Name: "external-client", ExtPort: 11999},
+		},
+	}
+
+	var contexts []*testcontext.TestContext
+	for _, port := range []uint16{12000, 12001} {
+		ctx := &testcontext.TestContext{}
+		contexts = append(contexts, ctx)
+		provider := &baseContextProvider{parent: base, engine: engine.WithTestContext(ctx), cleanup: ctx}
+		created, err := provider.CreateExternalContainer(api.ExternalContainer{
+			Name: "external-client", Image: "agnhost", Network: primaryNetwork, ExtPort: port,
+		})
+		if err != nil {
+			t.Fatalf("CreateExternalContainer() for port %d error = %v", port, err)
+		}
+		wantName := fmt.Sprintf("external-client-%d", port)
+		if created.Name != wantName || created.ExtPort != port {
+			t.Fatalf("created container = (%q, %d), want (%q, %d)", created.Name, created.ExtPort, wantName, port)
+		}
+	}
+
+	if len(base.externalContainers) != 3 {
+		t.Fatalf("cached containers = %v, want stale container plus two port-specific containers", base.externalContainers)
+	}
+	if err := contexts[0].CleanUp(); err != nil {
+		t.Fatalf("first context cleanup error = %v", err)
+	}
+	if _, ok := base.externalContainers["external-client-12001"]; !ok {
+		t.Fatal("first context cleanup removed the second context's container")
+	}
+	if err := contexts[1].CleanUp(); err != nil {
+		t.Fatalf("second context cleanup error = %v", err)
+	}
+	if len(base.externalContainers) != 1 {
+		t.Fatalf("cached containers after cleanup = %v, want only the stale container", base.externalContainers)
 	}
 }
