@@ -110,6 +110,14 @@ func shouldIncludeTest(spec *extensiontests.ExtensionTestSpec) bool {
 	if strings.Contains(spec.Name, nofloodMACBindingDescribe) && ocpInfra.IsCloudPlatform() {
 		return false
 	}
+	// These specs require external container infrastructure and routable worker
+	// NodePorts or secondary host IPs.
+	if !ocpInfra.HasExternalContainerInfra() || ocpInfra.IsCloudPlatform() {
+		if strings.Contains(spec.Name, "should listen on each host addresses") ||
+			strings.Contains(spec.Name, "should handle IP fragments") {
+			return false
+		}
+	}
 	// On GCP, nodes have a /32 primary interface address
 	// (k8s.ovn.org/node-primary-ifaddr: {"ipv4":"10.0.128.x/32"}), so
 	// isOVNNetworkIP returns false for any EgressIP because no IP other
