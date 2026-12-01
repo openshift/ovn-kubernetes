@@ -23,28 +23,24 @@ runs the same set of test scenarios.
 | EIP reassignment on label updates            | Y    | Y    | Y     | [1]  |
 | EIP logic with multiple EgressIP objects     | Y    | Y    | Y     | [1]  |
 | SNAT for stateful-sets                       | Y    | Y    | Y     | [1]  |
-| SNAT against host-networked pods             | Y    | [2]  | [2]   | [2]  |
-| Disable egress nodes (egress-assignable)     | Y    | Y    | Y     | [3]  |
+| SNAT against host-networked pods             | Y    | Y    | Y     | [1]  |
+| Disable egress nodes (egress-assignable)     | Y    | Y    | Y     | [2]  |
 | Multiple NS sharing role primary             | Y    | Y    | Y     | [1]  |
-| Multiple NS, different primary (L2 UDN)      | Y    | Y    | Y     | [3]  |
-| Multiple NS, different primary (L3 UDN)      | Y    | Y    | Y     | [3]  |
+| Multiple NS, different primary (L2 UDN)      | Y    | Y    | Y     | [2]  |
+| Multiple NS, different primary (L3 UDN)      | Y    | Y    | Y     | [2]  |
 +----------------------------------------------+------+------+-------+------+
 ```
 
 **Footnotes**:
 
 - **[1]** Skipped for UDN network types only (has `Feature:NetworkSegmentation`
-  label). Cluster Default variants run on GCP. Same `/32` root cause as [3].
-- **[2]** Skipped on all cloud platforms. Host-networked pod tests require
-  opening ports 30000-32767 on cluster nodes, not configured on bastion-based
-  platforms. Can be enabled once NodePort range firewall rules are added to
-  cloud platform cluster nodes.
-- **[3]** Skipped on GCP for ALL network types. On GCP, nodes have `/32` primary
+  label). Cluster Default variants run on GCP. Same `/32` root cause as [2].
+- **[2]** Skipped on GCP for ALL network types. On GCP, nodes have `/32` primary
   interface addresses
   (`k8s.ovn.org/node-primary-ifaddr: {"ipv4":"10.0.128.x/32"}`), so
   `isOVNNetworkIP` returns false for any EgressIP, causing
   `BridgeEIPAddrManager` to skip bridge assignment and breaking IFA_PROTO
-  verification. Both [1] and [3] share this single root cause and are tracked
+  verification. Both [1] and [2] share this single root cause and are tracked
   by [OCPBUGS-122016](https://redhat.atlassian.net/browse/OCPBUGS-122016).
 
 ### Secondary Host EIP (per network type, 8 tests each)
@@ -54,7 +50,7 @@ hypervisor.
 
 ```
 +--------------------------------------------+--------+------+-------+------+
-| Test Scenario                              | BM[4]  | AWS  | Azure | GCP  |
+| Test Scenario                              | BM[3]  | AWS  | Azure | GCP  |
 +--------------------------------------------+--------+------+-------+------+
 | Traffic leak prevention (packet mark)      | Y      | -    | -     | -    |
 | Multiple EgressIP objects, same intf       | Y      | -    | -     | -    |
@@ -67,7 +63,7 @@ hypervisor.
 +--------------------------------------------+--------+------+-------+------+
 ```
 
-**[4]** Requires secondary network (`secondarynetwork` with `10.10.10.0/24` and
+**[3]** Requires secondary network (`secondarynetwork` with `10.10.10.0/24` and
 `2001:db8:abcd:1234::/64`) discovered on the hypervisor. Only baremetal clusters
 provisioned with a secondary network run these tests.
 
@@ -182,12 +178,6 @@ All external containers on cloud platforms share the bastion host's IP via
 `--network host`. This prevents:
 - Egress Firewall tests (can't distinguish containers by IP)
 - Any test requiring multiple external containers with different IPs
-
-### Cloud Platforms: Host-Networked Pod Tests
-
-EgressIP tests against host-networked pods require opening NodePort range
-(30000-32767) on cluster nodes via firewall rules. This is not yet configured
-on bastion-based cloud platforms.
 
 ### UDN Subnet Overlap with Bastion Network
 
