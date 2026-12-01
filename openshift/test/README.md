@@ -82,6 +82,25 @@ These EgressIP tests are not enabled on any platform:
 +----------------------+----------------------------------------------------------------+
 ```
 
+## Service Tests
+
+Of the 37 upstream `[Feature:Service]` specs, 28 run across the supported
+platforms. Three more run only when the platform provides their required
+external-container or secondary-network infrastructure. The remaining 6 are
+disabled by name in [annotate/rules.go](annotate/rules.go).
+
+Platform-gated specs:
+
+- NodePort access to secondary host addresses: bare metal
+- NodePort IP fragmentation from an external container: bare metal
+- Service access through secondary node interfaces: metal dual-stack
+
+The six Load Balancer Service specs remain disabled because downstream lanes
+do not deploy MetalLB.
+
+Unskipping is tracked by
+[CORENET-6761](https://redhat.atlassian.net/browse/CORENET-6761).
+
 ## Egress Firewall Tests
 
 Skipped on all platforms.
