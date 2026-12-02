@@ -589,6 +589,12 @@ type OVNKubernetesFeatureConfig struct {
 	EnableObservability             bool `gcfg:"enable-observability"`
 	EnableNetworkQoS                bool `gcfg:"enable-network-qos"`
 	AllowICMPNetworkPolicy          bool `gcfg:"allow-icmp-network-policy"`
+	// DisableKubevirtLiveMigration turns off KubeVirt live migration on all
+	// networks. A migration is recognized from pod annotations and labels, so
+	// anyone who can create pods in a namespace can claim to be the migration
+	// target of a VM in that namespace.
+	DisableKubevirtLiveMigration bool `gcfg:"disable-kubevirt-live-migration"`
+
 	// This feature requires a kernel fix https://github.com/torvalds/linux/commit/7f3287db654395f9c5ddd246325ff7889f550286
 	// to work on a kind cluster. Flag allows to disable it for current CI, will be turned on when github runners have this fix.
 	AdvertisedUDNIsolationMode string `gcfg:"advertised-udn-isolation-mode"`
@@ -700,8 +706,6 @@ type OvnDBConfig struct {
 	RunDir string `gcfg:"run-dir"`
 	// DbLocation is OVN northbound/southbound database location.
 	DbLocation string `gcfg:"db-location"`
-
-	exec kexec.Interface
 }
 
 // legacyOvnNorthConfig preserves the historical [ovnnorth] config-file layout
@@ -1417,6 +1421,14 @@ var OVNK8sFeatureFlags = []cli.Flag{
 		Value:       OVNKubernetesFeature.EnablePersistentIPs,
 	},
 	&cli.BoolFlag{
+		Name: "disable-kubevirt-live-migration",
+		Usage: "Disable KubeVirt live migration on the default network and on user defined networks. " +
+			"The pods of a virtual machine are then handled as regular pods: no pod is treated as a " +
+			"migration source or target.",
+		Destination: &cliConfig.OVNKubernetesFeature.DisableKubevirtLiveMigration,
+		Value:       OVNKubernetesFeature.DisableKubevirtLiveMigration,
+	},
+	&cli.BoolFlag{
 		Name:        "enable-dns-name-resolver",
 		Usage:       "Use DNSNameResolver CRD feature with ovn-kubernetes.",
 		Destination: &cliConfig.OVNKubernetesFeature.EnableDNSNameResolver,
@@ -2079,18 +2091,6 @@ func getOVSExternalID(exec kexec.Interface, name string) string {
 		return ""
 	}
 	return out
-}
-
-func setOVSExternalID(exec kexec.Interface, key, value string) error {
-	out, err := runOVSVsctl(exec,
-		"set",
-		"Open_vSwitch",
-		".",
-		fmt.Sprintf("external_ids:%s=%s", key, value))
-	if err != nil {
-		return fmt.Errorf("error setting OVS external ID '%s=%s': %v\n  %q", key, value, err, out)
-	}
-	return nil
 }
 
 // reconcileKubernetesAuthFields ensures that if a config stage provides Token/TokenFile
@@ -3070,13 +3070,13 @@ func initConfigWithPath(ctx *cli.Context, exec kexec.Interface, saPath string, d
 		return "", err
 	}
 
-	tmpDBConfig, err := buildOvnDBConfig(exec, true, &cliConfig.OvnNorth.OvnDBConfig, &cfg.OvnNorth.OvnDBConfig)
+	tmpDBConfig, err := buildOvnDBConfig(true, &cliConfig.OvnNorth.OvnDBConfig, &cfg.OvnNorth.OvnDBConfig)
 	if err != nil {
 		return "", err
 	}
 	OvnNorth = *tmpDBConfig
 
-	tmpDBConfig, err = buildOvnDBConfig(exec, false, &cliConfig.OvnSouth, &cfg.OvnSouth)
+	tmpDBConfig, err = buildOvnDBConfig(false, &cliConfig.OvnSouth, &cfg.OvnSouth)
 	if err != nil {
 		return "", err
 	}
@@ -3197,7 +3197,7 @@ func pathExists(path string) bool {
 
 // buildOvnDBConfig returns an OvnDBConfig describing how to connect to a local
 // OVN database via unix socket.
-func buildOvnDBConfig(exec kexec.Interface, northbound bool, cliDB, fileDB *OvnDBConfig) (*OvnDBConfig, error) {
+func buildOvnDBConfig(northbound bool, cliDB, fileDB *OvnDBConfig) (*OvnDBConfig, error) {
 	var defaultConfig *OvnDBConfig
 	if northbound {
 		defaultConfig = &savedOvnNorth
@@ -3207,7 +3207,6 @@ func buildOvnDBConfig(exec kexec.Interface, northbound bool, cliDB, fileDB *OvnD
 
 	dbConfig := &OvnDBConfig{
 		northbound: northbound,
-		exec:       exec,
 		RunDir:     defaultConfig.RunDir,
 		DbLocation: defaultConfig.DbLocation,
 	}
@@ -3247,15 +3246,6 @@ func (a *OvnDBConfig) GetURL() string {
 		direction = "nb"
 	}
 	return fmt.Sprintf("unix:%s", filepath.Join(a.RunDir, fmt.Sprintf("ovn%s_db.sock", direction)))
-}
-
-// SetOVNRemote tells ovn-controller where to find the local SB database via
-// the "ovn-remote" external ID.
-func (a *OvnDBConfig) SetOVNRemote() error {
-	if a.northbound {
-		return fmt.Errorf("cannot configure ovn-controller with the northbound database")
-	}
-	return setOVSExternalID(a.exec, "ovn-remote", "\""+a.GetURL()+"\"")
 }
 
 // ovnKubeNodeModeSupported validates the provided mode is supported by ovnkube node
