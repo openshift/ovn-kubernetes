@@ -1121,6 +1121,35 @@ var _ = ginkgo.Describe("Default network controller operations", func() {
 		wg.Wait()
 	})
 
+	ginkgo.It("queues node reconciliation after an in-flight node sync", func() {
+		nodeName := testNode.Name
+		reconcileStarted := make(chan struct{})
+		markedFailed := make(chan struct{})
+		reconcileDone := make(chan struct{})
+
+		oc.gatewaysFailed.Store(nodeName, true)
+		oc.retryNodes.DoWithLock(nodeName, func(key string) {
+			go func() {
+				defer close(reconcileDone)
+				close(reconcileStarted)
+				oc.doReconcile(false, false, []string{key}, func(nodeName string) {
+					oc.gatewaysFailed.Store(nodeName, true)
+					close(markedFailed)
+				}, nil)
+			}()
+
+			gomega.Eventually(reconcileStarted).Should(gomega.BeClosed())
+			gomega.Consistently(markedFailed).ShouldNot(gomega.BeClosed())
+			// A successful node sync clears the previous failure before releasing the lock.
+			oc.gatewaysFailed.Delete(key)
+		})
+
+		gomega.Eventually(reconcileDone).Should(gomega.BeClosed())
+		_, failed := oc.gatewaysFailed.Load(nodeName)
+		gomega.Expect(failed).To(gomega.BeTrue())
+		gomega.Expect(retry.CheckRetryObj(nodeName, oc.retryNodes)).To(gomega.BeTrue())
+	})
+
 	ginkgo.It("sets up a local gateway", func() {
 		app.Action = func(ctx *cli.Context) error {
 			_, err := config.InitConfig(ctx, nil, nil)

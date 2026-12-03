@@ -240,16 +240,16 @@ func (oc *BaseNetworkController) doReconcile(reconcileRoutes, reconcilePendingPo
 	}
 
 	for _, nodeName := range reconcileNodes {
-		setNodeFailed(nodeName)
-		node, err := oc.watchFactory.GetNode(nodeName)
-		if err != nil {
-			klog.Infof("Failed to get node %s for reconciling network %s: %v", nodeName, oc.GetNetworkName(), err)
-			continue
-		}
-		err = oc.retryNodes.AddRetryObjWithAddNoBackoff(node)
-		if err != nil {
-			klog.Errorf("Failed to retry node %s for network %s: %v", nodeName, oc.GetNetworkName(), err)
-		}
+		// Wait for any in-flight node sync to finish before marking the node for retry.
+		oc.retryNodes.DoWithLock(nodeName, func(nodeName string) {
+			node, err := oc.watchFactory.GetNode(nodeName)
+			if err != nil {
+				klog.Infof("Failed to get node %s for reconciling network %s: %v", nodeName, oc.GetNetworkName(), err)
+				return
+			}
+			setNodeFailed(nodeName)
+			oc.retryNodes.InitRetryObjWithAddNoBackoff(node, nodeName)
+		})
 	}
 	if len(reconcileNodes) > 0 {
 		oc.retryNodes.RequestRetryObjs()

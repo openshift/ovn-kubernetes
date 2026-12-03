@@ -743,7 +743,7 @@ func (gw *GatewayManager) syncNATsForGRIPChange(externalIPs, oldExtIPs, gwLRPIPs
 }
 
 func (gw *GatewayManager) updateGWRouterNAT(nodeName string, clusterIPSubnet []*net.IPNet, l3GatewayConfig *util.L3GatewayConfig,
-	externalIPs, gwLRPIPs []net.IP, gwRouter *nbdb.LogicalRouter) error {
+	externalIPs, gwLRPIPs []net.IP, gwRouter *nbdb.LogicalRouter, isPodNetworkAdvertised bool) error {
 	// REMOVEME(trozet) workaround - create join subnet SNAT to handle ICMP needs frag return
 	var extIDs map[string]string
 	if gw.netInfo.IsUserDefinedNetwork() {
@@ -790,7 +790,7 @@ func (gw *GatewayManager) updateGWRouterNAT(nodeName string, clusterIPSubnet []*
 			if utilnet.IsIPv6CIDR(entry) {
 				ipFamily = utilnet.IPv6
 			}
-			snatMatch, err := GetNetworkScopedClusterSubnetSNATMatch(gw.nbClient, gw.netInfo, nodeName, gw.isRoutingAdvertised(nodeName), ipFamily)
+			snatMatch, err := GetNetworkScopedClusterSubnetSNATMatch(gw.nbClient, gw.netInfo, nodeName, isPodNetworkAdvertised, ipFamily)
 			if err != nil {
 				return fmt.Errorf("failed to get SNAT match for node %s for network %s: %w", nodeName, gw.netInfo.GetNetworkName(), err)
 			}
@@ -913,7 +913,7 @@ func (gw *GatewayManager) gatewayInit(
 		return err
 	}
 
-	if err = gw.updateGWRouterNAT(nodeName, gwConfig.clusterSubnets, gwConfig.annoConfig, gwConfig.externalIPs, gwLRPIPs, gwRouter); err != nil {
+	if err = gw.updateGWRouterNAT(nodeName, gwConfig.clusterSubnets, gwConfig.annoConfig, gwConfig.externalIPs, gwLRPIPs, gwRouter, gwConfig.isPodNetworkAdvertised); err != nil {
 		return err
 	}
 
@@ -1373,10 +1373,6 @@ func (gw *GatewayManager) containsJoinIP(ip net.IP) bool {
 		Mask: util.GetIPFullMask(ip),
 	}
 	return util.IsContainedInAnyCIDR(ipNet, gw.netInfo.JoinSubnets()...)
-}
-
-func (gw *GatewayManager) isRoutingAdvertised(node string) bool {
-	return util.IsPodNetworkAdvertisedAtNode(gw.netInfo, node)
 }
 
 // SyncGateway ensures a node's gateway router is configured according to the L3 config and host subnets
