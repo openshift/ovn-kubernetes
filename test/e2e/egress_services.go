@@ -51,17 +51,22 @@ var _ = ginkgo.Describe("EgressService", feature.EgressService, func() {
 		externalContainerBaseName = "external-container-for-egress-service"
 		podHTTPPort               = "8080"
 		serviceName               = "test-egress-service"
-		blackholeRoutingTable     = "100"
 	)
 
 	var (
-		command           = []string{"/agnhost", "netexec", fmt.Sprintf("--http-port=%s", podHTTPPort)}
-		pods              = []string{"pod1", "pod2", "pod3"}
-		podsLabels        = map[string]string{"egress": "please"}
-		nodes             []v1.Node
-		externalContainer infraapi.ExternalContainer
-		f                 = wrappedTestFramework("egress-services")
-		providerCtx       infraapi.Context
+		command = []string{"/agnhost", "netexec", fmt.Sprintf("--http-port=%s", podHTTPPort)}
+		pods    = []string{"pod1", "pod2", "pod3"}
+		// Routing table IDs on cluster nodes are a shared, physical resource.
+		// Each OTE test spec runs as its own process. A fixed table ID would
+		// collide with every other EgressService test running against the
+		// same nodes at the same time. Pick one randomly instead, inside the
+		// range not reserved by the kernel (0, 253-255).
+		blackholeRoutingTable = fmt.Sprintf("%d", rand.IntnRange(10, 250))
+		podsLabels            = map[string]string{"egress": "please"}
+		nodes                 []v1.Node
+		externalContainer     infraapi.ExternalContainer
+		f                     = wrappedTestFramework("egress-services")
+		providerCtx           infraapi.Context
 	)
 
 	skipIfProtoNotAvailableFn := func(protocol v1.IPFamily, container infraapi.ExternalContainer) {
@@ -331,7 +336,7 @@ metadata:
   namespace: ` + f.Namespace.Name + `
 spec:
   sourceIPBy: "LoadBalancerIP"
-  network: "100"
+  network: "` + blackholeRoutingTable + `"
 `
 			if err := os.WriteFile(egressServiceYAML, []byte(egressServiceConfig), 0644); err != nil {
 				framework.Failf("Unable to write CRD config to disk: %v", err)
@@ -421,7 +426,7 @@ metadata:
   namespace: ` + f.Namespace.Name + `
 spec:
   sourceIPBy: "Network"
-  network: "100"
+  network: "` + blackholeRoutingTable + `"
 `
 
 			if err := os.WriteFile(egressServiceYAML, []byte(egressServiceConfig), 0644); err != nil {
@@ -919,7 +924,6 @@ spec:
 				egressIP, err = allocators.NewPrimaryIPv4(eipNode.Name)
 			}
 			framework.ExpectNoError(err, "must allocate new primary network IP address")
-			egressIPYaml := "egressip.yaml"
 			egressIPConfig := `apiVersion: k8s.ovn.org/v1
 kind: EgressIP
 metadata:
@@ -935,17 +939,10 @@ spec:
             kubernetes.io/metadata.name: ` + f.Namespace.Name + `
 `
 
-			if err := os.WriteFile(egressIPYaml, []byte(egressIPConfig), 0644); err != nil {
-				framework.Failf("Unable to write CRD config to disk: %v", err)
-			}
-			defer func() {
-				if err := os.Remove(egressIPYaml); err != nil {
-					framework.Logf("Unable to remove the CRD config from disk: %v", err)
-				}
-			}()
-
 			framework.Logf("Create the EgressIP configuration")
-			e2ekubectl.RunKubectlOrDie("default", "create", "-f", egressIPYaml)
+			// Piped via stdin instead of a file: some OTE environments run the
+			// test binary from a directory the test process cannot write to.
+			e2ekubectl.RunKubectlOrDieInput("default", egressIPConfig, "create", "-f", "-")
 			defer func() {
 				e2ekubectl.RunKubectlOrDie("default", "delete", "eip", "egress-svc-test-eip")
 			}()
@@ -1201,7 +1198,7 @@ metadata:
   namespace: ` + f.Namespace.Name + `
 spec:
   sourceIPBy: ` + sourceIPBy + `
-  network: "100"
+  network: "` + blackholeRoutingTable + `"
 `)
 
 				if err := os.WriteFile(egressServiceYAML, []byte(egressServiceConfig), 0644); err != nil {
