@@ -40,6 +40,9 @@ func init() {
 	// libovsdb matcher might produce a lengthy output that will be cropped by
 	// default gomega output limit, set to 0 to unlimit.
 	format.MaxLength = 0
+	// Disable the inter-setup throttle delay; tests run sequentially so there
+	// is no concurrent rtoe port contention and 200ms per spec accumulates.
+	udnExternalPortSetupDelay = 0
 }
 
 func generateAdvertisedUDNIsolationExpectedNB(testData []libovsdbtest.TestData, networkName string, networkID int, clusterIPSubnets []*net.IPNet, nodeSwitch *nbdb.LogicalSwitch, addrSet addressset.AddressSet) []libovsdbtest.TestData {

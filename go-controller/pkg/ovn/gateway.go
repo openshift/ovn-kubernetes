@@ -10,6 +10,8 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -36,6 +38,37 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
+
+// udnExternalPortSetupSlots serializes UDN GR external port setup per node.
+// When concurrent UDN controllers call addExternalSwitch simultaneously,
+// ovn-controller claims all rtoe ports in one poll cycle, causing OVS to add
+// N patch ports to br-ex at once. This saturates the OVS main thread and
+// drops established connections for ~1 second (OCPBUGS-128289).
+// Serializing per node with a 200ms inter-setup gap ensures each rtoe port is
+// processed by ovn-controller in a separate poll cycle.
+var udnExternalPortSetupSlots sync.Map // nodeName -> chan struct{} (capacity 1)
+
+// udnExternalPortSetupDelay is the minimum gap between consecutive UDN GR
+// external port setups on the same node. Set to 0 in tests to avoid
+// accumulating 200ms waits across specs.
+var udnExternalPortSetupDelay = 200 * time.Millisecond
+
+// acquireUDNExternalPortSetupSlot waits until no other UDN GR setup is
+// in progress for nodeName, then returns a release function. The release
+// function must be deferred by the caller; it delays udnExternalPortSetupDelay
+// before allowing the next setup to proceed.
+func acquireUDNExternalPortSetupSlot(nodeName string) func() {
+	slotI, _ := udnExternalPortSetupSlots.LoadOrStore(nodeName, make(chan struct{}, 1))
+	slot := slotI.(chan struct{})
+	slot <- struct{}{} // block until previous setup + delay gap has elapsed
+	return func() {
+		if udnExternalPortSetupDelay > 0 {
+			time.AfterFunc(udnExternalPortSetupDelay, func() { <-slot })
+		} else {
+			<-slot
+		}
+	}
+}
 
 type GatewayManager struct {
 	nodeName                string
@@ -1277,6 +1310,11 @@ func (gw *GatewayManager) gatewayInit(
 	err = gw.createGWRouterPort(gwConfig, enableGatewayMTU, gwRouter)
 	if err != nil {
 		return err
+	}
+
+	if gw.netInfo.IsUserDefinedNetwork() {
+		release := acquireUDNExternalPortSetupSlot(gw.nodeName)
+		defer release()
 	}
 
 	if err := gw.addExternalSwitch("",
