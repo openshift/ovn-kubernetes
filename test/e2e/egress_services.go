@@ -344,7 +344,7 @@ spec:
 			e2ekubectl.RunKubectlOrDie(f.Namespace.Name, "apply", "-f", egressServiceYAML)
 
 			ginkgo.By("Verifying the pods can't reach the external container due to the blackhole in the custom network")
-			gomega.Consistently(func() error {
+			checkPodsBlackholed := func() error {
 				for _, pod := range pods {
 					err := curlAgnHostClientIPFromPod(f.Namespace.Name, pod, svcIP, dstIP, externalContainer.GetPortStr())
 					if err != nil && !strings.Contains(err.Error(), "exit code 28") {
@@ -356,7 +356,12 @@ spec:
 					}
 				}
 				return nil
-			}, 2*time.Second, 400*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "managed to reach external container despite blackhole")
+			}
+			// The node controller applies the Network field's ip rule
+			// asynchronously. Give it time to take effect before asserting
+			// it stays that way.
+			gomega.Eventually(checkPodsBlackholed, 10*time.Second, 500*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "blackhole never took effect")
+			gomega.Consistently(checkPodsBlackholed, 2*time.Second, 400*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "managed to reach external container despite blackhole")
 
 			ginkgo.By("Removing the blackhole to the external container the pods should be able to reach it with the loadbalancer's ingress ip")
 			delExternalClientBlackholeFromNodes(nodes, blackholeRoutingTable, externalContainer.GetIPv4(), externalContainer.GetIPv6(), protocol == v1.IPv4Protocol)
@@ -445,7 +450,7 @@ spec:
 			setBlackholeRoutingTableOnNodes(providerCtx, nodes, externalContainer, blackholeRoutingTable, protocol == v1.IPv4Protocol)
 
 			ginkgo.By("Verifying the pods can't reach the external container due to the blackhole in the custom network")
-			gomega.Consistently(func() error {
+			checkPodsBlackholed := func() error {
 				for _, pod := range pods {
 					err := curlAgnHostClientIPFromPod(f.Namespace.Name, pod, svcIP, dstIP, externalContainer.GetPortStr())
 					if err != nil && !strings.Contains(err.Error(), "exit code 28") {
@@ -457,7 +462,12 @@ spec:
 					}
 				}
 				return nil
-			}, 2*time.Second, 400*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "managed to reach external container despite blackhole")
+			}
+			// The node controller applies the Network field's ip rule
+			// asynchronously. Give it time to take effect before asserting
+			// it stays that way.
+			gomega.Eventually(checkPodsBlackholed, 10*time.Second, 500*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "blackhole never took effect")
+			gomega.Consistently(checkPodsBlackholed, 2*time.Second, 400*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "managed to reach external container despite blackhole")
 
 			ginkgo.By("Removing the blackhole to the external container the pods should be able to reach it with the node's IP")
 			delExternalClientBlackholeFromNodes(nodes, blackholeRoutingTable, externalContainer.GetIPv4(), externalContainer.GetIPv6(), protocol == v1.IPv4Protocol)
@@ -1243,7 +1253,7 @@ spec:
 				setBlackholeRoutingTableOnNodes(providerCtx, nodes, externalContainer, blackholeRoutingTable, protocol == v1.IPv4Protocol)
 
 				ginkgo.By("Verifying the external client can't reach the pods due to reply traffic hitting the blackhole in the custom network")
-				gomega.Consistently(func() error {
+				checkServiceBlackholed := func() error {
 					out, err := curlServiceAgnHostHostnameFromExternalContainer(externalContainer, svcIP, podHTTPPort)
 					if err != nil && !strings.Contains(err.Error(), "exit status 28") {
 						return fmt.Errorf("expected err to be a connection timed out due to blackhole, got: %w", err)
@@ -1253,7 +1263,12 @@ spec:
 						return fmt.Errorf("external container managed to reach pod %s despite blackhole", out)
 					}
 					return nil
-				}, 3*time.Second, 400*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "managed to reach service despite blackhole")
+				}
+				// The node controller applies the Network field's ip rule
+				// asynchronously. Give it time to take effect before asserting
+				// it stays that way.
+				gomega.Eventually(checkServiceBlackholed, 10*time.Second, 500*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "blackhole never took effect")
+				gomega.Consistently(checkServiceBlackholed, 3*time.Second, 400*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "managed to reach service despite blackhole")
 
 				ginkgo.By("Removing the blackhole to the external container it should be able to reach the pods")
 				delExternalClientBlackholeFromNodes(nodes, blackholeRoutingTable, externalContainer.GetIPv4(), externalContainer.GetIPv6(), protocol == v1.IPv4Protocol)
