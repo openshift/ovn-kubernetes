@@ -5,7 +5,7 @@ Context for AI coding agents working on the `openshift/` directory.
 ## What is OTE?
 
 OTE bridges upstream OVN-Kubernetes E2E tests with OpenShift CI. It vendors
-upstream Ginkgo tests, assigns lifecycle labels (informing/blocking), appends
+upstream Ginkgo tests, assigns the blocking lifecycle, appends
 OpenShift-specific annotations, and provides platform-aware infrastructure
 (external hosts, networks) that upstream tests need.
 
@@ -18,7 +18,7 @@ openshift/
     annotate/                   # Generates zz_generated.annotations.go (appended labels/suites)
     list-test-names/            # Prints all test names (used by validate-test-lists.sh)
   test/
-    tests.go                    # Hand-maintained lists: InformingTests, BlockingTests
+    tests.go                    # Hand-maintained list of enabled blocking tests
     annotate/                   # Annotation generator logic and label rules (rules.go)
     generated/                  # zz_generated.annotations.go (auto-generated, do not edit)
     infraprovider/              # OpenShift infra provider (baremetal, cloud, base)
@@ -61,17 +61,17 @@ make license-fix
 2. `BuildExtensionTestSpecsFromOpenShiftGinkgoSuite` walks the Ginkgo tree and creates specs
 3. Each spec gets labels (`sig-network`, `ovn-kubernetes-ote`) and prepended feature labels
 4. `zz_generated.annotations.go` appends suite names (`[Suite:ovn-kubernetes/conformance/...]`)
-5. Specs are matched against `tests.go` to assign lifecycle (informing/blocking); unmatched tests get empty lifecycle and are filtered out
+5. Specs are matched against `tests.go` to assign the blocking lifecycle; unmatched tests get empty lifecycle and are filtered out
 6. `shouldIncludeTest` filters based on cluster capabilities (EVPN, GCP, secondary-host-eip)
 
 ## How to Add a Test to tests.go
 
-You cannot discover test names from `list tests` output -- tests not on either
-list are filtered out. Instead:
+You cannot discover test names from `list tests` output -- tests outside
+`BlockingTests` are filtered out. Instead:
 
 1. Find the upstream Ginkgo test name in `test/e2e/`
 2. Compose the final name: prepended labels (sorted alphabetically) + upstream name + appended annotations from `rules.go`
-3. Add to `InformingTests` or `BlockingTests` in `test/tests.go`
+3. Add to `BlockingTests` in `test/tests.go`
 4. Rebuild: `./hack/build-tests-ext.sh`
 5. Verify: `./bin/ovn-kubernetes-tests-ext list tests | jq -r '.[] | select(.name == "<test name>") | .lifecycle'`
 6. Run `./hack/validate-test-lists.sh` to check for orphaned tests
