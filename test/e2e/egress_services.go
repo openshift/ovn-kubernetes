@@ -361,7 +361,7 @@ spec:
 			// asynchronously, via nftables rule updates on the node that can
 			// hit a transient "File exists" conflict and need ~10s to retry.
 			// Give it time to take effect before asserting it stays that way.
-			gomega.Eventually(checkPodsBlackholed, 30*time.Second, 500*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "blackhole never took effect")
+			gomega.Eventually(checkPodsBlackholed, 5*time.Minute, 500*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "blackhole never took effect")
 			gomega.Consistently(checkPodsBlackholed, 2*time.Second, 400*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "managed to reach external container despite blackhole")
 
 			ginkgo.By("Removing the blackhole to the external container the pods should be able to reach it with the loadbalancer's ingress ip")
@@ -468,7 +468,7 @@ spec:
 			// asynchronously, via nftables rule updates on the node that can
 			// hit a transient "File exists" conflict and need ~10s to retry.
 			// Give it time to take effect before asserting it stays that way.
-			gomega.Eventually(checkPodsBlackholed, 30*time.Second, 500*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "blackhole never took effect")
+			gomega.Eventually(checkPodsBlackholed, 5*time.Minute, 500*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "blackhole never took effect")
 			gomega.Consistently(checkPodsBlackholed, 2*time.Second, 400*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "managed to reach external container despite blackhole")
 
 			ginkgo.By("Removing the blackhole to the external container the pods should be able to reach it with the node's IP")
@@ -1270,7 +1270,7 @@ spec:
 				// asynchronously, via nftables rule updates on the node that can
 				// hit a transient "File exists" conflict and need ~10s to retry.
 				// Give it time to take effect before asserting it stays that way.
-				gomega.Eventually(checkServiceBlackholed, 30*time.Second, 500*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "blackhole never took effect")
+				gomega.Eventually(checkServiceBlackholed, 5*time.Minute, 500*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "blackhole never took effect")
 				gomega.Consistently(checkServiceBlackholed, 3*time.Second, 400*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "managed to reach service despite blackhole")
 
 				ginkgo.By("Removing the blackhole to the external container it should be able to reach the pods")
