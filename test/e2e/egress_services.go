@@ -30,6 +30,7 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/kubectl/pkg/util/podutils"
@@ -41,22 +42,31 @@ import (
 )
 
 var _ = ginkgo.Describe("EgressService", feature.EgressService, func() {
+	// egressServiceYAML lives in TMPDIR, not the test binary's working
+	// directory: some OTE environments run the binary from a directory the
+	// test process can't write to, and os.CreateTemp also gives every spec
+	// its own unique path for free (no collisions between parallel workers).
+	egressServiceYAML := tempEgressServiceYAMLPath()
 	const (
-		egressServiceYAML     = "egress_service.yaml"
-		externalContainerName = "external-container-for-egress-service"
-		podHTTPPort           = "8080"
-		serviceName           = "test-egress-service"
-		blackholeRoutingTable = "100"
+		externalContainerBaseName = "external-container-for-egress-service"
+		podHTTPPort               = "8080"
+		serviceName               = "test-egress-service"
 	)
 
 	var (
-		command           = []string{"/agnhost", "netexec", fmt.Sprintf("--http-port=%s", podHTTPPort)}
-		pods              = []string{"pod1", "pod2", "pod3"}
-		podsLabels        = map[string]string{"egress": "please"}
-		nodes             []v1.Node
-		externalContainer infraapi.ExternalContainer
-		f                 = wrappedTestFramework("egress-services")
-		providerCtx       infraapi.Context
+		command = []string{"/agnhost", "netexec", fmt.Sprintf("--http-port=%s", podHTTPPort)}
+		pods    = []string{"pod1", "pod2", "pod3"}
+		// Routing table IDs on cluster nodes are a shared, physical resource.
+		// Each OTE test spec runs as its own process. A fixed table ID would
+		// collide with every other EgressService test running against the
+		// same nodes at the same time. Pick one randomly instead, inside the
+		// range not reserved by the kernel (0, 253-255).
+		blackholeRoutingTable = fmt.Sprintf("%d", rand.IntnRange(10, 250))
+		podsLabels            = map[string]string{"egress": "please"}
+		nodes                 []v1.Node
+		externalContainer     infraapi.ExternalContainer
+		f                     = wrappedTestFramework("egress-services")
+		providerCtx           infraapi.Context
 	)
 
 	skipIfProtoNotAvailableFn := func(protocol v1.IPFamily, container infraapi.ExternalContainer) {
@@ -90,9 +100,16 @@ var _ = ginkgo.Describe("EgressService", feature.EgressService, func() {
 		ginkgo.By("Creating the external component to send the traffic to/from")
 		primaryProviderNetwork, err := infraprovider.Get().PrimaryNetwork()
 		framework.ExpectNoError(err, "failed to get primary provider network")
+		// ponytail: unique name avoids collisions with other parallel Ginkgo workers reusing the same fixed
+		// container name on the shared external host; bump portalloc-style uniqueness if collisions recur.
+		externalContainerName := fmt.Sprintf("%s-%s", externalContainerBaseName, rand.String(5))
+		// Host-networked primary-network containers (see openshift/test/infraprovider/base.go)
+		// share the hypervisor's single network namespace. A fixed port would collide across
+		// tests. Allocate a unique port instead, matching egressip.go and service.go.
+		externalContainerPort := infraprovider.Get().GetExternalContainerPort()
 		externalContainer = infraapi.ExternalContainer{Name: externalContainerName, Image: images.AgnHost(),
-			Network: primaryProviderNetwork, ExtPort: 8080,
-			CmdArgs: getAgnHostHTTPPortBindCMDArgs(8080)}
+			Network: primaryProviderNetwork, ExtPort: externalContainerPort,
+			CmdArgs: getAgnHostHTTPPortBindCMDArgs(externalContainerPort)}
 		externalContainer, err = providerCtx.CreateExternalContainer(externalContainer)
 		framework.ExpectNoError(err, "failed to create external container")
 	})
@@ -319,7 +336,7 @@ metadata:
   namespace: ` + f.Namespace.Name + `
 spec:
   sourceIPBy: "LoadBalancerIP"
-  network: "100"
+  network: "` + blackholeRoutingTable + `"
 `
 			if err := os.WriteFile(egressServiceYAML, []byte(egressServiceConfig), 0644); err != nil {
 				framework.Failf("Unable to write CRD config to disk: %v", err)
@@ -327,7 +344,7 @@ spec:
 			e2ekubectl.RunKubectlOrDie(f.Namespace.Name, "apply", "-f", egressServiceYAML)
 
 			ginkgo.By("Verifying the pods can't reach the external container due to the blackhole in the custom network")
-			gomega.Consistently(func() error {
+			checkPodsBlackholed := func() error {
 				for _, pod := range pods {
 					err := curlAgnHostClientIPFromPod(f.Namespace.Name, pod, svcIP, dstIP, externalContainer.GetPortStr())
 					if err != nil && !strings.Contains(err.Error(), "exit code 28") {
@@ -339,7 +356,13 @@ spec:
 					}
 				}
 				return nil
-			}, 2*time.Second, 400*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "managed to reach external container despite blackhole")
+			}
+			// The node controller applies the Network field's ip rule
+			// asynchronously, via nftables rule updates on the node that can
+			// hit a transient "File exists" conflict and need ~10s to retry.
+			// Give it time to take effect before asserting it stays that way.
+			gomega.Eventually(checkPodsBlackholed, 5*time.Minute, 500*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "blackhole never took effect")
+			gomega.Consistently(checkPodsBlackholed, 2*time.Second, 400*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "managed to reach external container despite blackhole")
 
 			ginkgo.By("Removing the blackhole to the external container the pods should be able to reach it with the loadbalancer's ingress ip")
 			delExternalClientBlackholeFromNodes(nodes, blackholeRoutingTable, externalContainer.GetIPv4(), externalContainer.GetIPv6(), protocol == v1.IPv4Protocol)
@@ -409,7 +432,7 @@ metadata:
   namespace: ` + f.Namespace.Name + `
 spec:
   sourceIPBy: "Network"
-  network: "100"
+  network: "` + blackholeRoutingTable + `"
 `
 
 			if err := os.WriteFile(egressServiceYAML, []byte(egressServiceConfig), 0644); err != nil {
@@ -428,7 +451,7 @@ spec:
 			setBlackholeRoutingTableOnNodes(providerCtx, nodes, externalContainer, blackholeRoutingTable, protocol == v1.IPv4Protocol)
 
 			ginkgo.By("Verifying the pods can't reach the external container due to the blackhole in the custom network")
-			gomega.Consistently(func() error {
+			checkPodsBlackholed := func() error {
 				for _, pod := range pods {
 					err := curlAgnHostClientIPFromPod(f.Namespace.Name, pod, svcIP, dstIP, externalContainer.GetPortStr())
 					if err != nil && !strings.Contains(err.Error(), "exit code 28") {
@@ -440,7 +463,13 @@ spec:
 					}
 				}
 				return nil
-			}, 2*time.Second, 400*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "managed to reach external container despite blackhole")
+			}
+			// The node controller applies the Network field's ip rule
+			// asynchronously, via nftables rule updates on the node that can
+			// hit a transient "File exists" conflict and need ~10s to retry.
+			// Give it time to take effect before asserting it stays that way.
+			gomega.Eventually(checkPodsBlackholed, 5*time.Minute, 500*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "blackhole never took effect")
+			gomega.Consistently(checkPodsBlackholed, 2*time.Second, 400*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "managed to reach external container despite blackhole")
 
 			ginkgo.By("Removing the blackhole to the external container the pods should be able to reach it with the node's IP")
 			delExternalClientBlackholeFromNodes(nodes, blackholeRoutingTable, externalContainer.GetIPv4(), externalContainer.GetIPv6(), protocol == v1.IPv4Protocol)
@@ -907,7 +936,6 @@ spec:
 				egressIP, err = allocators.NewPrimaryIPv4(eipNode.Name)
 			}
 			framework.ExpectNoError(err, "must allocate new primary network IP address")
-			egressIPYaml := "egressip.yaml"
 			egressIPConfig := `apiVersion: k8s.ovn.org/v1
 kind: EgressIP
 metadata:
@@ -923,17 +951,10 @@ spec:
             kubernetes.io/metadata.name: ` + f.Namespace.Name + `
 `
 
-			if err := os.WriteFile(egressIPYaml, []byte(egressIPConfig), 0644); err != nil {
-				framework.Failf("Unable to write CRD config to disk: %v", err)
-			}
-			defer func() {
-				if err := os.Remove(egressIPYaml); err != nil {
-					framework.Logf("Unable to remove the CRD config from disk: %v", err)
-				}
-			}()
-
 			framework.Logf("Create the EgressIP configuration")
-			e2ekubectl.RunKubectlOrDie("default", "create", "-f", egressIPYaml)
+			// Piped via stdin instead of a file: some OTE environments run the
+			// test binary from a directory the test process cannot write to.
+			e2ekubectl.RunKubectlOrDieInput("default", egressIPConfig, "create", "-f", "-")
 			defer func() {
 				e2ekubectl.RunKubectlOrDie("default", "delete", "eip", "egress-svc-test-eip")
 			}()
@@ -1152,6 +1173,7 @@ spec:
 
 	ginkgo.DescribeTable("[LGW] Should validate ingress reply traffic uses the Network",
 		func(protocol v1.IPFamily, isIPv6 bool) {
+			skipIfProtoNotAvailableFn(protocol, externalContainer)
 			ginkgo.By("Creating the backend pods")
 			podsCreateSync := errgroup.Group{}
 			createdPods := []*v1.Pod{}
@@ -1188,7 +1210,7 @@ metadata:
   namespace: ` + f.Namespace.Name + `
 spec:
   sourceIPBy: ` + sourceIPBy + `
-  network: "100"
+  network: "` + blackholeRoutingTable + `"
 `)
 
 				if err := os.WriteFile(egressServiceYAML, []byte(egressServiceConfig), 0644); err != nil {
@@ -1233,7 +1255,7 @@ spec:
 				setBlackholeRoutingTableOnNodes(providerCtx, nodes, externalContainer, blackholeRoutingTable, protocol == v1.IPv4Protocol)
 
 				ginkgo.By("Verifying the external client can't reach the pods due to reply traffic hitting the blackhole in the custom network")
-				gomega.Consistently(func() error {
+				checkServiceBlackholed := func() error {
 					out, err := curlServiceAgnHostHostnameFromExternalContainer(externalContainer, svcIP, podHTTPPort)
 					if err != nil && !strings.Contains(err.Error(), "exit status 28") {
 						return fmt.Errorf("expected err to be a connection timed out due to blackhole, got: %w", err)
@@ -1243,7 +1265,13 @@ spec:
 						return fmt.Errorf("external container managed to reach pod %s despite blackhole", out)
 					}
 					return nil
-				}, 3*time.Second, 400*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "managed to reach service despite blackhole")
+				}
+				// The node controller applies the Network field's ip rule
+				// asynchronously, via nftables rule updates on the node that can
+				// hit a transient "File exists" conflict and need ~10s to retry.
+				// Give it time to take effect before asserting it stays that way.
+				gomega.Eventually(checkServiceBlackholed, 5*time.Minute, 500*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "blackhole never took effect")
+				gomega.Consistently(checkServiceBlackholed, 3*time.Second, 400*time.Millisecond).ShouldNot(gomega.HaveOccurred(), "managed to reach service despite blackhole")
 
 				ginkgo.By("Removing the blackhole to the external container it should be able to reach the pods")
 				delExternalClientBlackholeFromNodes(nodes, blackholeRoutingTable, externalContainer.GetIPv4(), externalContainer.GetIPv6(), protocol == v1.IPv4Protocol)
@@ -1689,6 +1717,27 @@ func createLBServiceWithIngressIP(cs kubernetes.Interface, namespace, name strin
 	svc, err = cs.CoreV1().Services(namespace).Create(context.TODO(), svc, metav1.CreateOptions{})
 	framework.ExpectNoError(err, "failed to create loadbalancer service")
 
+	// The OTE baremetal lane has no cloud provider or MetalLB to assign a
+	// LoadBalancer ingress IP, so fake one here: pick an unused IP in the
+	// nodes' primary subnet and patch it onto the Service's status. The
+	// egress service controller only cares that an ingress IP is present,
+	// not how it got there.
+	if infraprovider.Get().Name() == "openshift" {
+		nodes, err := cs.CoreV1().Nodes().List(context.TODO(), metav1.ListOptions{})
+		framework.ExpectNoError(err, "failed to list nodes to allocate a fake loadbalancer ingress IP")
+		gomega.Expect(nodes.Items).NotTo(gomega.BeEmpty(), "expected at least one node to allocate a fake loadbalancer ingress IP")
+		var ingressIP net.IP
+		if protocol == v1.IPv6Protocol {
+			ingressIP, err = allocators.NewPrimaryIPv6(nodes.Items[0].Name)
+		} else {
+			ingressIP, err = allocators.NewPrimaryIPv4(nodes.Items[0].Name)
+		}
+		framework.ExpectNoError(err, "must allocate a fake loadbalancer ingress IP")
+		svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: ingressIP.String()}}
+		svc, err = cs.CoreV1().Services(namespace).UpdateStatus(context.TODO(), svc, metav1.UpdateOptions{})
+		framework.ExpectNoError(err, "failed to set fake loadbalancer ingress IP")
+	}
+
 	gomega.Eventually(func() error {
 		svc, err = cs.CoreV1().Services(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 		if err != nil {
@@ -1945,6 +1994,16 @@ func setBlackholeRoutesOnRoutingTable(providerCtx infraapi.Context, nodeName, ip
 		return nil
 	})
 	framework.ExpectNoError(err, fmt.Sprintf("failed to set blackhole route to %s on node %s table %s, out: %s", ip, nodeName, table, out))
+}
+
+// tempEgressServiceYAMLPath returns a unique, guaranteed-writable path
+// (under TMPDIR) for an EgressService CRD manifest.
+func tempEgressServiceYAMLPath() string {
+	f, err := os.CreateTemp("", "egress_service-*.yaml")
+	framework.ExpectNoError(err, "failed to create temp file for egress service yaml")
+	path := f.Name()
+	f.Close()
+	return path
 }
 
 // Removes the blackhole route to the external container on the nodes.
