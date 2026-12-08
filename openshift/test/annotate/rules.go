@@ -14,8 +14,6 @@ var (
 	LabelToLabelMaps = map[string][]string{
 		"[Disabled:Unimplemented]": {
 			`[Feature:Service]`,
-			`[Feature:AdminNetworkPolicy]`,
-			`[Feature:BaselineNetworkPolicy]`,
 			`[Feature:EgressService]`,
 			`[Feature:EgressQos]`,
 			`[Feature:ExternalGateway]`,
