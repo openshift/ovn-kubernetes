@@ -86,15 +86,19 @@ func shouldIncludeTest(spec *extensiontests.ExtensionTestSpec) bool {
 	if strings.Contains(spec.Name, EIPSecondaryNetworkTestPrefix) && !ocpInfra.HasSecondaryHostEIPSupport() {
 		return false
 	}
-	// EgressIP host-networked pods tests require opening ports (30000 to 32767) on cluster nodes,
-	// which is not yet configured on bastion-based platforms.
-	// They are also excluded on clusters with UDN ARP/NDP flood disabled: the
-	// spec has failed there and, because failed specs keep their namespace
+	// This Service spec also needs the pre-configured secondary network: it
+	// attaches one to every node, which is a no-op on platforms whose nodes are
+	// not container engine containers, leaving its EgressIP unassignable.
+	if strings.Contains(spec.Name, "should work on secondary node interfaces") && !ocpInfra.HasSecondaryHostEIPSupport() {
+		return false
+	}
+	// Exclude this spec on clusters with UDN ARP/NDP flood disabled: it has
+	// failed there and, because failed specs keep their namespace
 	// (DeleteNamespaceOnFailure=false in the ext harness), the leftover
 	// primary UDN of its network joins the MAC binding mirror group and
 	// breaks the exact-set assertions of the no-flood specs that follow.
 	if strings.Contains(spec.Name, "Should validate the egress IP SNAT functionality against host-networked pods") &&
-		(ocpInfra.IsCloudPlatform() || ocpInfra.IsArpfloodDisabled()) {
+		ocpInfra.IsArpfloodDisabled() {
 		return false
 	}
 	// The no-flood MAC binding mirroring specs need two external containers
@@ -103,6 +107,14 @@ func shouldIncludeTest(spec *extensiontests.ExtensionTestSpec) bool {
 	// could pass without exercising two distinct hosts.
 	if strings.Contains(spec.Name, nofloodMACBindingDescribe) && ocpInfra.IsCloudPlatform() {
 		return false
+	}
+	// These specs require external container infrastructure and routable worker
+	// NodePorts or secondary host IPs.
+	if !ocpInfra.HasExternalContainerInfra() || ocpInfra.IsCloudPlatform() {
+		if strings.Contains(spec.Name, "should listen on each host addresses") ||
+			strings.Contains(spec.Name, "should handle IP fragments") {
+			return false
+		}
 	}
 	// On GCP, nodes have a /32 primary interface address
 	// (k8s.ovn.org/node-primary-ifaddr: {"ipv4":"10.0.128.x/32"}), so

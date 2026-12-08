@@ -64,7 +64,13 @@ func (h *baseInfra) ExecExternalContainerCommand(container api.ExternalContainer
 	return h.engine.ExecExternalContainerCommand(container, cmd)
 }
 
+// ExternalContainerPrimaryInterfaceName returns the host's interface name,
+// because primary network containers run with --network host and therefore see
+// the host's links rather than the engine's default "eth0".
 func (h *baseInfra) ExternalContainerPrimaryInterfaceName() string {
+	if h.hostNetworkInfo != nil && h.hostNetworkInfo.InfName != "" {
+		return h.hostNetworkInfo.InfName
+	}
 	return h.engine.ExternalContainerPrimaryInterfaceName()
 }
 
@@ -72,8 +78,8 @@ func (h *baseInfra) GetExternalContainerLogs(container api.ExternalContainer) (s
 	return h.engine.GetExternalContainerLogs(container)
 }
 
-func (h *baseInfra) GetExternalContainerPort() uint16 {
-	return h.engine.GetExternalContainerPort()
+func (h *baseInfra) GetExternalContainerPort(f *framework.Framework, cleanup api.ContextCleanUp) uint16 {
+	return h.engine.GetExternalContainerPort(f, cleanup)
 }
 
 func (h *baseInfra) GetExternalContainerNetworkInterface(ec api.ExternalContainer, network api.Network) (api.NetworkInterface, error) {
@@ -113,17 +119,27 @@ func (h *baseInfra) InfrastructureNetworkExclusions() (ipv4, ipv6 sets.Set[strin
 
 func (h *baseInfra) GetExternalContainerContextProvider(context *testcontext.TestContext) api.ExternalContainerContextProvider {
 	return &baseContextProvider{
-		parent: h,
-		engine: h.engine.WithTestContext(context),
+		parent:  h,
+		engine:  h.engine.WithTestContext(context),
+		cleanup: context,
 	}
 }
 
 // getOrCreateHostNetworkedContainer returns a cached host-networked container
 // or creates one on the remote host using podman with --network host.
-// These containers persist across the suite and are not cleaned up per-test.
+// Containers without listeners persist across the suite. Port-bearing
+// containers are deleted during per-test cleanup before releasing their port.
 func (h *baseInfra) getOrCreateHostNetworkedContainer(ec api.ExternalContainer, netInfo *api.NetworkInterface) (api.ExternalContainer, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if ec.ExtPort != 0 {
+		// A listener's port is part of its identity. This prevents another test
+		// from reusing a cached container whose command binds a different port.
+		portSuffix := fmt.Sprintf("-%d", ec.ExtPort)
+		if !strings.HasSuffix(ec.Name, portSuffix) {
+			ec.Name += portSuffix
+		}
+	}
 
 	if cached, ok := h.externalContainers[ec.Name]; ok {
 		framework.Logf("reusing cached host-networked container %q", ec.Name)
@@ -169,15 +185,47 @@ func (h *baseInfra) getOrCreateHostNetworkedContainer(ec api.ExternalContainer, 
 // host-networked container cache. For secondary network containers, it
 // delegates to the container engine (standard per-test lifecycle).
 type baseContextProvider struct {
-	parent *baseInfra
-	engine *container.Engine
+	parent  *baseInfra
+	engine  *container.Engine
+	cleanup api.ContextCleanUp
 }
 
 func (p *baseContextProvider) CreateExternalContainer(ec api.ExternalContainer) (api.ExternalContainer, error) {
 	if ec.Network != nil && ec.Network.Name() == p.parent.primaryNetworkName {
-		return p.parent.getOrCreateHostNetworkedContainer(ec, p.parent.hostNetworkInfo)
+		return p.createHostNetworkedContainer(ec, p.parent.hostNetworkInfo)
 	}
 	return p.engine.CreateExternalContainer(ec)
+}
+
+func (p *baseContextProvider) createHostNetworkedContainer(ec api.ExternalContainer, netInfo *api.NetworkInterface) (api.ExternalContainer, error) {
+	container, err := p.parent.getOrCreateHostNetworkedContainer(ec, netInfo)
+	if err != nil {
+		return api.ExternalContainer{}, err
+	}
+	if container.ExtPort != 0 {
+		// The port reservation is released by this context. Delete its cached
+		// listener first so the next allocation can bind the same port safely.
+		p.cleanup.AddCleanUpFn(func() error {
+			return p.deleteCachedExternalContainer(container)
+		})
+	}
+	return container, nil
+}
+
+func (p *baseContextProvider) deleteCachedExternalContainer(ec api.ExternalContainer) error {
+	p.parent.mu.Lock()
+	defer p.parent.mu.Unlock()
+
+	if _, cached := p.parent.externalContainers[ec.Name]; !cached {
+		return nil
+	}
+	framework.Logf("deleting cached host-networked container %q", ec.Name)
+	if err := p.engine.DeleteExternalContainer(ec); err != nil {
+		p.cleanup.RetainExternalContainerPort(ec.ExtPort)
+		return err
+	}
+	delete(p.parent.externalContainers, ec.Name)
+	return nil
 }
 
 func (p *baseContextProvider) DeleteExternalContainer(ec api.ExternalContainer) error {
