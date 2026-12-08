@@ -1274,6 +1274,8 @@ var AppendedAnnotations = map[string]string{
 
 	"Kubevirt Virtual Machines with user defined networks with ipamless localnet topology should maintain tcp connection with minimal downtime after succeeded live migration": "[Disabled:Unimplemented]",
 
+	"Kubevirt Virtual Machines with user defined networks with ipamless localnet topology should resolve the VM address from a peer after live migration with a northd recompute": "[Disabled:Unimplemented]",
+
 	"Kubevirt Virtual Machines with user defined networks with ipamless localnet topology should start multiple VMs with same hostname": "[Disabled:Unimplemented]",
 
 	"Load Balancer Service Tests with MetalLB Should ensure connectivity works on an external service when mtu changes in intermediate node": "[Disabled:Unimplemented]",
@@ -1962,6 +1964,10 @@ var AppendedAnnotations = map[string]string{
 
 	"e2e EgressQoS validation Should validate correct DSCP value on pod labels changes ipv6 pod": "[Disabled:Unimplemented]",
 
+	"e2e NetworkQoS validation Limits egress traffic by protocol and port through a NetworkQoS spec without destinations ipv4": "[Disabled:Unimplemented]",
+
+	"e2e NetworkQoS validation Limits egress traffic by protocol and port through a NetworkQoS spec without destinations ipv6": "[Disabled:Unimplemented]",
+
 	"e2e NetworkQoS validation Limits egress traffic targeting a pod by protocol and port through a NetworkQoS spec ipv4": "[Disabled:Unimplemented]",
 
 	"e2e NetworkQoS validation Limits egress traffic targeting a pod by protocol and port through a NetworkQoS spec ipv6": "[Disabled:Unimplemented]",
@@ -1987,6 +1993,8 @@ var AppendedAnnotations = map[string]string{
 	"e2e OVN/OVS metrics delivers OVS metrics from the standalone exporter": "[Suite:ovn-kubernetes/conformance/parallel]",
 
 	"e2e OVN/OVS metrics keeps the endpoint responsive to repeated scrapes": "[Suite:ovn-kubernetes/conformance/parallel]",
+
+	"e2e OVN/OVS metrics sets the leader metric when the cluster manager is the leader": "[Suite:ovn-kubernetes/conformance/parallel]",
 
 	"e2e br-int flow monitoring export validation Should validate flow data of br-int is sent to an external gateway with netflow v5": "[Disabled:Unimplemented]",
 
