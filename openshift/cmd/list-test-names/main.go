@@ -5,18 +5,13 @@ package main
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/openshift/test"
 )
 
 func main() {
-	var allTests []string
-	allTests = append(allTests, test.InformingTests...)
-	allTests = append(allTests, test.BlockingTests...)
-	sort.Strings(allTests)
-
-	for _, testName := range allTests {
+	for _, testName := range slices.Sorted(slices.Values(test.BlockingTests)) {
 		fmt.Println(testName)
 	}
 }
