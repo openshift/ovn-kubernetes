@@ -123,7 +123,7 @@ func TestBaremetalProviderMatchesBaseWithoutFixture(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := &testcontext.TestContext{}
 			gotV, gotErr := op((&baremetalInfra{base: base}).GetExternalContainerContextProvider(ctx))
-			wantV, wantErr := op(&baseContextProvider{parent: base, engine: base.engine.WithTestContext(ctx)})
+			wantV, wantErr := op(&baseContextProvider{parent: base, engine: base.engine.WithTestContext(ctx), cleanup: ctx})
 			if got, want := fmt.Sprintf("%v, %v", gotV, gotErr), fmt.Sprintf("%v, %v", wantV, wantErr); got != want {
 				t.Fatalf("baremetal provider differs from the base provider:\n got %s\nwant %s", got, want)
 			}
