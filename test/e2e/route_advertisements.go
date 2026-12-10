@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1664,6 +1665,25 @@ func newIsolationLayer2CUDN(name string) isolationCUDNGenerator {
 	}
 }
 
+// curlExitCodeRE finds the exit code a failed connectivity check gave up with.
+// The pod-to-X checks run through e2epodoutput.RunHostCmdWithFullOutput(),
+// which renders it as "command terminated with exit code 28", and the
+// host-to-X ones through infraprovider.Get().ExecK8NodeCommand(), which
+// renders it as "exit status 28". Both spellings are read.
+var curlExitCodeRE = regexp.MustCompile(`exit (?:code|status) ([0-9]+)`)
+
+// curlFailedWith reports whether the output of a connectivity check carries
+// one of the curl exit codes in expected, a comma separated list. Reading the
+// code out rather than searching the whole output for its digits is what keeps
+// a node port such as 30287, or an address, from passing for exit code 28.
+func curlFailedWith(out, expected string) bool {
+	match := curlExitCodeRE.FindStringSubmatch(out)
+	if match == nil {
+		return false
+	}
+	return slices.Contains(strings.Split(expected, ","), match[1])
+}
+
 var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 	ginkgo.DescribeTableSubtree("between advertised networks", func(cudnAGen, cudnBGen isolationCUDNGenerator) {
 		const nodePortBackendLabel = "nodeport-backend"
@@ -1671,16 +1691,28 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 		const remoteNodeBackend = "remote-node"
 		const nodePortNodeBackend = "nodeport-node"
 
-		// The pod-to-X tests use e2epodoutput.RunHostCmdWithFullOutput(), which
-		// returns output like "exit code 28" on error, while the host-to-X tests
-		// use infraprovider.Get().ExecK8NodeCommand()), which returns output like
-		// "exit status 28" ("status" rather than "code"). We just look for just
-		// "28" (and hope there are no false positives).
+		// The entries below hand one of the constants here to the table as the
+		// expected output of a connectivity check they expect to fail. The
+		// value is the set of exit codes curl is allowed to have failed with,
+		// comma separated; curlFailedWith reads it.
+		//
+		// curlConnectionTimeoutCode is "Operation timed out": nothing answered
+		// the probe at all, which is what a dropped connection looks like.
 		const curlConnectionTimeoutCode = "28"
 
-		// Currently only pod-to-X tests ever expect "connection refused", so we
-		// can match the longer error string.
-		const curlConnectionRefusedCode = "exit code 7"
+		// curlConnectionRefusedCode is "Failed to connect to host": the probe
+		// was answered, with a TCP reset or an ICMP error.
+		const curlConnectionRefusedCode = "7"
+
+		// curlConnectionBlockedCode accepts either of the two. Most of the
+		// entries expecting a failure are only about the connection not
+		// getting through, and whether it is dropped or refused is not the
+		// same everywhere: it depends on where along the path the traffic is
+		// stopped, and off kind also on what the fabric in between answers
+		// with - kind's bridge black-holes what it cannot deliver, while a
+		// bare metal network sends an ICMP error back. The entries that do
+		// mean to pin one of the two name it directly and say why.
+		const curlConnectionBlockedCode = curlConnectionTimeoutCode + "," + curlConnectionRefusedCode
 
 		// Label used to advertise both networks of a run with a single RA. Its
 		// value is unique per run, see isolationLabelValue below.
@@ -2247,7 +2279,14 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 								return fmt.Errorf("expected connectivity check to return error(%t), got %v, output %v", expectErr, err, out)
 							}
 							if expectedOutput != "" {
-								if !strings.Contains(out, expectedOutput) {
+								// A check expected to fail names the curl exit
+								// codes it accepts; one expected to succeed
+								// names what the server has to have answered.
+								if expectErr {
+									if !curlFailedWith(out, expectedOutput) {
+										return fmt.Errorf("expected connectivity check to fail with curl exit code %s, got %q", expectedOutput, out)
+									}
+								} else if !strings.Contains(out, expectedOutput) {
 									return fmt.Errorf("expected connectivity check to contain %q, got %q", expectedOutput, out)
 								}
 							}
@@ -2304,7 +2343,7 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 							curlOutput = getFirstCIDROfFamily(ipFamily, clientPodStatus.IPs).IP.String()
 							curlErr = false
 						} else {
-							curlOutput = curlConnectionTimeoutCode
+							curlOutput = curlConnectionBlockedCode
 							curlErr = true
 						}
 						return clientPod.Name, clientPod.Namespace, net.JoinHostPort(getFirstCIDROfFamily(ipFamily, srvPodStatus.IPs).IP.String(), "8080") + "/clientip",
@@ -2330,7 +2369,7 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 							curlOutput = getFirstCIDROfFamily(ipFamily, clientPodStatus.IPs).IP.String()
 							curlErr = false
 						} else {
-							curlOutput = curlConnectionTimeoutCode
+							curlOutput = curlConnectionBlockedCode
 							curlErr = true
 						}
 						return clientPod.Name, clientPod.Namespace, net.JoinHostPort(getFirstCIDROfFamily(ipFamily, srvPodStatus.IPs).IP.String(), "8080") + "/clientip",
@@ -2345,7 +2384,7 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 						srvPodStatus, err := getPodAnnotationForAttachment(srvPod, namespacedName(srvPod.Namespace, cudnB.Name))
 						framework.ExpectNoError(err)
 						return clientPod.Name, clientPod.Namespace, net.JoinHostPort(getFirstCIDROfFamily(ipFamily, srvPodStatus.IPs).IP.String(), "8080") + "/clientip",
-							curlConnectionTimeoutCode, true
+							curlConnectionBlockedCode, true
 					}),
 				ginkgo.Entry("pod in the default network should not be able to access an advertised UDN pod on a different node",
 					func(ipFamily utilnet.IPFamily) (clientName string, clientNamespace string, dst string, expectedOutput string, expectErr bool) {
@@ -2356,12 +2395,12 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 						srvPodStatus, err := getPodAnnotationForAttachment(srvPod, namespacedName(srvPod.Namespace, cudnA.Name))
 						framework.ExpectNoError(err)
 						return clientPod.Name, clientPod.Namespace, net.JoinHostPort(getFirstCIDROfFamily(ipFamily, srvPodStatus.IPs).IP.String(), "8080") + "/clientip",
-							curlConnectionTimeoutCode, true
+							curlConnectionBlockedCode, true
 					}),
 				ginkgo.Entry("pod in the default network should not be able to access a UDN service",
 					func(ipFamily utilnet.IPFamily) (clientName string, clientNamespace string, dst string, expectedOutput string, expectErr bool) {
 						return podNetDefault.Name, podNetDefault.Namespace, net.JoinHostPort(getFirstIPStringOfFamily(ipFamily, svcNodePortNetA.Spec.ClusterIPs), "8080") + "/clientip",
-							curlConnectionTimeoutCode, true
+							curlConnectionBlockedCode, true
 					}),
 				ginkgo.Entry("pod in the UDN should be able to access a service in the same network",
 					func(ipFamily utilnet.IPFamily) (clientName string, clientNamespace string, dst string, expectedOutput string, expectErr bool) {
@@ -2370,7 +2409,7 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 				ginkgo.Entry("pod in the UDN should not be able to access a default network service",
 					func(ipFamily utilnet.IPFamily) (clientName string, clientNamespace string, dst string, expectedOutput string, expectErr bool) {
 						err := true
-						out := curlConnectionTimeoutCode
+						out := curlConnectionBlockedCode
 						if cudnATemplate.Spec.Network.Topology == udnv1.NetworkTopologyLayer2 {
 							// FIXME: prevent looping of traffic in L2 UDNs
 							// bad behaviour: packet is looping from management port -> breth0 -> GR -> management port -> breth0 and so on
@@ -2405,7 +2444,7 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 				ginkgo.Entry("pod in the UDN should not be able to access a service in a different UDN",
 					func(ipFamily utilnet.IPFamily) (clientName string, clientNamespace string, dst string, expectedOutput string, expectErr bool) {
 						return podsNetA[0].Name, podsNetA[0].Namespace, net.JoinHostPort(getFirstIPStringOfFamily(ipFamily, svcNodePortNetB.Spec.ClusterIPs), "8080") + "/clientip",
-							curlConnectionTimeoutCode, true
+							curlConnectionBlockedCode, true
 					}),
 				ginkgo.Entry("host to a local UDN pod should not work",
 					func(ipFamily utilnet.IPFamily) (clientName string, clientNamespace string, dst string, expectedOutput string, expectErr bool) {
@@ -2415,7 +2454,7 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 						srvPodStatus, err := getPodAnnotationForAttachment(srvPod, namespacedName(srvPod.Namespace, cudnA.Name))
 						framework.ExpectNoError(err)
 						return clientNode, "", net.JoinHostPort(getFirstCIDROfFamily(ipFamily, srvPodStatus.IPs).IP.String(), "8080") + "/clientip",
-							curlConnectionTimeoutCode, true
+							curlConnectionBlockedCode, true
 					}),
 				ginkgo.Entry("host to a different node UDN pod should not work",
 					func(ipFamily utilnet.IPFamily) (clientName string, clientNamespace string, dst string, expectedOutput string, expectErr bool) {
@@ -2426,7 +2465,7 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 						srvPodStatus, err := getPodAnnotationForAttachment(srvPod, namespacedName(srvPod.Namespace, cudnA.Name))
 						framework.ExpectNoError(err)
 						return clientNode, "", net.JoinHostPort(getFirstCIDROfFamily(ipFamily, srvPodStatus.IPs).IP.String(), "8080") + "/clientip",
-							curlConnectionTimeoutCode, true
+							curlConnectionBlockedCode, true
 					}),
 				ginkgo.Entry("UDN pod to local node should not work",
 					func(ipFamily utilnet.IPFamily) (clientName string, clientNamespace string, dst string, expectedOutput string, expectErr bool) {
@@ -2779,7 +2818,7 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 							nodeIP = nodeIPv6
 						}
 						nodePortA := svcNodePortETPLocalNetA.Spec.Ports[0].NodePort
-						return clientPod.Name, clientPod.Namespace, net.JoinHostPort(nodeIP, fmt.Sprint(nodePortA)) + "/hostname", curlConnectionTimeoutCode, true
+						return clientPod.Name, clientPod.Namespace, net.JoinHostPort(nodeIP, fmt.Sprint(nodePortA)) + "/hostname", curlConnectionBlockedCode, true
 					}),
 				ginkgo.Entry("[ETP=LOCAL] Default network pod to different node nodeport service in UDN network should work",
 					func(ipFamily utilnet.IPFamily) (clientName string, clientNamespace string, dst string, expectedOutput string, expectErr bool) {
