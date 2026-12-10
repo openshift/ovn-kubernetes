@@ -10,7 +10,7 @@ what went wrong.
 
 ### How It Works
 
-1. **Coredump collection is enabled** via `ENABLE_COREDUMPS=true` in KIND clusters.
+1. **Coredump collection is enabled** via `ENABLE_COREDUMPS=true` in KinD clusters.
    This sets up:
    - `kernel.core_pattern` to pipe coredumps to `/tmp/kind/logs/coredumps/`
    - `GOTRACEBACK=crash` environment variable for Go binaries (required for Go to
@@ -25,7 +25,9 @@ what went wrong.
    searches all containers for the crashed binary and copies it alongside the coredump.
 
 4. **Artifacts are uploaded** to GitHub Actions and can be downloaded from the job's
-   artifacts section.
+   artifacts section. Failed E2E lanes also upload their coredumps for an isolated
+   post-processing job. That job extracts every available trace, prints them in one
+   job log, and uploads one combined trace artifact for the PR comment workflow.
 
 ### Downloading Artifacts
 
@@ -38,6 +40,26 @@ job page. Extract it to find:
 └── binaries/
     └── ovnkube                         # Matching binary
 ```
+
+### Automated Stack Trace Extraction
+
+The `contrib/coredump/extract-stacktraces.sh` script accepts either a tar archive
+of exported KinD logs or an extracted `coredumps` directory and writes stack
+traces to a local directory:
+
+```bash
+./contrib/coredump/extract-stacktraces.sh kind-logs.tar.gz stacktraces
+./contrib/coredump/extract-stacktraces.sh kind-logs/coredumps stacktraces
+```
+
+The script supports three image families: Fedora `ovn-daemonset` C binaries,
+Go binaries, and FRR daemons from the Alpine-based `quay.io/frrouting/frr`
+image. It selects GDB or Delve from the collected binary and image metadata,
+then batches coredumps that can share one debugger container. Fedora OVN traces
+install the matching runtime and debuginfo RPMs from Koji; FRR traces use the
+exact recorded image and its bundled split debug files. Docker and network
+access are required. Set `OCI_BIN` to use another Docker-compatible container
+runtime, or `GO_DEBUG_IMAGE` to override the Fedora image that provides Delve.
 
 ### Debugging with Delve
 
@@ -183,7 +205,7 @@ You need:
      --platform linux/amd64 \
      -v "$(pwd):/coredumps:ro" \
      --name ovn-debug \
-     quay.io/fedora/fedora:43 \
+     quay.io/fedora/fedora:44 \
      bash
    ```
 
@@ -200,13 +222,13 @@ You need:
    strings /coredumps/binaries/ovn-northd | grep -E '{"type":"rpm".*ovn' | head -1
    ```
 
-   Example output: `{"type":"rpm","name":"ovn","version":"26.03.1-50.fc43"...}`
+   Example output: `{"type":"rpm","name":"ovn","version":"26.03.2-122.fc44"...}`
 
 4. **Download and install OVN packages from koji**:
 
    ```bash
    # Download the exact build (replace version as needed)
-   koji download-build ovn-26.03.1-50.fc43 --arch=x86_64
+   koji download-build ovn-26.03.2-122.fc44 --arch=x86_64
 
    # Install with dependency resolution
    dnf install -y ./ovn-*.rpm
@@ -216,7 +238,7 @@ You need:
 
    ```bash
    # Download all debuginfo packages for this OVN build
-   koji download-build ovn-26.03.1-50.fc43 --debuginfo --arch=x86_64
+   koji download-build ovn-26.03.2-122.fc44 --debuginfo --arch=x86_64
 
    # Install all debuginfo packages (important: install ALL of them)
    dnf install -y ./ovn-debuginfo-*.rpm \
@@ -269,7 +291,7 @@ You need:
 
 ### Local Development
 
-To enable coredump collection in a local KIND cluster:
+To enable coredump collection in a local KinD cluster:
 
 ```bash
 ENABLE_COREDUMPS=true ./contrib/kind.sh

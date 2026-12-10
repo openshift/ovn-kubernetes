@@ -1115,7 +1115,6 @@ var _ = ginkgo.Describe("test e2e inter-node connectivity between worker nodes",
 		var ciWorkerNodeDst string
 		dstPingPodName := "e2e-dst-ping-pod"
 		command := []string{"bash", "-c", "sleep 20000"}
-		// non-ha ci mode runs a named set of nodes with a prefix of ovn-worker
 		nodes, err := e2enode.GetBoundedReadySchedulableNodes(context.TODO(), f.ClientSet, 2)
 		framework.ExpectNoError(err)
 		if len(nodes.Items) < 2 {
@@ -1701,9 +1700,11 @@ var _ = ginkgo.Describe("e2e ingress traffic validation", func() {
 			}
 			ginkgo.By("Adding ip addresses to each node")
 			// add new secondary IP from node subnet to all nodes, if the cluster is v6 add an ipv6 address
-			var newIP string
 			newNodeAddresses = make([]string, 0)
 			for i, node := range nodes.Items {
+				// Declared per iteration so that each cleanup closure below removes
+				// the address it added.
+				var newIP string
 				if utilnet.IsIPv6String(e2enode.GetAddresses(&node, v1.NodeInternalIP)[0]) {
 					newIP = "fc00:f853:ccd:e794::" + strconv.Itoa(i)
 				} else {
@@ -1717,7 +1718,7 @@ var _ = ginkgo.Describe("e2e ingress traffic validation", func() {
 				providerCtx.AddCleanUpFn(func() error {
 					_, err := infraprovider.Get().ExecK8NodeCommand(node.Name, []string{"ip", "addr", "del", newIP, "dev", deploymentconfig.Get().ExternalBridgeName()})
 					if err != nil {
-						framework.Logf("failed to add new Addresses to node %s: %v", node.Name, err)
+						framework.Logf("failed to delete address %s from node %s: %v", newIP, node.Name, err)
 					}
 					return nil
 				})
@@ -2009,7 +2010,7 @@ var _ = ginkgo.Describe("e2e br-int flow monitoring export validation", func() {
 							CaptureStdout: true,
 							CaptureStderr: true,
 						}
-						rawUUID, stderr, execErr := e2epod.ExecWithOptions(f, getSFlowExecOptions)
+						rawUUID, stderr, execErr := e2epod.Exec(f.TContext(context.TODO()), getSFlowExecOptions)
 						if execErr != nil {
 							framework.Logf("waiting for sflow row on %s: query failed: %v, stderr: %s",
 								ovnKubeNodePod.Name, execErr, stderr)
@@ -2033,7 +2034,7 @@ var _ = ginkgo.Describe("e2e br-int flow monitoring export validation", func() {
 						CaptureStdout: true,
 						CaptureStderr: true,
 					}
-					_, setStderr, setErr := e2epod.ExecWithOptions(f, setSFlowExecOptions)
+					_, setStderr, setErr := e2epod.Exec(f.TContext(context.TODO()), setSFlowExecOptions)
 					if setErr != nil {
 						framework.Logf("skipping sflow sampling tuning on %s: failed to set sampling/polling for row %s: %v, stderr: %s",
 							ovnKubeNodePod.Name, sFlowUUID, setErr, setStderr)
@@ -2089,7 +2090,7 @@ var _ = ginkgo.Describe("e2e br-int flow monitoring export validation", func() {
 					CaptureStderr: true,
 				}
 
-				targets, stderr, execErr := e2epod.ExecWithOptions(f, execOptions)
+				targets, stderr, execErr := e2epod.Exec(f.TContext(context.TODO()), execOptions)
 				framework.Logf("execOptions are %v", execOptions)
 				if execErr != nil {
 					framework.Failf("could not lookup ovs %s targets: %v", protocolStr, stderr)

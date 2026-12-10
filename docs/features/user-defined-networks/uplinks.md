@@ -32,7 +32,7 @@ Enable it by passing `--enable-uplink` to the ovnkube components (this requires
     enableUplink: true
 ```
 
-* kind: pass `--multi-network-enable` (`-mne`), `--network-segmentation-enable`
+* KinD: pass `--multi-network-enable` (`-mne`), `--network-segmentation-enable`
   (`-nse`), and `--uplink-enable` (`-ue`) to `contrib/kind.sh`
 
 A `ClusterUserDefinedNetwork` keeps its `spec.uplinks` field regardless of the
@@ -131,7 +131,10 @@ For non-DPU deployments, the administrator provisions the OVS bridge before the
 
 * An internal interface named by `hostInterfaceName`.
 * One physical uplink port that reaches the external network.
-* The expected IP addresses and default gateways on the internal interface.
+* The expected IP addresses on the internal interface. Default gateways are
+  optional: an uplink without them is valid, and discovery polls for missing
+  gateways (see the default gateway discussion under DPU
+  Deployments, which applies to regular deployments as well).
 * Link state up on the bridge, internal interface, and physical uplink.
 * MTU configured consistently on the physical NIC, bridge, and bridge ports.
 
@@ -147,7 +150,10 @@ or if the bridge has no discoverable physical uplink.
 
 After discovery succeeds, ovnkube-node updates the per-node `UplinkState` with
 the resolved bridge name, MAC address, IP addresses, and default gateways.
-OVN-Kubernetes then uses that state to build the CUDN gateway configuration.
+OVN-Kubernetes then uses that state to build the CUDN gateway configuration. Gateway
+reconciliation waits for UplinkState creation and discovery updates through
+informer events. Missing or unresolved discovery data does not trigger periodic
+retries; failures programming or removing gateway configuration still retry.
 
 ## DPU Deployments
 
@@ -155,10 +161,19 @@ DPU deployments split Uplink discovery across the host and DPU components:
 
 * The DPU-host ovnkube-node reads `hostInterfaceName`, discovers the host-side
   MAC address, IP addresses, and default gateways, and writes that data to
-  `UplinkState`.
-* The DPU ovnkube-node reads the same `UplinkState`, uses the host MAC address
-  to find the DPU-local representor and OVS bridge, validates the bridge, and
-  writes `status.ovsBridge.name`.
+  `UplinkState`. When the host interface is an SR-IOV function, it also
+  writes the PF index — and, for a VF, the VF index — to
+  `status.hostFunction`.
+* The DPU ovnkube-node reads the same `UplinkState` and finds the DPU-local
+  representor and OVS bridge: with `status.hostFunction` it resolves the PF
+  or VF representor directly from the published indices, and a representor
+  resolved this way must peer with the published host MAC, the uplink's
+  identity, whenever that peer MAC is readable. Without
+  `status.hostFunction`, and when the published indices do not resolve, it
+  scans bridges for the representor whose host-side peer has the published
+  MAC address. Index resolution covers PF indices 0 and 1 on the default
+  controller; other layouts resolve through the MAC scan. It then validates
+  the bridge and writes `status.ovsBridge.name`.
 * Once both sides have published the required data, the `UplinkState` becomes
   `Resolved=True`.
 
@@ -170,6 +185,65 @@ to the host uplink path.
 The same MTU requirement applies in DPU deployments. The host-side interface,
 DPU representor, DPU OVS bridge, and physical uplink must be configured
 consistently by the platform.
+
+Host-originated traffic towards the uplink (host services, node processes)
+follows the host routing tables. On-link destinations are reachable with no
+extra configuration; only when such traffic must reach destinations beyond
+the uplink subnet does it need a suitable host route, such as a specific
+static route or a default route on the host interface.
+Alternatively, a BGP speaker on the host can learn those routes from FRR on
+the DPU; setting that up is outside the scope of OVN-Kubernetes.
+Pod-to-uplink traffic is forwarded by the OVN gateway router on the DPU
+without a host routing lookup. The gateway router uses the discovered default
+gateways and, for advertised networks, imported FRR-learned routes. Programming
+the discovered defaults still depends on host route discovery; the packets
+themselves do not traverse host routing. An `UplinkState` with an empty
+`status.defaultGateways` reports that no default gateway route was discovered
+on the host interface; discovery keeps re-polling the host routes (in the
+interface's VRF routing table when it is enslaved to a VRF) while an addressed
+IP family lacks a gateway, and publishes newly discovered default gateways.
+Discovery selects the lowest-metric defaults per IP family through the selected
+host interface, including embedded multipath next hops. When those next hops
+carry unequal weights, only the heaviest ones are kept: neither `UplinkState`
+nor the programmed routes can express weights, so the lighter paths are omitted
+rather than promoted to equal-cost paths. It publishes the distinct gateways in
+deterministic order, up to 256 total across both IP families per node and
+Uplink. Each network on the uplink installs the published gateways for its
+configured IP families as default routes on its OVN gateway router.
+
+With VRF-Lite (`targetVRF: auto`), OVN-Kubernetes moves the selected host
+interface into the CUDN VRF and preserves its existing static and DHCP routes,
+including default routes. Discovery reads those defaults from the CUDN VRF
+and publishes the gateways for use by the OVN gateway router.
+
+An uplink without a default gateway is valid, so no condition degrades when
+one is missing. Platform monitoring can alert on an empty
+`status.defaultGateways` where a default gateway is expected.
+
+Polling stops once every addressed family has a gateway; later changes need
+another reconciliation trigger ([#6784](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/6784)).
+The API limit of 256 gateways accommodates 128 per family, twice
+[Cumulus Linux's default of 64 BGP multipaths](https://docs.nvidia.com/networking-ethernet-software/cumulus-linux-518/Layer-3/Border-Gateway-Protocol-BGP/Optional-BGP-Configuration/),
+and discovery reports `GatewayInfoUnavailable` if the limit is exceeded.
+
+The two traffic paths toward the uplink:
+
+```mermaid
+flowchart TB
+    host["host process<br/>(off-subnet destination)"] -->|"host routing tables:<br/>static or BGP-learned routes"| uplink["physical uplink"]
+    pod["pod"] -->|OVN datapath| gr["OVN gateway router (DPU)"]
+    gr -->|"discovered default gateways and<br/>FRR-learned routes (advertised networks)"| uplink
+```
+
+Default gateway discovery for a VRF-Lite Uplink:
+
+```mermaid
+flowchart LR
+    poll["discovery reads the interface's<br/>routes in the CUDN VRF"] -->|no default route| empty["status.defaultGateways: []<br/>no condition degrades"]
+    empty -->|re-poll| poll
+    poll -->|default route present| pub["status.defaultGateways<br/>published"]
+    pub --> gr["default routes on the<br/>OVN gateway router"]
+```
 
 ## UplinkState and Conditions
 
@@ -210,14 +284,18 @@ status:
 ```
 
 The `Resolved` condition reports node-local host interface and OVS bridge
-discovery. The `GatewayReady` condition reports aggregate gateway programming
-for every CUDN active on this Uplink and node. This includes bridge mappings,
+discovery. The `GatewayReady` condition reports aggregate results from CUDN
+gateway programming on this Uplink and node. This includes bridge mappings,
 physical patch ports, per-network bridge configuration, OpenFlow, and VRF
-attachment. When the active CUDN set changes, `GatewayReady` first becomes
-`False` with reason `GatewayConfigurationPending` and returns to `True` only
-after the complete active set converges. A gateway programming failure does not
-change discovery `Resolved`; the CUDN-specific `UplinksReady` condition reflects
-both states.
+attachment. With no reported CUDNs, `GatewayReady=True` with reason
+`NoActiveCUDNs`. A successful CUDN result changes the reason to
+`GatewayConfigured`; a reported programming failure changes the condition to
+`False` with a reason that identifies the failing operation. A gateway
+programming failure does not change discovery `Resolved`; the CUDN-specific
+`UplinksReady` condition reflects both states. In split DPU mode the host-side
+share of gateway programming, the VRF attachment of the Uplink gateway
+interface on the DPU-Host, is reported separately on the `HostGatewayReady`
+condition, and the CUDN `UplinksReady` condition requires both.
 
 The `Uplink` object reports aggregate status:
 
@@ -269,6 +347,23 @@ metadata:
 When one or more CUDNs reference an `Uplink`, OVN-Kubernetes keeps a finalizer
 on the `Uplink` so it cannot be deleted while still selected by a CUDN.
 
+`UplinkState` objects are exclusively owned by OVN-Kubernetes and recover from
+out-of-band deletion: if an `UplinkState` is deleted directly (for example with
+`kubectl delete`), ovnkube-node recreates it without a restart, discovery
+republishes `Resolved=True`, and each active CUDN reports its gateway result
+against the recreated object's UID and configuration. The CUDN returns to
+`UplinksReady=True` after that report. An `UplinkState` is not recreated when
+its `Uplink` is terminating (its `UplinkState` objects are deleted on purpose
+during teardown), no longer exists, or no longer selects the node.
+
+The OVS bridge an `Uplink` selects is administrator-owned and may be deleted
+while a CUDN is still active on it. ovnkube-node keeps running: discovery
+reports `Resolved=False`, the active CUDNs tear down their gateway programming
+on that node and report `GatewayReady=False`, and the OpenFlow manager stops
+syncing flows to the missing bridge until the CUDNs are gone from it. Once the
+bridge is recreated and resolved again, the CUDNs are reprogrammed through the
+usual configuration-change path.
+
 The CUDN reports a CUDN-specific `UplinksReady` condition. This condition is
 computed from the active nodes for that CUDN, not directly from aggregate
 `Uplink.status`. This matters with Dynamic UDN, where two CUDNs can reference
@@ -276,6 +371,37 @@ the same `Uplink` but be active on different nodes.
 
 For a CUDN that does not set `spec.uplinks`, `UplinksReady=True` and existing
 gateway behavior is preserved.
+
+### Gateway Lifecycle and Configuration Changes
+
+OVN-Kubernetes keeps gateway programming for active CUDNs synchronized with
+the resolved Uplink configuration. If the selected host interface, OVS bridge,
+MAC address, IP addresses, or default gateways change, each active CUDN is
+reprogrammed and reports its result for that exact UplinkState object and input
+configuration. Results from a deleted, recreated, or subsequently changed
+UplinkState are discarded. A failed current reconfiguration is visible through
+`GatewayReady=False` and is retried.
+
+`GatewayReady` is an Uplink/node aggregate rather than per-CUDN status. When no
+CUDN has reported programming, `NoActiveCUDNs` keeps a newly active CUDN's
+`UplinksReady` condition false until its first result arrives. If other CUDNs
+already report successful programming on the same Uplink and node, adding one
+more CUDN does not temporarily change the shared condition to false. A later
+failure from that CUDN changes the aggregate condition to false. Precise
+in-progress readiness for each CUDN would require per-CUDN, per-node status.
+
+If an Uplink stops selecting a node, ovnkube-node withdraws the active CUDN
+gateway programming before deleting the node's `UplinkState`. Selecting the
+node again creates a fresh lifecycle and programs the gateways from newly
+resolved state. By contrast, recreating an `UplinkState` with an unchanged
+resolved configuration restores its readiness condition without disrupting
+working gateway programming.
+
+When a node is deleted, its ovnkube-node is no longer there to remove the
+node's `UplinkState` objects, and they are not garbage collected with the node
+because their owner is the `Uplink`. OVN-Kubernetes deletes them across all
+`Uplink` objects as soon as it observes the node deletion, so `UplinkState`
+listings only show nodes that exist.
 
 ## Dynamic UDN
 
@@ -307,10 +433,39 @@ deployments, the DPU-local bridge interface is attached to the CUDN VRF on the
 DPU side. FRR peers in that VRF, and ovnkube reflects the routes learned in
 that VRF into the OVN gateway routers for the CUDN.
 
+On enslavement and release, OVN-Kubernetes migrates the interface's eligible
+unicast routes into and out of the VRF routing table. This includes the
+kernel-protocol prefix routes of `noprefixroute` addresses (for example on
+NetworkManager-managed interfaces) and excludes routes that OVN-Kubernetes or
+routing daemons such as FRR program per routing domain themselves. The
+migration is one-shot: an agent that keeps reconciling its routes only into
+the main table, such as NetworkManager on a lease renewal, leaves the migrated
+copy stale until the next enslavement.
+
+```text
+             OVN-Kubernetes           kernel              main-table agent
+ enslave     capture main routes ---> purges iface routes
+             restore into VRF
+ (running)                                                updates main only:
+                                                          VRF copy now stale
+ release     capture VRF routes ----> purges iface routes
+             restore into main
+ re-enslave  capture main routes ---> purges iface routes
+             restore into VRF: copy fresh again
+```
+
 Multiple Dynamic CUDNs may use the same Uplink with `targetVRF: auto` when
 their active node sets do not overlap. If more than one such CUDN becomes
 active on the same node, the Uplink bridge cannot be attached to both CUDN
 VRFs and OVN-Kubernetes reports `UplinkConfigurationConflict`.
+
+For every primary CUDN, OVN-Kubernetes publishes the name of the Linux VRF
+device it creates on every node where the network is present in the CUDN
+`status.vrfName` field. Consumers that must name the VRF explicitly, such as
+FRRConfiguration authors filling in the routers `vrf` field, should read this
+value instead of deriving it: the derivation rule (the CUDN name when it fits
+within the kernel's 15-character interface name limit, an ID-derived name
+otherwise) is an internal implementation detail that may change.
 
 Example RouteAdvertisements for VRF-Lite:
 
@@ -404,9 +559,10 @@ Common problems:
   carries the cause, for example `HostInterfaceNotFound` when the selected
   `hostInterfaceName` does not exist on the DPU-Host, or
   `GatewayInfoUnavailable` when the interface has no IP addresses yet.
-* `UplinkState` with `GatewayReady` condition status `False` and reason
-  `GatewayConfigurationPending`: the active CUDN set changed and complete
-  gateway programming has not converged yet.
+* `UplinkState` with `GatewayReady` condition status `True` and reason
+  `NoActiveCUDNs`: no active CUDN gateway has reported programming on this
+  Uplink and node. An active CUDN waits for its first result before reporting
+  `UplinksReady=True`.
 * `UplinkState` with `GatewayReady` condition status `False` and reason
   `UplinkBridgeMappingFailed`: OVN-Kubernetes could not configure the CUDN
   bridge mappings or discover a physical patch port on the resolved OVS bridge.
@@ -419,6 +575,11 @@ Common problems:
 * `UplinkState` with `GatewayReady` condition status `False` and reason
   `UplinkConfigurationConflict`: the resolved Uplink bridge is already
   attached to a different VRF on this node.
+* `UplinkState` with `HostGatewayReady` condition status `False` (split DPU
+  mode only): host-side gateway programming failed on the DPU-Host, for
+  example reason `UplinkVRFAttachmentFailed` when the Uplink gateway
+  interface could not be attached to or detached from the CUDN routing
+  domain on the DPU-Host.
 * CUDN with `UplinksReady` condition status `False` and reason
   `UplinkNotResolvedForNode`: at least one active node for the CUDN does not have
   a matching `UplinkState` with `Resolved=True`.
@@ -439,10 +600,37 @@ Common problems:
   supported with Uplinks.
 
 In split DPU mode each `UplinkState` condition has a single writer: the
-DPU-Host publishes the host interface data and the `HostDataReady` condition,
-while ovnkube-node on the DPU publishes `Resolved` and `GatewayReady`. Bridge
-reasons (`BridgeNotFound`, `BridgeUplinkNotFound`) therefore always describe
-OVS on the DPU, and `HostDataReady` reasons always describe the DPU-Host.
+DPU-Host publishes the host interface data and the `HostDataReady` and
+`HostGatewayReady` conditions, while ovnkube-node on the DPU publishes
+`Resolved` and `GatewayReady`. Bridge reasons (`BridgeNotFound`,
+`BridgeUplinkNotFound`) therefore always describe OVS on the DPU, and
+`HostDataReady`/`HostGatewayReady` reasons always describe the DPU-Host.
+
+In DPU deployments, FRR peering and route import happen on the DPU:
+BGP-learned routes are not propagated to the DPU-Host's CUDN VRF.
+Host-originated traffic toward destinations beyond the host interface's
+subnet therefore requires a suitable host route: a static route, a default
+route preserved into the CUDN VRF across enslavement, or a route learned by a
+separately configured host BGP speaker. On-link host traffic uses the connected
+subnet route. Pod traffic uses the DPU gateway router, whose routes come from
+the published default gateways and, for advertised networks, imported BGP
+routes.
+
+```text
+             DPU                                DPU-Host
+ +---------------------------+      +----------------------------+
+ | FRR --- BGP peering       |      | CUDN VRF                   |
+ |          |                |      |  - no BGP-learned routes   |
+ |          v                |      |  - preserved default       |
+ | CUDN route-import VRF     |      |    gateway route           |
+ |          | imported       |      |    (or host-side FRR)      |
+ |          v                |      +-------------+--------------+
+ | CUDN gateway router (OVN) |                    |
+ +-------------+-------------+                    | host-originated
+               | pod traffic                      | traffic
+               v                                  v
+             Uplink <-----------------------------+
+```
 
 ## References
 

@@ -4,6 +4,7 @@
 package controller
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"sync"
@@ -59,7 +60,7 @@ type Controller interface {
 
 type ReconcilerConfig struct {
 	RateLimiter workqueue.TypedRateLimiter[string]
-	Reconcile   func(key string) error
+	Reconcile   func(context.Context, string) error
 	// How many workers should be started for this reconciler.
 	Threadiness int
 	// MaxAttempts is the number of times a key will be reconciled before giving
@@ -67,12 +68,12 @@ type ReconcilerConfig struct {
 	// to retry forever.
 	MaxAttempts int
 	// HandleError when MaxRetries has been reached
-	HandleError func(key string, err error) error
+	HandleError func(ctx context.Context, key string, err error) error
 }
 
 type ControllerConfig[T any] struct {
 	RateLimiter workqueue.TypedRateLimiter[string]
-	Reconcile   func(key string) error
+	Reconcile   func(context.Context, string) error
 	// How many workers should be started for this controller.
 	Threadiness int
 	// MaxAttempts is the number of times a key will be reconciled before giving
@@ -80,13 +81,25 @@ type ControllerConfig[T any] struct {
 	// retry forever.
 	MaxAttempts int
 	// HandleError when MaxRetries has been reached
-	HandleError func(key string, err error) error
+	HandleError func(ctx context.Context, key string, err error) error
 
 	Informer cache.SharedIndexInformer
 	Lister   func(selector labels.Selector) (ret []*T, err error)
 	// ObjNeedsUpdate tells if object should be reconciled.
 	// May be called with oldObj = nil on Add, won't be called on Delete.
 	ObjNeedsUpdate func(oldObj, newObj *T) bool
+	// OnDelete, if non-nil, is invoked synchronously from the informer's delete
+	// handler with the last-known object (unwrapped from a
+	// cache.DeletedFinalStateUnknown tombstone when the delete was missed and
+	// detected on relist). It runs in informer-delivery order, before the
+	// object's key is enqueued for Reconcile. This is the only place a consumer
+	// can observe a deleted object's content: Reconcile receives just a key, by
+	// which point the object is gone from the lister. Use it to react to a
+	// deletion whose effect depends on the deleted object's own fields (e.g. to
+	// re-queue a related object identified only by a field on the deleted one).
+	// It must be fast and non-blocking since it runs on the informer's handler
+	// goroutine. Optional; nil preserves existing behavior.
+	OnDelete func(obj *T)
 }
 
 // controller has the basic functionality, and may have some wrappers to provide
@@ -137,7 +150,7 @@ func NewController[T any](name string, config *ControllerConfig[T]) Controller {
 		c.config.MaxAttempts = DefaultMaxAttempts
 	}
 	if c.config.HandleError == nil {
-		c.config.HandleError = func(_ string, err error) error {
+		c.config.HandleError = func(_ context.Context, _ string, err error) error {
 			utilruntime.HandleError(err)
 			return nil
 		}
@@ -251,6 +264,16 @@ func (c *controller[T]) onUpdate(oldObjInterface, newObjInterface interface{}) {
 }
 
 func (c *controller[T]) onDelete(objInterface interface{}) {
+	if c.config.OnDelete != nil {
+		// OnDelete is an auxiliary, best-effort hook. If the object can't be
+		// extracted (deletedObj logged and returned nil), we intentionally do
+		// not return: enqueueing the key below is the primary, level-driven
+		// behavior and must still run so the deletion gets reconciled.
+		if obj := c.deletedObj(objInterface); obj != nil {
+			c.config.OnDelete(obj)
+		}
+	}
+
 	// A deletion that the watch missed (detected later by a relist) is
 	// delivered as a DeletedFinalStateUnknown wrapper, not as the object
 	// itself. This key func handles both; the plain one errors on the
@@ -261,6 +284,28 @@ func (c *controller[T]) onDelete(objInterface interface{}) {
 		return
 	}
 	c.queue.Add(key)
+}
+
+// deletedObj extracts the typed object from a delete event, unwrapping a
+// cache.DeletedFinalStateUnknown tombstone (delivered when a delete was missed
+// and detected later on relist) to its last-known object. It logs and returns
+// nil if the (unwrapped) object is not of the expected type.
+func (c *controller[T]) deletedObj(objInterface interface{}) *T {
+	obj := objInterface
+	if tombstone, isTombstone := objInterface.(cache.DeletedFinalStateUnknown); isTombstone {
+		obj = tombstone.Obj
+	}
+	typed, ok := obj.(*T)
+	if !ok {
+		// Log and return nil rather than making this fatal: onDelete treats a
+		// nil result as "skip the OnDelete hook" but still enqueues the key so
+		// the deletion gets reconciled. This branch is defense-in-depth; a
+		// correctly-wired typed informer only ever delivers *T (or a tombstone
+		// wrapping *T).
+		utilruntime.HandleError(fmt.Errorf("controller %s: OnDelete received unexpected type %T", c.name, obj))
+		return nil
+	}
+	return typed
 }
 
 // processNextQueueItem returns false when the queue is shutdown and the
@@ -275,7 +320,8 @@ func (c *controller[T]) processNextQueueItem() bool {
 
 	defer c.queue.Done(key)
 
-	err := c.config.Reconcile(key)
+	ctx := context.Background()
+	err := c.config.Reconcile(ctx, key)
 	if err != nil {
 		retry := c.config.MaxAttempts == InfiniteAttempts || c.queue.NumRequeues(key) < c.config.MaxAttempts
 		if retry {
@@ -284,7 +330,7 @@ func (c *controller[T]) processNextQueueItem() bool {
 			return true
 		}
 		klog.Warningf("Controller %s: dropping %s out of the queue: %v", c.name, key, err)
-		err = c.config.HandleError(key, err)
+		err = c.config.HandleError(ctx, key, err)
 		if err != nil {
 			utilruntime.HandleError(err)
 		}

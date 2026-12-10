@@ -2,7 +2,7 @@ The following is a walkthrough for an installation in an environment with 4 virt
 
 Note that the resulting environment might be highly unstable.
 
-If your goal is to set up an environment quickly or to set up a development environment, see the [kind installation documentation](launching-ovn-kubernetes-on-kind.md) instead.
+If your goal is to set up an environment quickly or to set up a development environment, see the [KinD installation documentation](launching-ovn-kubernetes-on-kind.md) instead.
 
 ## Environment setup
 
@@ -293,7 +293,7 @@ rtt min/avg/max/mdev = 18.506/18.506/18.506/0.000 ms
 
 ### Install container runtime engine and kubeadm (node1, node2, node3)
 
-The following will be a brief walkthrough of what's requried to install the container runtime and kubernetes. For further details, follow the `kubeadm` documentation:
+The following will be a brief walkthrough of what's required to install the container runtime and kubernetes. For further details, follow the `kubeadm` documentation:
 * [https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/create-cluster-kubeadm/](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/create-cluster-kubeadm/)
 * [https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/install-kubeadm/](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/install-kubeadm/)
 
@@ -362,7 +362,7 @@ systemctl enable crio --now
 See [https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/install-kubeadm/#installing-kubeadm-kubelet-and-kubectl](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/install-kubeadm/#installing-kubeadm-kubelet-and-kubectl) for further details.
 
 ~~~
-KUBE_VERSION=v1.36
+KUBE_VERSION=v1.37
 cat <<EOF | sudo tee /etc/yum.repos.d/kubernetes.repo
 [kubernetes]
 name=Kubernetes

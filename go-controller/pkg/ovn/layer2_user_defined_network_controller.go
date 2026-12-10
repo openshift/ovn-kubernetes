@@ -9,8 +9,8 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -26,7 +26,6 @@ import (
 	nodecontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controllers/node"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/generator/udn"
-	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kubevirt"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/metrics"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
@@ -52,11 +51,16 @@ type layer2UserDefinedNetworkControllerEventHandler struct {
 	watchFactory *factory.WatchFactory
 	objType      reflect.Type
 	oc           *Layer2UserDefinedNetworkController
-	syncFunc     func([]interface{}) error
+	syncFunc     func(context.Context, []interface{}) error
 }
 
 func (h *layer2UserDefinedNetworkControllerEventHandler) FilterOutResource(obj interface{}) bool {
 	return h.oc.FilterOutResource(h.objType, obj)
+}
+
+// FilterOutDeleteResource applies delete-specific filtering for the configured resource type.
+func (h *layer2UserDefinedNetworkControllerEventHandler) FilterOutDeleteResource(obj interface{}) bool {
+	return h.oc.FilterOutDeleteResource(h.objType, obj)
 }
 
 // AreResourcesEqual returns true if, given two objects of a known resource type, the update logic for this resource
@@ -112,42 +116,28 @@ func (h *layer2UserDefinedNetworkControllerEventHandler) IsResourceScheduled(obj
 // AddResource adds the specified object to the cluster according to its type and returns the error,
 // if any, yielded during object creation.
 // Given an object to add and a boolean specifying if the function was executed from iterateRetryResources
-func (h *layer2UserDefinedNetworkControllerEventHandler) AddResource(obj interface{}, fromRetryLoop bool) error {
+func (h *layer2UserDefinedNetworkControllerEventHandler) AddResource(ctx context.Context, obj interface{}, fromRetryLoop bool) error {
 	_ = fromRetryLoop
-	return h.oc.AddUserDefinedNetworkResourceCommon(h.objType, obj)
+	return h.oc.AddUserDefinedNetworkResourceCommon(ctx, h.objType, obj)
 }
 
 // DeleteResource deletes the object from the cluster according to the delete logic of its resource type.
 // Given an object and optionally a cachedObj; cachedObj is the internal cache entry for this object,
 // used for now for pods and network policies.
-func (h *layer2UserDefinedNetworkControllerEventHandler) DeleteResource(obj, cachedObj interface{}) error {
-	return h.oc.DeleteUserDefinedNetworkResourceCommon(h.objType, obj, cachedObj)
+func (h *layer2UserDefinedNetworkControllerEventHandler) DeleteResource(ctx context.Context, obj, cachedObj interface{}) error {
+	return h.oc.DeleteUserDefinedNetworkResourceCommon(ctx, h.objType, obj, cachedObj)
 }
 
 // UpdateResource updates the specified object in the cluster to its version in newObj according to its
 // type and returns the error, if any, yielded during the object update.
 // Given an old and a new object; The inRetryCache boolean argument is to indicate if the given resource
 // is in the retryCache or not.
-func (h *layer2UserDefinedNetworkControllerEventHandler) UpdateResource(oldObj, newObj interface{}, inRetryCache bool) error {
-	switch h.objType {
-	case factory.PodType:
-		newPod := newObj.(*corev1.Pod)
-		oldPod := oldObj.(*corev1.Pod)
-		if err := h.oc.ensurePodForUserDefinedNetwork(newPod, shouldAddPort(oldPod, newPod, inRetryCache)); err != nil {
-			return err
-		}
-
-		if h.oc.isPodScheduledOnLocalNode(newPod) {
-			return h.oc.updateLocalPodEvent(newPod)
-		}
-		return nil
-	default:
-		return h.oc.UpdateUserDefinedNetworkResourceCommon(h.objType, oldObj, newObj, inRetryCache)
-	}
+func (h *layer2UserDefinedNetworkControllerEventHandler) UpdateResource(ctx context.Context, oldObj, newObj interface{}, inRetryCache bool) error {
+	return h.oc.UpdateUserDefinedNetworkResourceCommon(ctx, h.objType, oldObj, newObj, inRetryCache)
 }
 
-func (h *layer2UserDefinedNetworkControllerEventHandler) SyncFunc(objs []interface{}) error {
-	var syncFunc func([]interface{}) error
+func (h *layer2UserDefinedNetworkControllerEventHandler) SyncFunc(ctx context.Context, objs []interface{}) error {
+	var syncFunc func(context.Context, []interface{}) error
 
 	if h.syncFunc != nil {
 		// syncFunc was provided explicitly
@@ -173,7 +163,7 @@ func (h *layer2UserDefinedNetworkControllerEventHandler) SyncFunc(objs []interfa
 	if syncFunc == nil {
 		return nil
 	}
-	return syncFunc(objs)
+	return syncFunc(ctx, objs)
 }
 
 // IsObjectInTerminalState returns true if the given object is a in terminal state.
@@ -217,11 +207,6 @@ type Layer2UserDefinedNetworkController struct {
 
 	// EgressIP controller utilized only to initialize a network with OVN polices to support EgressIP functionality.
 	eIPController *EgressIPController
-
-	// reconcile the virtual machine default gateway sending GARPs and RAs
-	gatewayAnnouncer *kubevirt.Layer2GatewayAnnouncer
-
-	remoteNodesNoRouter sync.Map
 }
 
 // NewLayer2UserDefinedNetworkController create a new OVN controller for the given layer2 NAD
@@ -266,24 +251,25 @@ func NewLayer2UserDefinedNetworkController(
 
 			BaseUserDefinedNetworkController: BaseUserDefinedNetworkController{
 				BaseNetworkController: BaseNetworkController{
-					CommonNetworkControllerInfo: *cnci,
-					controllerName:              getNetworkControllerName(netInfo.GetNetworkName()),
-					ReconcilableNetInfo:         util.NewReconcilableNetInfo(netInfo),
-					lsManager:                   lsManager,
-					logicalPortCache:            portCache,
-					namespaces:                  make(map[string]*namespaceInfo),
-					namespacesMutex:             sync.Mutex{},
-					addressSetFactory:           addressSetFactory,
-					networkPolicies:             syncmap.NewSyncMap[*networkPolicy](),
-					sharedNetpolPortGroups:      syncmap.NewSyncMap[*defaultDenyPortGroups](),
-					stopChan:                    stopChan,
-					wg:                          &sync.WaitGroup{},
-					cancelableCtx:               util.NewCancelableContext(),
-					networkManager:              networkManager,
-					routeImportManager:          routeImportManager,
-					addressSetManager:           addressSetManager,
-					nodeReconciler:              nodeReconciler,
-					nodeAnnotationCache:         nodeAnnotationCache,
+					CommonNetworkControllerInfo:  *cnci,
+					controllerName:               getNetworkControllerName(netInfo.GetNetworkName()),
+					ReconcilableNetInfo:          util.NewReconcilableNetInfo(netInfo),
+					lsManager:                    lsManager,
+					logicalPortCache:             portCache,
+					namespaces:                   make(map[string]*namespaceInfo),
+					namespacesMutex:              sync.Mutex{},
+					addressSetFactory:            addressSetFactory,
+					networkPolicies:              syncmap.NewSyncMap[*networkPolicy](),
+					networkPolicyKeysByNamespace: syncmap.NewSyncMap[sets.Set[string]](),
+					sharedNetpolPortGroups:       syncmap.NewSyncMap[*defaultDenyPortGroups](),
+					stopChan:                     stopChan,
+					wg:                           &sync.WaitGroup{},
+					cancelableCtx:                util.NewCancelableContext(),
+					networkManager:               networkManager,
+					routeImportManager:           routeImportManager,
+					addressSetManager:            addressSetManager,
+					nodeReconciler:               nodeReconciler,
+					nodeAnnotationCache:          nodeAnnotationCache,
 				},
 			},
 		},
@@ -292,11 +278,9 @@ func NewLayer2UserDefinedNetworkController(
 		gatewayTopologyFactory: topology.NewGatewayTopologyFactory(cnci.nbClient),
 		gatewayManagers:        sync.Map{},
 		eIPController:          eIPController,
-		remoteNodesNoRouter:    sync.Map{},
 	}
 	if oc.IsPrimaryNetwork() {
 		oc.onLogicalPortCacheAdd = func(pod *corev1.Pod, _ string) {
-			oc.requestLocalPodPolicyRetriesForPod(pod, "logical port cache update")
 			if oc.eIPController != nil {
 				if err := oc.eIPController.addEgressIPPodRetry(pod, "logical port cache update"); err != nil {
 					klog.Warningf("Failed to enqueue EgressIP retry for pod %s/%s after logical port cache update: %v",
@@ -310,12 +294,6 @@ func NewLayer2UserDefinedNetworkController(
 
 	if util.IsNetworkSegmentationSupportEnabled() && netInfo.IsPrimaryNetwork() {
 		oc.svcController = serviceController
-		oc.gatewayAnnouncer = kubevirt.NewLayer2GatewayAnnouncer(
-			oc.watchFactory,
-			oc.GetNetInfo(),
-			util.GetNetworkScopedK8sMgmtHostIntfName(uint(oc.GetNetworkID())),
-			oc.networkManager.GetNetworkNameForNADKey,
-		)
 	}
 
 	if oc.allocatesPodAnnotation() {
@@ -335,7 +313,7 @@ func NewLayer2UserDefinedNetworkController(
 }
 
 // Start starts the layer2 UDN controller, handles all events and creates all needed logical entities
-func (oc *Layer2UserDefinedNetworkController) Start(_ context.Context) error {
+func (oc *Layer2UserDefinedNetworkController) Start(ctx context.Context) error {
 	klog.Infof("Starting controller for UDN %s", oc.GetNetworkName())
 
 	start := time.Now()
@@ -343,13 +321,13 @@ func (oc *Layer2UserDefinedNetworkController) Start(_ context.Context) error {
 		klog.Infof("Starting controller for UDN %s took %v", oc.GetNetworkName(), time.Since(start))
 	}()
 
-	if err := oc.init(); err != nil {
+	if err := oc.init(ctx); err != nil {
 		return err
 	}
 	if err := oc.RegisterNodeHandler(); err != nil {
 		return err
 	}
-	if err := oc.run(); err != nil {
+	if err := oc.run(ctx); err != nil {
 		oc.DeregisterServiceNetwork()
 		oc.DeregisterNodeHandler()
 		return err
@@ -357,8 +335,8 @@ func (oc *Layer2UserDefinedNetworkController) Start(_ context.Context) error {
 	return nil
 }
 
-func (oc *Layer2UserDefinedNetworkController) run() error {
-	err := oc.BaseLayer2UserDefinedNetworkController.run()
+func (oc *Layer2UserDefinedNetworkController) run(ctx context.Context) error {
+	err := oc.BaseLayer2UserDefinedNetworkController.run(ctx)
 	if err != nil {
 		return err
 	}
@@ -403,7 +381,7 @@ func (oc *Layer2UserDefinedNetworkController) cleanupEgressIPAddressSet() error 
 
 // Cleanup cleans up logical entities for the given network, called from net-attach-def routine
 // could be called from a dummy Controller (only has CommonNetworkControllerInfo set)
-func (oc *Layer2UserDefinedNetworkController) Cleanup() error {
+func (oc *Layer2UserDefinedNetworkController) Cleanup(_ context.Context) error {
 	networkName := oc.GetNetworkName()
 	oc.unregisterEgressIPNetwork()
 
@@ -441,18 +419,16 @@ func (oc *Layer2UserDefinedNetworkController) Cleanup() error {
 	})
 
 	// now delete cluster router
-	if config.Layer2UsesTransitRouter {
-		ops, err := libovsdbops.DeleteLogicalRouterOps(oc.nbClient, nil,
-			&nbdb.LogicalRouter{
-				Name: oc.GetNetworkScopedClusterRouterName(),
-			})
-		if err != nil {
-			return fmt.Errorf("failed to get ops for deleting routers of network %s: %v", oc.GetNetworkName(), err)
-		}
-		_, err = libovsdbops.TransactAndCheck(oc.nbClient, ops)
-		if err != nil {
-			return fmt.Errorf("failed to deleting routers/switches of network %s: %v", oc.GetNetworkName(), err)
-		}
+	ops, err := libovsdbops.DeleteLogicalRouterOps(oc.nbClient, nil,
+		&nbdb.LogicalRouter{
+			Name: oc.GetNetworkScopedClusterRouterName(),
+		})
+	if err != nil {
+		return fmt.Errorf("failed to get ops for deleting routers of network %s: %v", oc.GetNetworkName(), err)
+	}
+	_, err = libovsdbops.TransactAndCheck(oc.nbClient, ops)
+	if err != nil {
+		return fmt.Errorf("failed to deleting routers/switches of network %s: %v", oc.GetNetworkName(), err)
 	}
 
 	// Delete all load balancers owned by this network to prevent orphaned LBs
@@ -483,7 +459,7 @@ func (oc *Layer2UserDefinedNetworkController) Cleanup() error {
 	return nil
 }
 
-func (oc *Layer2UserDefinedNetworkController) init() (err error) {
+func (oc *Layer2UserDefinedNetworkController) init(_ context.Context) (err error) {
 	start := time.Now()
 	defer func() {
 		if err == nil && config.Metrics.EnableScaleMetrics {
@@ -500,8 +476,8 @@ func (oc *Layer2UserDefinedNetworkController) init() (err error) {
 	}
 	oc.defaultCOPPUUID = defaultCOPPUUID
 
-	if config.Layer2UsesTransitRouter && oc.IsPrimaryNetwork() {
-		if _, err = oc.newClusterRouter(); err != nil {
+	if oc.IsPrimaryNetwork() {
+		if _, err = oc.newClusterRouter(oc.GetTunnelKeys()); err != nil {
 			return fmt.Errorf("failed to create OVN cluster router for network %q: %v", oc.GetNetworkName(), err)
 		}
 	}
@@ -550,8 +526,16 @@ func (oc *Layer2UserDefinedNetworkController) Stop() {
 	oc.BaseLayer2UserDefinedNetworkController.stop()
 }
 
-func (oc *Layer2UserDefinedNetworkController) Reconcile(netInfo util.NetInfo) error {
-	if err := oc.BaseNetworkController.reconcile(
+func (oc *Layer2UserDefinedNetworkController) Reconcile(ctx context.Context, netInfo util.NetInfo) error {
+	// Upgrades may replace a network tunnel key that collided with a same-named CNC under the legacy shared owner.
+	if oc.IsPrimaryNetwork() && oc.hasInterconnectTransport() &&
+		!slices.Equal(oc.GetTunnelKeys(), netInfo.GetTunnelKeys()) {
+		// Update OVN before caching the keys so a failed write remains retryable.
+		if _, err := oc.newClusterRouter(netInfo.GetTunnelKeys()); err != nil {
+			return fmt.Errorf("failed to update transit router tunnel key for network %s: %w", oc.GetNetworkName(), err)
+		}
+	}
+	if err := oc.BaseNetworkController.reconcile(ctx,
 		netInfo,
 		func(node string) { oc.gatewaysFailed.Store(node, true) },
 	); err != nil {
@@ -571,7 +555,7 @@ func (oc *Layer2UserDefinedNetworkController) MarkGatewaySyncNeeded(nodeName str
 }
 
 // ReconcileNode reconciles a node for a layer2 UDN controller.
-func (oc *Layer2UserDefinedNetworkController) ReconcileNode(oldNode, newNode *corev1.Node, oldState, newState *nodecontroller.NodeAnnotationState) error {
+func (oc *Layer2UserDefinedNetworkController) ReconcileNode(ctx context.Context, oldNode, newNode *corev1.Node, oldState, newState *nodecontroller.NodeAnnotationState) error {
 	if newNode == nil {
 		if oldNode == nil {
 			return fmt.Errorf("nil node received for network %s", oc.GetNetworkName())
@@ -621,7 +605,7 @@ func (oc *Layer2UserDefinedNetworkController) ReconcileNode(oldNode, newNode *co
 				syncClusterRouterPort: clusterRouterPortFailed,
 			}
 		}
-		return oc.addUpdateLocalNodeEvent(newNode, nodeParams, newState)
+		return oc.addUpdateLocalNodeEvent(ctx, newNode, nodeParams)
 	}
 
 	if config.OVNKubernetesFeature.EnableDynamicUDNAllocation {
@@ -636,26 +620,23 @@ func (oc *Layer2UserDefinedNetworkController) ReconcileNode(oldNode, newNode *co
 	}
 
 	if oldNode == nil {
-		return oc.addUpdateRemoteNodeEvent(newNode, true, newState)
+		return oc.addUpdateRemoteNodeEvent(newNode, true)
 	}
 
 	_, syncZoneIC := oc.syncZoneICFailed.Load(newNode.Name)
-	_, oldNodeNoRouter := oc.remoteNodesNoRouter.Load(oldNode.Name)
-	if oldNodeNoRouter && util.UDNLayer2NodeUsesTransitRouter(newNode) {
-		syncZoneIC = true
-	}
 	if util.NodeChassisIDAnnotationChanged(oldNode, newNode) {
 		syncZoneIC = true
 	}
 	if nodecontroller.TunnelIDAnnotationChangedForNetworkWithState(oldState, newState, oc.GetNetworkName()) {
 		syncZoneIC = true
 	}
-	return oc.addUpdateRemoteNodeEvent(newNode, syncZoneIC, newState)
+	return oc.addUpdateRemoteNodeEvent(newNode, syncZoneIC)
 }
 
 // SyncNodes runs the node sync for a layer2 UDN controller.
 func (oc *Layer2UserDefinedNetworkController) SyncNodes(nodes []*corev1.Node) error {
-	return oc.syncNodes(nodesToInterfaces(nodes))
+	ctx := context.Background()
+	return oc.syncNodes(ctx, nodesToInterfaces(nodes))
 }
 
 func (oc *Layer2UserDefinedNetworkController) initRetryFramework() {
@@ -702,7 +683,7 @@ func (oc *Layer2UserDefinedNetworkController) newRetryFramework(
 	)
 }
 
-func (oc *Layer2UserDefinedNetworkController) addUpdateLocalNodeEvent(node *corev1.Node, nSyncs *nodeSyncs, state *nodecontroller.NodeAnnotationState) error {
+func (oc *Layer2UserDefinedNetworkController) addUpdateLocalNodeEvent(_ context.Context, node *corev1.Node, nSyncs *nodeSyncs) error {
 	var errs []error
 	var err error
 
@@ -712,8 +693,8 @@ func (oc *Layer2UserDefinedNetworkController) addUpdateLocalNodeEvent(node *core
 	}
 
 	if util.IsNetworkSegmentationSupportEnabled() && oc.IsPrimaryNetwork() {
-		if nSyncs.syncClusterRouterPort && config.Layer2UsesTransitRouter {
-			if err = oc.syncClusterRouterPorts(node, hostSubnets, state); err != nil {
+		if nSyncs.syncClusterRouterPort {
+			if err = oc.syncClusterRouterPorts(node, hostSubnets); err != nil {
 				errs = append(errs, err)
 				oc.nodeClusterRouterPortFailed.Store(node.Name, true)
 			} else {
@@ -738,7 +719,7 @@ func (oc *Layer2UserDefinedNetworkController) addUpdateLocalNodeEvent(node *core
 				); err != nil {
 					return err
 				}
-				err = oc.addOrUpdateUDNClusterSubnetEgressSNAT(gwConfig.hostSubnets, node.Name, isUDNAdvertised)
+				err = oc.addOrUpdateUDNClusterSubnetEgressSNAT(gwConfig.hostSubnets, isUDNAdvertised)
 				if err != nil {
 					return err
 				}
@@ -764,9 +745,6 @@ func (oc *Layer2UserDefinedNetworkController) addUpdateLocalNodeEvent(node *core
 
 		if nSyncs.syncMgmtPort {
 			routerName := oc.GetNetworkScopedClusterRouterName()
-			if !config.Layer2UsesTransitRouter {
-				routerName = oc.GetNetworkScopedGWRouterName(node.Name)
-			}
 			if _, err := oc.syncNodeManagementPort(node, oc.GetNetworkScopedSwitchName(""),
 				routerName, hostSubnets); err != nil {
 				errs = append(errs, err)
@@ -801,12 +779,12 @@ func (oc *Layer2UserDefinedNetworkController) addUpdateLocalNodeEvent(node *core
 	return err
 }
 
-func (oc *Layer2UserDefinedNetworkController) addUpdateRemoteNodeEvent(node *corev1.Node, syncZoneIC bool, state *nodecontroller.NodeAnnotationState) error {
+func (oc *Layer2UserDefinedNetworkController) addUpdateRemoteNodeEvent(node *corev1.Node, syncZoneIC bool) error {
 	var errs []error
 
 	if util.IsNetworkSegmentationSupportEnabled() && oc.IsPrimaryNetwork() {
 		if syncZoneIC && oc.hasInterconnectTransport() {
-			err := oc.addInterconnectSetupForRemoteNode(node, state)
+			err := oc.addInterconnectSetupForRemoteNode(node)
 			if err != nil {
 				errs = append(errs, err)
 				oc.syncZoneICFailed.Store(node.Name, true)
@@ -823,142 +801,14 @@ func (oc *Layer2UserDefinedNetworkController) addUpdateRemoteNodeEvent(node *cor
 	return err
 }
 
-func (oc *Layer2UserDefinedNetworkController) addInterconnectSetupForRemoteNode(node *corev1.Node, state *nodecontroller.NodeAnnotationState) error {
-	var err error
-	if config.Layer2UsesTransitRouter {
-		err = oc.addRouterSetupForRemoteNodeGR(node, state)
-	} else {
-		err = oc.addSwitchPortForRemoteNodeGR(node, state)
-	}
-	if err != nil {
+func (oc *Layer2UserDefinedNetworkController) addInterconnectSetupForRemoteNode(node *corev1.Node) error {
+	if err := oc.addRouterSetupForRemoteNodeGR(node); err != nil {
 		return fmt.Errorf("failed to add the remote zone node %s's remote port: %w", node.Name, err)
 	}
 	return nil
 }
 
-func (oc *Layer2UserDefinedNetworkController) tunnelIDForNode(state *nodecontroller.NodeAnnotationState) (int, error) {
-	return state.TunnelID(oc.GetNetworkName())
-}
-
-func (oc *Layer2UserDefinedNetworkController) addSwitchPortForRemoteNodeGR(node *corev1.Node, state *nodecontroller.NodeAnnotationState) error {
-	nodeJoinSubnetIPs, err := udn.GetGWRouterIPs(node, oc.GetNetInfo())
-	if err != nil {
-		if util.IsAnnotationNotSetError(err) {
-			// remote node may not have the annotation yet, suppress it
-			return types.NewSuppressedError(err)
-		}
-		return fmt.Errorf("failed to get the node %s join subnet IPs: %w", node.Name, err)
-	}
-	if len(nodeJoinSubnetIPs) == 0 {
-		return fmt.Errorf("annotation on the node %s had empty join subnet IPs", node.Name)
-	}
-
-	remoteGRPortMac := util.IPAddrToHWAddr(nodeJoinSubnetIPs[0].IP)
-	var remoteGRPortNetworks []string
-	for _, ip := range nodeJoinSubnetIPs {
-		remoteGRPortNetworks = append(remoteGRPortNetworks, ip.String())
-	}
-
-	remotePortAddr := remoteGRPortMac.String() + " " + strings.Join(remoteGRPortNetworks, " ")
-	klog.V(5).Infof("The remote port addresses for node %s in network %s are %s", node.Name, oc.GetNetworkName(), remotePortAddr)
-	sw := nbdb.LogicalSwitch{Name: oc.GetNetworkScopedSwitchName("")}
-	logicalSwitchPort := nbdb.LogicalSwitchPort{
-		Name:      types.SwitchToRouterPrefix + sw.Name + "_" + node.Name,
-		Type:      "remote",
-		Addresses: []string{remotePortAddr},
-	}
-	logicalSwitchPort.ExternalIDs = map[string]string{
-		types.NetworkExternalID:  oc.GetNetworkName(),
-		types.TopologyExternalID: oc.TopologyType(),
-		types.NodeExternalID:     node.Name,
-	}
-	tunnelID, err := oc.tunnelIDForNode(state)
-	if err != nil {
-		if util.IsAnnotationNotSetError(err) {
-			// remote node may not have the annotation yet, suppress it
-			return types.NewSuppressedError(err)
-		}
-		// Don't consider this node as cluster-manager has not allocated node id yet.
-		return fmt.Errorf("failed to fetch tunnelID annotation from the node %s for network %s, err: %w",
-			node.Name, oc.GetNetworkName(), err)
-	}
-
-	chassisID, err := util.ParseNodeChassisIDAnnotation(node)
-	if err != nil {
-		if util.IsAnnotationNotSetError(err) {
-			// remote node may not have the annotation yet, suppress it
-			return types.NewSuppressedError(err)
-		}
-		return fmt.Errorf("failed to parse node chassis-id for node %s: %w", node.Name, err)
-	}
-
-	logicalSwitchPort.Options = map[string]string{
-		libovsdbops.RequestedTnlKey:  strconv.Itoa(tunnelID),
-		libovsdbops.RequestedChassis: chassisID,
-	}
-	err = libovsdbops.CreateOrUpdateLogicalSwitchPortsOnSwitch(oc.nbClient, &sw, &logicalSwitchPort)
-	if err != nil {
-		return fmt.Errorf("failed to create port %v on logical switch %q: %v", logicalSwitchPort, sw.Name, err)
-	}
-	return nil
-}
-
-func (oc *Layer2UserDefinedNetworkController) cleanupSwitchPortForRemoteNodeGR(nodeName string) error {
-	sw := &nbdb.LogicalSwitch{Name: oc.GetNetworkScopedSwitchName("")}
-	logicalSwitchPort := &nbdb.LogicalSwitchPort{
-		Name: types.SwitchToRouterPrefix + sw.Name + "_" + nodeName,
-	}
-	return libovsdbops.DeleteLogicalSwitchPorts(oc.nbClient, sw, logicalSwitchPort)
-}
-
-func (oc *Layer2UserDefinedNetworkController) addRouterSetupForRemoteNodeGR(node *corev1.Node, state *nodecontroller.NodeAnnotationState) error {
-	if _, ok := oc.remoteNodesNoRouter.Load(node.Name); ok {
-		// remote node uses old topology
-		if util.UDNLayer2NodeUsesTransitRouter(node) {
-			// node has just been upgraded
-			// upgrade remote node connection
-			// delete old switch port
-			if err := oc.cleanupSwitchPortForRemoteNodeGR(node.Name); err != nil {
-				return fmt.Errorf("failed to cleanup port for remote node %s: %v", node.Name, err)
-			}
-			if err := oc.eIPController.updateNodeNextHop(oc.GetNetInfo(), node); err != nil {
-				return fmt.Errorf("failed to ensure EgressIP switch policies for network %s: %v", oc.GetNetworkName(), err)
-			}
-			oc.remoteNodesNoRouter.Delete(node.Name)
-			// cleanup upgrade topology if this was the last old-topo node
-			// check if remoteNodesNoRouter is empty
-			isEmpty := true
-			oc.remoteNodesNoRouter.Range(func(_, _ interface{}) bool {
-				isEmpty = false
-				return false // Stop iterating immediately
-			})
-
-			if isEmpty {
-				// cleanup upgrade topology if it exists
-				if err := oc.cleanupUpgradeTopology(); err != nil {
-					return fmt.Errorf("failed to cleanup upgrade topology for network %s: %w", oc.GetNetworkName(), err)
-				}
-			}
-		} else {
-			// node is still using old topology
-			if err := oc.addSwitchPortForRemoteNodeGR(node, state); err != nil {
-				return err
-			}
-			gwRouterJoinIPs, err := udn.GetGWRouterIPs(node, oc.GetNetInfo())
-			if err != nil {
-				return err
-			}
-			// create joinIP via joinIP routes to send traffic via the switch port by always having the longest-prefix-match (LPM).
-			// In OVN routes with dst-ip and src-ip policies are evaluated at the same time and selected based on LPM,
-			// and we have the following route for pod network 10.10.0.0/24:
-			// 10.10.0.0/24                 10.10.0.2 src-ip
-			// Connected route for the join IP is based on the joinSubnet, which is always /16.
-			// That means, that for traffic with src IP from the podSubnet dst IP from joinSubnet,
-			// the winning route is joinIP if podSubnet mask is <= 16 and podSubnet otherwise.
-			// That is not the desired behavior, that is why we add always-winning routes for joinIPs.
-			return oc.addTransitRouterRoutes(node, gwRouterJoinIPs)
-		}
-	}
+func (oc *Layer2UserDefinedNetworkController) addRouterSetupForRemoteNodeGR(node *corev1.Node) error {
 	transitRouterInfo, err := getTransitRouterInfo(oc.GetNetInfo(), node)
 	if err != nil {
 		return nil
@@ -1030,19 +880,6 @@ func (oc *Layer2UserDefinedNetworkController) addTransitRouterRoutes(node *corev
 	return nil
 }
 
-func (oc *Layer2UserDefinedNetworkController) delPortForRemoteNodeGR(node *corev1.Node) error {
-	swName := oc.GetNetworkScopedSwitchName("")
-	sw := &nbdb.LogicalSwitch{Name: swName}
-	logicalSwitchPort := &nbdb.LogicalSwitchPort{
-		Name: types.SwitchToRouterPrefix + swName + "_" + node.Name,
-	}
-	if err := libovsdbops.DeleteLogicalSwitchPorts(oc.nbClient, sw, logicalSwitchPort); err != nil {
-		return fmt.Errorf("failed to delete remote GR switch port %q from layer 2 switch %q for the node %q, error: %w",
-			logicalSwitchPort.Name, swName, node.Name, err)
-	}
-	return nil
-}
-
 func (oc *Layer2UserDefinedNetworkController) cleanupRouterSetupForRemoteNodeGR(nodeName string) error {
 	transitPort := &nbdb.LogicalRouterPort{
 		Name: types.TransitRouterToRouterPrefix + oc.GetNetworkScopedGWRouterName(nodeName),
@@ -1094,19 +931,13 @@ func (oc *Layer2UserDefinedNetworkController) deleteNodeEvent(node *corev1.Node)
 }
 
 func (oc *Layer2UserDefinedNetworkController) cleanupInterconnectSetupForRemoteNode(node *corev1.Node) error {
-	var err error
-	if config.Layer2UsesTransitRouter {
-		err = oc.cleanupRouterSetupForRemoteNodeGR(node.Name)
-	} else {
-		err = oc.delPortForRemoteNodeGR(node)
-	}
-	if err != nil {
+	if err := oc.cleanupRouterSetupForRemoteNodeGR(node.Name); err != nil {
 		return fmt.Errorf("failed to cleanup the remote zone node %s's remote port: %w", node.Name, err)
 	}
 	return nil
 }
 
-// addOrUpdateUDNClusterSubnetEgressSNAT adds or updates the SNAT on each node's GR in L2 networks for each UDN
+// addOrUpdateUDNClusterSubnetEgressSNAT adds or updates the SNAT on the cluster router in L2 networks for each UDN
 // Based on the isUDNAdvertised flag, the SNAT matches are slightly different
 // snat eth.dst == d6:cf:fd:2c:a6:44 169.254.0.12 10.128.0.0/14
 // snat eth.dst == d6:cf:fd:2c:a6:44 169.254.0.12 2010:100:200::/64
@@ -1124,13 +955,9 @@ func (oc *Layer2UserDefinedNetworkController) cleanupInterconnectSetupForRemoteN
 // keeps the destination address-set checks in NAT.match, for example:
 // "eth.dst == 0a:58:5d:5d:00:02 && (ip4.dst == $a712973235162149816)" "169.254.0.36" "93.93.0.0/16"
 func (oc *Layer2UserDefinedNetworkController) addOrUpdateUDNClusterSubnetEgressSNAT(localPodSubnets []*net.IPNet,
-	nodeName string, isUDNAdvertised bool) error {
+	isUDNAdvertised bool) error {
 	outputPort := oc.GetNetworkScopedRouterToSwitchPortName("")
 	routerName := oc.GetNetworkScopedClusterRouterName()
-	if !config.Layer2UsesTransitRouter {
-		routerName = oc.GetNetworkScopedGWRouterName(nodeName)
-		outputPort = types.GWRouterToJoinSwitchPrefix + routerName
-	}
 	nats, err := oc.buildUDNEgressSNAT(localPodSubnets, outputPort, isUDNAdvertised)
 	if err != nil {
 		return err
@@ -1207,9 +1034,9 @@ func (oc *Layer2UserDefinedNetworkController) nodeGatewayConfig(node *corev1.Nod
 	}, nil
 }
 
-// newClusterRouter creates the cluster router for the network. This router is a
+// newClusterRouter creates or updates the cluster router for the network. This router is a
 // transit router if the interconnect overlay is in use.
-func (oc *Layer2UserDefinedNetworkController) newClusterRouter() (*nbdb.LogicalRouter, error) {
+func (oc *Layer2UserDefinedNetworkController) newClusterRouter(tunnelKeys []int) (*nbdb.LogicalRouter, error) {
 	if !oc.hasInterconnectTransport() {
 		return oc.gatewayTopologyFactory.NewClusterRouter(
 			oc.GetNetworkScopedClusterRouterName(),
@@ -1218,7 +1045,6 @@ func (oc *Layer2UserDefinedNetworkController) newClusterRouter() (*nbdb.LogicalR
 		)
 	}
 
-	tunnelKeys := oc.GetTunnelKeys()
 	if len(tunnelKeys) != 2 {
 		return nil, fmt.Errorf("layer2 network %s with transit router enabled requires exactly 2 tunnel keys, got: %v", oc.GetNetworkName(), tunnelKeys)
 	}
@@ -1238,9 +1064,7 @@ func (oc *Layer2UserDefinedNetworkController) newGatewayManager(nodeName string)
 		oc.nbClient,
 		oc.GetNetInfo(),
 		oc.watchFactory,
-		oc.nodeAnnotationCache,
 		oc.addressSetManager,
-		config.Layer2UsesTransitRouter,
 		oc.gatewayOptions()...,
 	)
 }
@@ -1313,43 +1137,8 @@ func (oc *Layer2UserDefinedNetworkController) DeregisterServiceNetwork() {
 	}
 }
 
-func (oc *Layer2UserDefinedNetworkController) updateLocalPodEvent(pod *corev1.Pod) error {
-	if kubevirt.IsPodAllowedForMigration(pod, oc.GetNetInfo()) {
-		kubevirtLiveMigrationStatus, err := kubevirt.DiscoverLiveMigrationStatus(oc.watchFactory.PodCoreInformer().Lister(), pod)
-		if err != nil {
-			return err
-		}
-		if kubevirtLiveMigrationStatus != nil && kubevirtLiveMigrationStatus.TargetPod.Name == pod.Name {
-			if err := oc.reconcileLiveMigrationTargetZone(kubevirtLiveMigrationStatus); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (oc *Layer2UserDefinedNetworkController) reconcileLiveMigrationTargetZone(kubevirtLiveMigrationStatus *kubevirt.LiveMigrationStatus) error {
-	if oc.gatewayAnnouncer == nil {
-		return nil
-	}
-	hasIPv4Subnet, hasIPv6Subnet := oc.IPMode()
-	if hasIPv4Subnet {
-		if err := oc.gatewayAnnouncer.AnnounceIPv4AfterLiveMigration(kubevirtLiveMigrationStatus); err != nil {
-			return fmt.Errorf("failed reconciling IPv4 default gw after live migration at target pod '%s/%s': %w",
-				kubevirtLiveMigrationStatus.TargetPod.Namespace, kubevirtLiveMigrationStatus.TargetPod.Name, err)
-		}
-	}
-	if hasIPv6Subnet {
-		if err := oc.gatewayAnnouncer.AnnounceIPv6AfterLiveMigration(kubevirtLiveMigrationStatus); err != nil {
-			return fmt.Errorf("failed reconciling IPv6 default gw after live migration at target pod '%s/%s': %w",
-				kubevirtLiveMigrationStatus.TargetPod.Namespace, kubevirtLiveMigrationStatus.TargetPod.Name, err)
-		}
-	}
-	return nil
-}
-
 // syncClusterRouterPorts connects the network switch to the transit router
-func (oc *Layer2UserDefinedNetworkController) syncClusterRouterPorts(node *corev1.Node, hostSubnets []*net.IPNet, state *nodecontroller.NodeAnnotationState) error {
+func (oc *Layer2UserDefinedNetworkController) syncClusterRouterPorts(node *corev1.Node, hostSubnets []*net.IPNet) error {
 	switchName := oc.GetNetworkScopedSwitchName("")
 
 	// Connect the switch to the router.
@@ -1371,207 +1160,13 @@ func (oc *Layer2UserDefinedNetworkController) syncClusterRouterPorts(node *corev
 		return err
 	}
 
-	if err = oc.syncNodeClusterRouterPort(node, hostSubnets); err != nil {
-		return err
-	}
-
-	// check if remoteNodesNoRouter is empty
-	isEmpty := true
-	oc.remoteNodesNoRouter.Range(func(_, _ interface{}) bool {
-		isEmpty = false
-		return false // Stop iterating immediately
-	})
-
-	if !isEmpty {
-		// now add upgrade-only connection using IP-less port
-		if err = oc.ensureUpgradeTopology(node, state); err != nil {
-			return fmt.Errorf("failed to ensure upgrade topology for node %s: %w", node.Name, err)
-		}
-	} else {
-		// cleanup upgrade topology if it exists
-		if err = oc.cleanupUpgradeTopology(); err != nil {
-			return fmt.Errorf("failed to cleanup upgrade topology for network %s: %w", oc.GetNetworkName(), err)
-		}
-	}
-	return nil
-}
-
-func (oc *Layer2UserDefinedNetworkController) ensureUpgradeTopology(node *corev1.Node, state *nodecontroller.NodeAnnotationState) error {
-	switchName := oc.GetNetworkScopedSwitchName("")
-	sw := nbdb.LogicalSwitch{Name: switchName}
-
-	// create switch to router connection with GR MAC and dummy join IPs
-	upgradeRouterPortName := types.TransitRouterToSwitchPrefix + switchName + "-upgrade"
-	// create switch port
-	upgradeSwitchPort := nbdb.LogicalSwitchPort{
-		Name:      types.SwitchToTransitRouterPrefix + switchName + "-upgrade",
-		Type:      "router",
-		Addresses: []string{"router"},
-		Options: map[string]string{
-			libovsdbops.RouterPort: upgradeRouterPortName,
-		},
-		ExternalIDs: map[string]string{
-			types.NetworkExternalID:  oc.GetNetworkName(),
-			types.TopologyExternalID: oc.TopologyType(),
-		},
-	}
-	tunnelID, err := oc.tunnelIDForNode(state)
-	if err != nil {
-		if util.IsAnnotationNotSetError(err) {
-			// wait for the annotation to be assigned
-			return types.NewSuppressedError(err)
-		}
-		return fmt.Errorf("failed to fetch tunnelID annotation from the node %s for network %s, err: %w",
-			node.Name, oc.GetNetworkName(), err)
-	}
-	upgradeSwitchPort.Options[libovsdbops.RequestedTnlKey] = strconv.Itoa(tunnelID)
-
-	err = libovsdbops.CreateOrUpdateLogicalSwitchPortsOnSwitch(oc.nbClient, &sw, &upgradeSwitchPort)
-	if err != nil {
-		klog.Errorf("Failed to add logical port %+v to switch %s: %v", upgradeSwitchPort, switchName, err)
-		return err
-	}
-	// create router port
-	// find GW MAC
-	gwRouterJoinNets, err := udn.GetGWRouterIPs(node, oc.GetNetInfo())
-	if err != nil {
-		return fmt.Errorf("failed composing LRP addresses for layer2 network %s: %w", oc.GetNetworkName(), err)
-	}
-	// add fake joinIPs
-	fakeJoinIPs, err := oc.getLastJoinIPs()
-	if err != nil {
-		return fmt.Errorf("failed to get fake join IPs for network %s: %w", oc.GetNetworkName(), err)
-	}
-
-	gwLRPMAC := util.IPAddrToHWAddr(gwRouterJoinNets[0].IP)
-	logicalRouterPort := nbdb.LogicalRouterPort{
-		Name:     upgradeRouterPortName,
-		MAC:      gwLRPMAC.String(),
-		Networks: util.IPNetsToStringSlice(fakeJoinIPs),
-	}
-	logicalRouter := nbdb.LogicalRouter{Name: oc.GetNetworkScopedClusterRouterName()}
-
-	err = libovsdbops.CreateOrUpdateLogicalRouterPort(oc.nbClient, &logicalRouter, &logicalRouterPort,
-		nil, &logicalRouterPort.MAC, &logicalRouterPort.Networks, &logicalRouterPort.Options)
-	if err != nil {
-		return fmt.Errorf("failed to add logical router port %s, error: %v", upgradeRouterPortName, err)
-	}
-
-	// now add masq subnet to the router port, this ensures that only one port respond to the
-	// ARP/NDP requests for the masq IPs
-	lrpName := oc.GetNetworkScopedRouterToSwitchPortName("")
-	trRouterPort, err := libovsdbops.GetLogicalRouterPort(oc.nbClient, &nbdb.LogicalRouterPort{Name: lrpName})
-	if err != nil {
-		return fmt.Errorf("failed to get logical router port %s: %w", lrpName, err)
-	}
-	masqSubnets, err := udn.GetUDNMgmtPortMasqueradeIPs(oc.GetNetworkID())
-	if err != nil {
-		return fmt.Errorf("failed to get masquerade IPs, network %s (%d): %w", oc.GetNetworkName(), oc.GetNetworkID(), err)
-	}
-
-	existingNetworkSet := sets.New(trRouterPort.Networks...)
-	newNetworksSet := sets.New(util.IPNetsToStringSlice(masqSubnets)...)
-	// Only add masq IPs if they are not already present
-	if existingNetworkSet.IsSuperset(newNetworksSet) {
-		return nil
-	}
-	trRouterPort.Networks = append(trRouterPort.Networks, newNetworksSet.UnsortedList()...)
-	err = libovsdbops.CreateOrUpdateLogicalRouterPort(oc.nbClient, &logicalRouter, trRouterPort, nil, &trRouterPort.Networks)
-	if err != nil {
-		return fmt.Errorf("failed to update logical router port %s with masq IPs: %w", lrpName, err)
-	}
-	return nil
-}
-
-func (oc *Layer2UserDefinedNetworkController) cleanupUpgradeTopology() error {
-	// 1. Delete switch to router connection with GR MAC and dummy join IPs
-	switchName := oc.GetNetworkScopedSwitchName("")
-	sw := nbdb.LogicalSwitch{Name: switchName}
-	logicalRouter := nbdb.LogicalRouter{Name: oc.GetNetworkScopedClusterRouterName()}
-
-	upgradeRouterPortName := types.TransitRouterToSwitchPrefix + switchName + "-upgrade"
-	upgradeSwitchPortName := types.SwitchToTransitRouterPrefix + switchName + "-upgrade"
-	if err := libovsdbops.DeleteLogicalSwitchPorts(oc.nbClient, &sw, &nbdb.LogicalSwitchPort{Name: upgradeSwitchPortName}); err != nil {
-		return fmt.Errorf("failed to delete logical switch port %s: %w", upgradeSwitchPortName, err)
-	}
-	if err := libovsdbops.DeleteLogicalRouterPorts(oc.nbClient, &logicalRouter, &nbdb.LogicalRouterPort{Name: upgradeRouterPortName}); err != nil {
-		return fmt.Errorf("failed to delete logical router port %s: %w", upgradeRouterPortName, err)
-	}
-	// 2. Delete masq IPs from the router port as it is no longer needed
-	lrpName := oc.GetNetworkScopedRouterToSwitchPortName("")
-	masqSubnets, err := udn.GetUDNMgmtPortMasqueradeIPs(oc.GetNetworkID())
-	if err != nil {
-		return fmt.Errorf("failed to get masquerade IPs, network %s (%d): %w", oc.GetNetworkName(), oc.GetNetworkID(), err)
-	}
-	trRouterPort, err := libovsdbops.GetLogicalRouterPort(oc.nbClient, &nbdb.LogicalRouterPort{Name: lrpName})
-	if err != nil {
-		return fmt.Errorf("failed to get logical router port %s: %w", lrpName, err)
-	}
-	updatedNetworks := sets.New(trRouterPort.Networks...)
-	staleNetworksSet := sets.New[string](util.IPNetsToStringSlice(masqSubnets)...)
-	if updatedNetworks.Intersection(staleNetworksSet).Len() == 0 {
-		// No masq IPs to remove, nothing to do
-		return nil
-	}
-	for network := range staleNetworksSet {
-		updatedNetworks.Delete(network)
-	}
-	trRouterPort.Networks = updatedNetworks.UnsortedList()
-	err = libovsdbops.CreateOrUpdateLogicalRouterPort(oc.nbClient, &logicalRouter, trRouterPort, nil, &trRouterPort.Networks)
-	if err != nil {
-		return fmt.Errorf("failed to update logical router port %s with masq IPs: %w", lrpName, err)
-	}
-	return nil
-}
-
-// getLastJoinIPs checks if the last IP of the join subnet is already allocated to any of the nodes
-// if it is, then we cannot use it as fake join IP, and we return an error
-// if it is not, then we return the last IPs of the join subnets
-func (oc *Layer2UserDefinedNetworkController) getLastJoinIPs() ([]*net.IPNet, error) {
-	// we want to make sure that our fake IP, which is the last IP of the join subnet
-	// is not already allocated to any of the nodes.
-	// If there is at least one small subnet (that has little IPs), we need to check all existing nodeIDs to make sure
-	// the last IP is not allocated.
-	// This is expensive operation, so we avoid it if we can with the smallestSubnetZeroes check.
-	// smallestSubnetZeroes is the number of zeroes in the mask of the smallest subnet
-	smallestSubnetZeroes := 128
-	for _, joinSubnet := range oc.JoinSubnets() {
-		maskLength, totalSize := joinSubnet.Mask.Size()
-		zeroes := totalSize - maskLength
-		if zeroes < smallestSubnetZeroes {
-			smallestSubnetZeroes = zeroes
-		}
-	}
-	// The IP allocation is based on the nodeID, so we assume that if the joinSubnet has >= 12 zeroes in the mask
-	// then it is impossible/difficult to reach the last IP. For that you would need to have 4096 (=2^12) nodes.
-	if smallestSubnetZeroes < 12 {
-		// subnet is small, we have to check nodeIDs
-		nodes, err := oc.watchFactory.GetNodes()
-		if err != nil {
-			return nil, fmt.Errorf("failed to get nodes when checking for fake join IPs for network %s: %v", oc.GetNetworkName(), err)
-		}
-		lastIPNodeID := (1 << smallestSubnetZeroes) - 2 // -1 for broadcast
-		for _, node := range nodes {
-			nodeID, err := util.GetNodeID(node)
-			if err != nil {
-				// Don't consider this node as cluster-manager has not allocated node id yet.
-				continue
-			}
-			if nodeID == lastIPNodeID {
-				// we have a collision, we cannot use the last IP
-				return nil, fmt.Errorf("cannot use the last IP of the join subnet as fake join IP, node %s has nodeID %d", node.Name, nodeID)
-			}
-		}
-		// we checked all nodes, and none of them have the last IP, so we can use it
-	}
-	return udn.GetLastIPsFromJoinSubnet(oc.GetNetInfo()), nil
+	return oc.syncNodeClusterRouterPort(node, hostSubnets)
 }
 
 // syncNodes finds nodes that still have LRP on the transit router, but the node doesn't exist anymore
 // and cleans it up.
-func (oc *Layer2UserDefinedNetworkController) syncNodes(nodes []interface{}) error {
+func (oc *Layer2UserDefinedNetworkController) syncNodes(_ context.Context, nodes []interface{}) error {
 	foundNodeNames := sets.New[string]()
-	activeNodes := make([]*corev1.Node, 0, len(nodes))
 	dynamicUDN := config.OVNKubernetesFeature.EnableDynamicUDNAllocation
 	for _, obj := range nodes {
 		node, ok := obj.(*corev1.Node)
@@ -1580,7 +1175,6 @@ func (oc *Layer2UserDefinedNetworkController) syncNodes(nodes []interface{}) err
 		}
 		if oc.isLocalNode(node) {
 			foundNodeNames.Insert(node.Name)
-			activeNodes = append(activeNodes, node)
 			continue
 		}
 		// Clean up remote nodes that went inactive
@@ -1591,10 +1185,8 @@ func (oc *Layer2UserDefinedNetworkController) syncNodes(nodes []interface{}) err
 			continue
 		}
 		foundNodeNames.Insert(node.Name)
-		activeNodes = append(activeNodes, node)
 	}
 	// Transit Router cleanup
-	oc.setRemoteNodesNoTransitRouter(activeNodes)
 	// Get the transit router. If it's not present - no cleanup to do
 	tr := &nbdb.LogicalRouter{
 		Name: oc.GetNetworkScopedClusterRouterName(),
@@ -1639,20 +1231,8 @@ func (oc *Layer2UserDefinedNetworkController) nodeHasActiveNetwork(nodeName stri
 	return oc.networkManager.NodeHasNetwork(nodeName, oc.GetNetworkName())
 }
 
-// setRemoteNodesNoTransitRouter finds remote nodes that do not use transit router.
-func (oc *Layer2UserDefinedNetworkController) setRemoteNodesNoTransitRouter(nodes []*corev1.Node) {
-	for _, node := range nodes {
-		if oc.isLocalNode(node) {
-			continue
-		}
-		if !util.UDNLayer2NodeUsesTransitRouter(node) {
-			oc.remoteNodesNoRouter.Store(node.Name, true)
-		}
-	}
-}
-
 // HandleNetworkRefChange marks the node for interconnect sync so a queued update does not skip it.
-func (oc *Layer2UserDefinedNetworkController) HandleNetworkRefChange(nodeName string, active bool) {
+func (oc *Layer2UserDefinedNetworkController) HandleNetworkRefChange(_ context.Context, nodeName string, active bool) {
 	if active {
 		oc.syncZoneICFailed.Store(nodeName, true)
 	}

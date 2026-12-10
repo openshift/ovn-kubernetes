@@ -73,19 +73,9 @@ if [ "$PLATFORM_IPV4_SUPPORT" == false ]; then
   skip "\[IPv4\]"
 fi
 
-if [ "$OVN_HA" == false ]; then
-  # No support for these features in no-ha mode yet
-  # TODO streamline the db delete tests
-  skip "recovering from deleting db files while maintaining connectivity"
-  skip "Should validate connectivity before and after deleting all the db-pods at once in HA mode"
-else
-  skip "Should validate connectivity before and after deleting all the db-pods at once in Non-HA mode"
-  skip "e2e br-int NetFlow export validation"
-fi
-
 if [ "$PLATFORM_IPV6_SUPPORT" == true ]; then
   # No support for these tests in IPv6 mode yet
-  skip $IPV6_SKIPPED_TESTS
+  skip "$IPV6_SKIPPED_TESTS"
 fi
 
 if [ "$OVN_DISABLE_SNAT_MULTIPLE_GWS" == false ]; then
@@ -117,6 +107,10 @@ if [ "$ENABLE_MULTI_NET" != "true" ]; then
   skip "Multi Homing"
 fi
 
+if [ "$OVN_ENABLE_PERSISTENT_IPS" != "true" ]; then
+  skip_label "Feature:PersistentIPs"
+fi
+
 if [ "$OVN_NETWORK_QOS_ENABLE" != "true" ]; then
   skip "e2e NetworkQoS validation"
 fi
@@ -136,16 +130,45 @@ fi
 # Only run kubevirt virtual machines tests if they are explicitly requested
 KV_LIVE_MIGRATION_TESTS="Kubevirt Virtual Machines"
 if [[ "${WHAT}" != "${KV_LIVE_MIGRATION_TESTS}"* ]]; then
-  skip $KV_LIVE_MIGRATION_TESTS
+  skip "$KV_LIVE_MIGRATION_TESTS"
 fi
 
-# Only run network segmentation tests if they are explicitly requested
+# Only run Localnet DHCP IPAM tests if they are explicitly requested: they
+# need the dhcp CNI plugin binary on the nodes (KIND_INSTALL_PLUGINS) and
+# NetworkQoS enabled. Contains-match, not prefix: the requesting lane carries
+# this suite as a focus alternation ("Kubevirt Virtual Machines|Localnet DHCP
+# IPAM"), so the suite name is not at the start of WHAT.
+DHCP_IPAM_TESTS="Localnet DHCP IPAM"
+if [[ "${WHAT}" != *"${DHCP_IPAM_TESTS}"* ]]; then
+  skip_label "Feature:DHCPIPAM"
+fi
+
+# Select all Uplink tests by feature label. These tests span network
+# segmentation and route advertisement suites, with individual specs deciding
+# whether to use or skip DPU-specific behavior.
+# Only run network segmentation tests if they are explicitly requested. Route
+# advertisement lanes are the exception: allow tests in the intersection of
+# network segmentation and route advertisements when both features are enabled.
+UPLINK_TESTS="Uplink"
+DPU_TESTS="DPU"
 NETWORK_SEGMENTATION_TESTS="Network Segmentation"
-if [[ "${WHAT}" = "${NETWORK_SEGMENTATION_TESTS}"* ]]; then
+if [[ "${WHAT}" = "${UPLINK_TESTS}" ]]; then
+  require_label "Feature:Uplink"
+  [ $# -eq 0 ] || shift # don't "focus" on Uplink since we filter by label
+elif [[ "${WHAT}" = "${DPU_TESTS}" ]]; then
+  # Feature:DPU specs need the dpu-simulator layout and the Uplink e2e environment,
+  # and disrupt a host node, so the dpu-sim no-overlay lane runs them after Uplink.
+  require_label "Feature:DPU"
+  [ $# -eq 0 ] || shift # don't "focus" on DPU since we filter by label
+elif [[ "${WHAT}" = "${NETWORK_SEGMENTATION_TESTS}"* ]]; then
   require_label "Feature:NetworkSegmentation"
-  shift # don't "focus" on Network Segmentation since we filter by label
+  [ $# -eq 0 ] || shift # don't "focus" on Network Segmentation since we filter by label
 elif [[ "${WHAT}" != "${NETWORK_SEGMENTATION_TESTS}"* ]]; then
-  skip_label "Feature:NetworkSegmentation"
+  if [ "$ENABLE_NETWORK_SEGMENTATION" == true ] && [ "$ENABLE_ROUTE_ADVERTISEMENTS" == true ]; then
+    skip_label "Feature:NetworkSegmentation && !(Feature:RouteAdvertisements)"
+  else
+    skip_label "Feature:NetworkSegmentation"
+  fi
 fi
 
 # Network Segmentation suite selection uses a feature label and removes the
@@ -159,13 +182,17 @@ fi
 # To conserve CI resources, we run these tests as part of the network segmentation tests
 CLUSTER_NETWORK_CONNECT_TESTS="ClusterNetworkConnect"
 if [[ "${WHAT}" != "${CLUSTER_NETWORK_CONNECT_TESTS}"* ]]; then
-  skip $CLUSTER_NETWORK_CONNECT_TESTS
+  skip "$CLUSTER_NETWORK_CONNECT_TESTS"
 fi
 
 SERIAL_LABEL="Serial"
 if [[ "${WHAT}" = "$SERIAL_LABEL" ]]; then
   require_label "$SERIAL_LABEL"
-  shift # don't "focus" on Serial since we filter by label
+  [ $# -eq 0 ] || shift # don't "focus" on Serial since we filter by label
+fi
+
+if [ "$ENABLE_UPLINK" != true ]; then
+  skip_label "Feature:Uplink"
 fi
 
 if [ "$ENABLE_EVPN" != true ]; then
@@ -192,16 +219,22 @@ if [ "$DYNAMIC_UDN_ALLOCATION" == true ]; then
   skip "BGP: For BGP configured networks"
 fi
 
+# Managed routing provides an internal full mesh, without the external FRR
+# router and bgpnet server required by this default-network advertisement suite.
+if [ "$ENABLE_NO_OVERLAY_MANAGED_ROUTING" == true ]; then
+  skip "BGP: When default podNetwork is advertised"
+fi
+
 if [ "$ENABLE_ROUTE_ADVERTISEMENTS" != true ]; then
   skip_label "Feature:RouteAdvertisements"
 else
   if [ "$ADVERTISE_DEFAULT_NETWORK" = true ]; then
     # Some test don't work when the default network is advertised, either because
-    # the configuration that the test excercises does not make sense for an advertised network, or
+    # the configuration that the test exercises does not make sense for an advertised network, or
     # there is some bug or functional gap
     # call out case by case
 
-    # pod reached from default network through secondary interface, asymetric, configuration does not make sense
+    # pod reached from default network through secondary interface, asymmetric, configuration does not make sense
     # TODO: perhaps the secondary network attached pods should not be attached to default network
     skip "Multi Homing A single pod with an OVN-K secondary network attached to a localnet network mapped to external primary interface bridge can be reached by a client pod in the default network on the same node"
     skip "Multi Homing A single pod with an OVN-K secondary network attached to a localnet network mapped to external primary interface bridge can be reached by a client pod in the default network on a different node"
@@ -274,9 +307,17 @@ fi
 export KUBE_CONTAINER_RUNTIME=remote
 export KUBE_CONTAINER_RUNTIME_ENDPOINT=unix:///run/containerd/containerd.sock
 export KUBE_CONTAINER_RUNTIME_NAME=containerd
-export NUM_NODES=2
+# Nodes in the cluster, passed to the test framework as --num-nodes. Counted
+# from the cluster itself so a locally created cluster with any worker count
+# needs no extra variable; KIND_NUM_WORKER plus the control-plane node is the
+# fallback when the API is not reachable yet.
+NODE_COUNT=$(kubectl --kubeconfig "${KUBECONFIG}" get nodes --no-headers 2>/dev/null | wc -l)
+if [ "${NODE_COUNT}" -eq 0 ]; then
+  NODE_COUNT=$(( ${KIND_NUM_WORKER:-2} + 1 ))
+fi
+export NODE_COUNT
 
-FOCUS=$(echo "${@:1}" | sed 's/ /\\s/g')
+FOCUS="$*"
 
 # Ginkgo test timeout needs to be lower than both github's timeout and go test
 # timeout to be able to get proper Ginkgo output when it happens.
@@ -292,8 +333,10 @@ if [ "$ENABLE_EVPN" = true ] && [[ "${WHAT}" != "${KV_LIVE_MIGRATION_TESTS}"* ]]
   # subnets). Use the ginkgo CLI so that -procs=3 spawns 3 coordinated worker
   # processes — one per DescribeTable entry.  go test cannot drive Ginkgo
   # parallelism directly; only the ginkgo binary can start the sync server and
-  # fan out the worker processes.
-  ginkgo run \
+  # fan out the worker processes. Run the CLI from this module so its version
+  # always matches the ginkgo library the suite is compiled with, independent
+  # of the Kubernetes test tarball that provides /usr/local/bin/ginkgo.
+  go tool ginkgo run \
         -procs=3 \
         -v \
         --focus="${FOCUS:-.}" \
@@ -307,21 +350,21 @@ if [ "$ENABLE_EVPN" = true ] && [[ "${WHAT}" != "${KV_LIVE_MIGRATION_TESTS}"* ]]
         -- \
         -provider skeleton \
         -kubeconfig "${KUBECONFIG}" \
-        ${NUM_NODES:+"--num-nodes=${NUM_NODES}"} \
+        ${NODE_COUNT:+"--num-nodes=${NODE_COUNT}"} \
         ${E2E_REPORT_DIR:+"--report-dir=${E2E_REPORT_DIR}"}
 else
-  go test -test.timeout ${GO_TEST_TIMEOUT}m -v . \
+  go test -test.timeout "${GO_TEST_TIMEOUT}m" -v . \
           -ginkgo.v \
-          -ginkgo.focus ${FOCUS:-.} \
+          -ginkgo.focus "${FOCUS:-.}" \
           -ginkgo.fail-on-empty \
-          -ginkgo.timeout ${TEST_TIMEOUT}m \
-          -ginkgo.flake-attempts ${FLAKE_ATTEMPTS:-2} \
+          -ginkgo.timeout "${TEST_TIMEOUT}m" \
+          -ginkgo.flake-attempts "${FLAKE_ATTEMPTS:-2}" \
           -ginkgo.skip="${SKIPPED_TESTS}" \
           ${LABELED_TESTS:+-ginkgo.label-filter="${LABELED_TESTS}"} \
-          -ginkgo.junit-report=${E2E_REPORT_DIR}/junit_${E2E_REPORT_PREFIX}report.xml \
+          -ginkgo.junit-report="${E2E_REPORT_DIR}/junit_${E2E_REPORT_PREFIX}report.xml" \
           -provider skeleton \
-          -kubeconfig ${KUBECONFIG} \
-          ${NUM_NODES:+"--num-nodes=${NUM_NODES}"} \
+          -kubeconfig "${KUBECONFIG}" \
+          ${NODE_COUNT:+"--num-nodes=${NODE_COUNT}"} \
           ${E2E_REPORT_DIR:+"--report-dir=${E2E_REPORT_DIR}"}
 fi
 popd

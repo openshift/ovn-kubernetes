@@ -39,10 +39,12 @@ and more distributed.
         * Translates K8s objects into OVN logical entities - stores them in OVN databases
         * Stores OVN entities in NorthBound Database (NBDB)
         * Manages pod subnet allocation to nodes (pod IPAM)
-        * Runs the CNI executable (CNI ADD/DEL)
+        * Serves CNI ADD/DEL requests from the `ovn-k8s-cni-overlay` plugin that
+        the container runtime invokes on the node
         * Digests the IPAM annotation set on pod
-        * Creates the veth pair for the pod
-        * Creates the ovs port on bridge
+        * Creates the veth pair for the pod and the ovs port on bridge. In
+        unprivileged mode (`--unprivileged-mode`) it only returns the pod's
+        addresses to the plugin, which creates the veth and the ovs port itself
         * Programs the necessary iptables and gateway service flows on a 
     * nbdb container:
         * Native OVN component
@@ -58,7 +60,7 @@ and more distributed.
         * runs only 1 replica, contains information local to this node
     * ovn-controller container:
         * Native OVN component
-        * Connects to SBDB running in control plane using TLS
+        * Connects to the local SBDB over a Unix socket
         * Converts SBDB logical flows into openflows
         * Write them to OVS
 * ovs-node pod
@@ -87,7 +89,7 @@ In order to effectively adapt the capabilities of the interconnect feature in th
 world, ovn-kubernetes components will replace `ovn-ic` daemon. Also note that the term `zone`
 which will be used heavily in these docs just refers to a single OVN deployment. Now that we
 know the pods and components running in the interconnect mode, let's tie up loose ends and
-show how these components run on a standard HA Kubernetes cluster. By default, each node in
+show how these components run on a standard HA Kubernetes cluster. Each node in
 the cluster is a `zone`, so each `zone` contains 1 node. There is no more RAFT since each
 node has its own database.
 

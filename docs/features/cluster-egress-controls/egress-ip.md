@@ -39,6 +39,194 @@ spec:
 It specifies to use `172.18.0.33` or `172.18.0.44` egressIP for pods that are labeled with `app: web` that run in a namespace without `environment: development` label.
 Both selectors use the [generic kubernetes label selectors](https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors).
 
+## Egress Nodes
+
+An egress node is a cluster node that a cluster administrator designates for
+OVN-Kubernetes to host EgressIP addresses. When an EgressIP is assigned to an
+egress node, the node adds the IP to its external interface, responds to
+ARP/NDP for it, and SNATs matching pod traffic to that IP before it leaves
+the cluster.
+
+Nodes are made eligible for egress assignment by labeling them with
+`k8s.ovn.org/egress-assignable`:
+
+```shell
+kubectl label nodes <node_name> k8s.ovn.org/egress-assignable=""
+```
+
+This label serves as the cluster-wide default pool. Each EgressIP object controls
+which nodes from that pool (or from any other labeled set) it may use via the
+`egressNodeSelector` field — see below.
+
+### Node Requirements
+
+The `k8s.ovn.org/host-cidrs` annotation is automatically set during node bootstrap and
+contains the node's host network CIDR(s). A node can be missing this annotation if it is
+stuck in `NodeStatusNeverUpdated`, was orphaned by the cluster autoscaler, or was never
+properly bootstrapped.
+
+Such a node is handled in two places:
+
+* **Conflict detection** skips the node. The annotation is the only source of the node's
+  host addresses, so without it there is no data to check the requested egress IP against.
+  Skipping means the check cannot prove the address is free on that node — it does not mean
+  the node has no conflicting address.
+* **Node assignability** excludes the node. A node whose `host-cidrs` annotation is missing,
+  cannot be parsed, or contains no addresses is marked not assignable even when it carries
+  the `k8s.ovn.org/egress-assignable` label, and any EgressIPs already assigned to it are
+  released so they can move to an eligible node.
+
+Together these prevent a single misconfigured or orphaned node from failing EgressIP
+assignment cluster-wide, while keeping it out of the pool of assignment candidates.
+
+**Important:** Conflict protection is not enforced for a node in this state. Restore the
+node's `host-cidrs` annotation, or remove the stale node from the cluster, before relying
+on conflict detection to catch an egress IP that collides with a host address.
+
+**Troubleshooting:** If an EgressIP is not assigned to an expected node, verify the node
+has the `k8s.ovn.org/host-cidrs` annotation set:
+
+```bash
+kubectl get node <node-name> -o jsonpath='{.metadata.annotations.k8s\.ovn\.org/host-cidrs}'
+```
+
+### Egress Node Selection with egressNodeSelector
+
+The `egressNodeSelector` field on an EgressIP object controls exactly which nodes
+are eligible for that object's IPs. It is an optional field with a CRD-level
+default: when omitted, the API server automatically sets it to match nodes with
+`k8s.ovn.org/egress-assignable`, preserving legacy label behavior. When set
+explicitly, the custom selector replaces that default for this object — the
+`egress-assignable` label is not required in addition.
+
+**Use cases**
+- **Multi-tenant clusters**: Different tenants or workloads use separate node
+  pools. Assign tenant A egress IPs only to nodes in pool A.
+- **Compliance**: Route egress traffic from sensitive workloads through specific
+  nodes with enhanced monitoring or security controls.
+- **Cost optimization**: Restrict high-bandwidth workloads to cost-optimized
+  node types.
+
+**Example**
+
+`matchLabels` and `matchExpressions` are ANDed — a node must satisfy all
+conditions to be eligible:
+
+```yaml
+apiVersion: k8s.ovn.org/v1
+kind: EgressIP
+metadata:
+  name: egressip-finance
+spec:
+  egressIPs:
+    - 192.0.2.10
+  namespaceSelector:
+    matchLabels:
+      team: finance
+  podSelector: {}
+  egressNodeSelector:
+    matchLabels:
+      node-pool: finance
+    matchExpressions:
+      - key: accelerator
+        operator: Exists
+```
+
+Only nodes with `node-pool: finance` **and** an `accelerator` label
+(any value) are eligible.
+
+**Gotchas & Best Practices**
+
+- **Activation delay when EgressIP/selector changes first**: Creating an
+  EgressIP or changing `egressNodeSelector` so existing nodes newly match does
+  not probe those nodes inline. Reachability is confirmed on the next periodic
+  health check (hard-coded **5 seconds**). Until then assignment is deferred
+  and `NoMatchingNodeFound` is not emitted merely because nodes are still
+  unprobed. Plan for up to ~5s before a newly selected existing node can host
+  an EgressIP.
+- **Prefer create EgressIP, then label nodes**: To avoid the activation delay
+  above, create the EgressIP (so its `egressNodeSelector` is registered) before
+  labeling nodes to match it. Node label updates that newly match a selector
+  probe reachability immediately and can assign without waiting for the
+  periodic health check. Labeling nodes first and creating the EgressIP
+  afterward leaves those nodes unprobed until the next tick.
+- **Selector/label changes reassign**: Changing `egressNodeSelector` or node
+  labels that affect matching can move EgressIPs off or onto nodes. Prefer a
+  stable label scheme; make changes during a maintenance window if you need to
+  avoid transient reassignment.
+- **Empty selector `{}` targets every node**: It matches all cluster nodes —
+  **including control-plane/master nodes** — expanding both the eligible
+  assignment pool and the health-check probe set to the entire cluster. Unless
+  that is intentional, avoid it: egress IPs could be placed on control-plane
+  nodes, and large clusters pay the cost of probing every node.
+- **Selector does not reserve nodes**: Matched nodes are not exclusively
+  reserved for this EgressIP object. Other EgressIP objects can still be
+  assigned to the same nodes.
+- **Control-plane only**: Selector matching is purely a control-plane
+  operation. The datapath is identical regardless of which selector is used,
+  and works the same across default cluster network, UDN, and dynamic UDN.
+
+## Egress IP reachability
+
+The EgressIP controller in `ovnkube-cluster-manager` periodically checks if
+egress-candidate nodes are reachable. EgressIPs assigned to a node that is no
+longer reachable will get revalidated and moved to another usable node.
+
+The probe target set is dynamically maintained as the union of nodes matching
+any EgressIP object's `egressNodeSelector`. This is a behavior change from the
+legacy model, where every node carrying the `k8s.ovn.org/egress-assignable`
+label was probed: now a node is health-checked only while at least one EgressIP
+selects it, and if no EgressIP selects a node it is not probed at all.
+
+When an EgressIP is created or its `egressNodeSelector` changes so that
+existing nodes newly match, those nodes are not probed inline — they join the
+probe set and are checked on the next periodic tick (see Gotchas & Best
+Practices above). Node label updates that newly match a selector still probe
+immediately on the node event path.
+
+Egress nodes normally have multiple IP addresses. For sake of Egress IP reachability, [the management](https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2495) (aka internal SDN) addresses of the node are the ones used. In deployments of ovn-kubernetes this is known to be the `ovn-k8s-mp0` interface of a node.
+
+Even though the periodic checking of egress nodes is hard coded to trigger [every 5 seconds](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/82f167a3920c8c3cd0687ceb3e7a5ba64372be69/go-controller/pkg/ovn/egressip.go#L2206), there are attributes that the user can set:
+
+- egressIPTotalTimeout
+- gRPC vs. DISCARD port
+
+### egressIPTotalTimeout
+
+This attribute specifies the maximum amount of time, in seconds, that the egressIP operator will wait until it declares the node unreachable. The default value is [1 second](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/82f167a3920c8c3cd0687ceb3e7a5ba64372be69/go-controller/pkg/config/config.go#L866).
+
+This value can be set in the following ways:
+- ovnkube binary flag: `--egressip-reachability-total-timeout=<TIMEOUT>`
+- inside config specified by `--config-file` flag:
+```
+[ovnkubernetesfeature]
+egressip-reachability-total-timeout=123
+```
+
+**Note:** Using value `0` will skip reachability. Use this to assume that egress nodes are available.
+
+### gRPC vs. DISCARD port
+
+Up until recently, the only method available for determining if an egress node was reachable relied on the `TCP port unreachable` icmp response from the probed node. The TCP port 9 (aka DISCARD) is the port used for that.
+
+[Later implementation](https://github.com/ovn-kubernetes/ovn-kubernetes/pull/3100) of ovn-kubernetes is capable of leveraging secure gRPC sessions in order to probe nodes. That requires the `ovnkube node` pods to be listening on a pre-specified TCP port, in addition to configuring the `ovnkube master` pod(s).
+
+This value can be set in the following ways:
+- ovnkube binary flag: `--egressip-node-healthcheck-port=<TCP_PORT>`
+- inside config specified by `--config-file` flag:
+```
+[ovnkubernetesfeature]
+egressip-node-healthcheck-port=9107
+```
+
+**Note:** If not specifying a value, or using `0` as the `egressip-node-healthcheck-port` will make Egress IP reachability probe the egress nodes using the DISCARD port method. Unlike egressip-reachability-total-timeout, it is important that both node and master pods of ovnkube get configured with the same value!
+
+#### Additional details on the implementation of the gRPC probing:
+
+- If configured, the session uses the certificates from the `[egressip-healthcheck-tls]` configuration section. The historical `--nb-client-*` flags and `[ovnnorth]` configuration keys remain accepted for compatibility. An insecure gRPC session is used when no certificates are specified.
+- The [message used for probing](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/82f167a3920c8c3cd0687ceb3e7a5ba64372be69/go-controller/pkg/ovn/healthcheck/health.proto#L6) is the [standard service health](https://github.com/grpc/grpc/blob/master/src/proto/grpc/health/v1/health.proto) specified in gRPC.
+- [Special care was taken into consideration](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/82f167a3920c8c3cd0687ceb3e7a5ba64372be69/go-controller/pkg/ovn/healthcheck/egressip_healthcheck.go#L193-L195) to handle cases when the gRPC session bounced for normal reasons. EgressIP implementation will not declare a node unreachable under these circumstances.
+
 ## Layer 3 network
 Supported network configs:
 - Cluster default network
@@ -84,6 +272,22 @@ sh-5.2# ovn-nbctl lr-policy-list GR_network1_ovn-worker
 Routing Policies
         95             ip4.src == 10.128.1.3 && pkt.mark == 0           allow               pkt_mark=50006
 ```
+
+North-south next-hop selection then uses the Gateway Router routing table
+(typically its default route toward the node default gateway on `br-ex`).
+Static routes that exist in the host's **main routing table** for the
+**primary node network** (the interface configured as the node's primary
+network, usually `br-ex`) are not consulted.
+
+For example, if the node default gateway is `192.168.1.1` on the primary node
+network and the host main table also contains `192.168.2.0/24 via 192.168.1.2`,
+EgressIP traffic sourced from an address on that primary interface still leaves
+via `192.168.1.1`. It does not follow the host static route via `192.168.1.2`.
+
+**Note:** this applies in both shared gateway mode and local gateway mode.
+Primary-network EgressIP still follows the shared gateway path through the
+Gateway Router rather than the host kernel, so those main-table routes
+never apply. This is a known design limitation.
 
 ### EgressIP IP is assigned to a secondary host interface
 Note that this is unsupported for user defined networks.
@@ -252,58 +456,13 @@ If you wish to assign an Egress IP to a standard linux interface (non OVS type),
 remove the Egress IP and then remove the address / link.
 * IP forwarding must be enabled for the link
 
-## Egress Nodes
+## Known Limitations
 
-In order to select which node(s) may be used as egress, the following label must be added to the `node` resource:
-
-```shell
-kubectl label nodes <node_name> k8s.ovn.org/egress-assignable=""
-```
-
-## Egress IP reachability
-
-Once a node has been labeled with `k8s.ovn.org/egress-assignable`, the EgressIP controller in `ovnkube-cluster-manager` will periodically check if that node is
-usable. EgressIPs assigned to a node that is no longer reachable will get revalidated and moved to another usable node.
-
-Egress nodes normally have multiple IP addresses. For sake of Egress IP reachability, [the management](https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2495) (aka internal SDN) addresses of the node are the ones used. In deployments of ovn-kubernetes this is known to be the `ovn-k8s-mp0` interface of a node.
-
-Even though the periodic checking of egress nodes is hard coded to trigger [every 5 seconds](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/82f167a3920c8c3cd0687ceb3e7a5ba64372be69/go-controller/pkg/ovn/egressip.go#L2206), there are attributes that the user can set:
-
-- egressIPTotalTimeout
-- gRPC vs. DISCARD port
-
-### egressIPTotalTimeout
-
-This attribute specifies the maximum amount of time, in seconds, that the egressIP operator will wait until it declares the node unreachable. The default value is [1 second](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/82f167a3920c8c3cd0687ceb3e7a5ba64372be69/go-controller/pkg/config/config.go#L866).
-
-This value can be set in the following ways:
-- ovnkube binary flag: `--egressip-reachability-total-timeout=<TIMEOUT>`
-- inside config specified by `--config-file` flag:
-```
-[ovnkubernetesfeature]
-egressip-reachability-total-timeout=123
-```
-
-**Note:** Using value `0` will skip reachability. Use this to assume that egress nodes are available.
-
-### gRPC vs. DISCARD port
-
-Up until recently, the only method available for determining if an egress node was reachable relied on the `TCP port unreachable` icmp response from the probed node. The TCP port 9 (aka DISCARD) is the port used for that.
-
-[Later implementation](https://github.com/ovn-kubernetes/ovn-kubernetes/pull/3100) of ovn-kubernetes is capable of leveraging secure gRPC sessions in order to probe nodes. That requires the `ovnkube node` pods to be listening on a pre-specified TCP port, in addition to configuring the `ovnkube master` pod(s).
-
-This value can be set in the following ways:
-- ovnkube binary flag: `--egressip-node-healthcheck-port=<TCP_PORT>`
-- inside config specified by `--config-file` flag:
-```
-[ovnkubernetesfeature]
-egressip-node-healthcheck-port=9107
-```
-
-**Note:** If not specifying a value, or using `0` as the `egressip-node-healthcheck-port` will make Egress IP reachability probe the egress nodes using the DISCARD port method. Unlike egressip-reachability-total-timeout, it is important that both node and master pods of ovnkube get configured with the same value!
-
-#### Additional details on the implementation of the gRPC probing:
-
-- If available, the session uses the [same TLS certs](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/82f167a3920c8c3cd0687ceb3e7a5ba64372be69/go-controller/pkg/ovn/healthcheck/egressip_healthcheck.go#L78) used by ovnkube to connect to the northbound OVSDB server. Conversely, an insecure gRPC session is used when no certs are specified.
-- The [message used for probing](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/82f167a3920c8c3cd0687ceb3e7a5ba64372be69/go-controller/pkg/ovn/healthcheck/health.proto#L6) is the [standard service health](https://github.com/grpc/grpc/blob/master/src/proto/grpc/health/v1/health.proto) specified in gRPC.
-- [Special care was taken into consideration](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/82f167a3920c8c3cd0687ceb3e7a5ba64372be69/go-controller/pkg/ovn/healthcheck/egressip_healthcheck.go#L193-L195) to handle cases when the gRPC session bounced for normal reasons. EgressIP implementation will not declare a node unreachable under these circumstances.
+- Layer 2 networks and localnet are not supported.
+- **Note:** EgressIP on the **primary node network** (the interface configured as
+  the node's network, typically `br-ex`) does not honor static routes that exist
+  in the host's **main routing table** for that network. Next-hop selection uses
+  the OVN Gateway Router default route. This applies in both shared gateway mode
+  and local gateway mode. Local gateway mode does not send this traffic through
+  the host kernel, so those main-table routes still do not apply. This is a
+  known design limitation.

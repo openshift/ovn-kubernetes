@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"reflect"
 	"slices"
@@ -15,10 +16,7 @@ import (
 	"sync"
 
 	iputils "github.com/containernetworking/plugins/pkg/ip"
-	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	nettypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
-	"golang.org/x/exp/maps"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -59,6 +57,7 @@ type NetInfo interface {
 	Vlan() uint
 	AllowsPersistentIPs() bool
 	PhysicalNetworkName() string
+	MACSecurityMode() string
 	Transport() string
 	OutboundSNAT() string
 	EVPNVTEPName() string
@@ -71,6 +70,11 @@ type NetInfo interface {
 	Uplink() string
 	GetNodeGatewayIP(hostSubnet *net.IPNet) *net.IPNet
 	GetNodeManagementIP(hostSubnet *net.IPNet) *net.IPNet
+	// IPAMType returns the ipam.type configured in the NAD. It is "" for
+	// both the enabled and disabled IPAM modes, which are inferred from the
+	// Subnets presence instead. The only supported value for now is "dhcp"
+	// (that delegates IPAM to an external DHCP server).
+	IPAMType() string
 
 	// dynamic information, can change over time
 
@@ -287,13 +291,12 @@ func (l *mutableNetInfo) equals(r *mutableNetInfo) bool {
 	r.RLock()
 	defer r.RUnlock()
 
-	lessCIDR := func(a, b config.CIDRNetworkEntry) bool { return a.String() < b.String() }
 	return reflect.DeepEqual(l.id, r.id) &&
 		reflect.DeepEqual(l.tunnelKeys, r.tunnelKeys) &&
 		reflect.DeepEqual(l.nads, r.nads) &&
 		reflect.DeepEqual(l.podNetworkAdvertisements, r.podNetworkAdvertisements) &&
 		reflect.DeepEqual(l.eipAdvertisements, r.eipAdvertisements) &&
-		cmp.Equal(l.subnets, r.subnets, cmpopts.SortSlices(lessCIDR))
+		cidrNetworkEntriesEqual(l.subnets, r.subnets)
 }
 
 func (l *mutableNetInfo) copyFrom(r *mutableNetInfo) {
@@ -412,7 +415,7 @@ func (nInfo *mutableNetInfo) GetEgressIPAdvertisedOnNodeVRFs(node string) []stri
 func (nInfo *mutableNetInfo) GetEgressIPAdvertisedNodes() []string {
 	nInfo.RLock()
 	defer nInfo.RUnlock()
-	return maps.Keys(nInfo.eipAdvertisements)
+	return slices.Collect(maps.Keys(nInfo.eipAdvertisements))
 }
 
 // SetNADs replaces the NADs associated with the network
@@ -677,6 +680,11 @@ func (nInfo *DefaultNetInfo) PhysicalNetworkName() string {
 	return ""
 }
 
+// MACSecurityMode returns enabled, as MAC spoof protection is always enabled on the default network.
+func (nInfo *DefaultNetInfo) MACSecurityMode() string {
+	return types.MACSecurityModeEnabled
+}
+
 // Transport returns the transport protocol for east-west traffic
 func (nInfo *DefaultNetInfo) Transport() string {
 	return config.Default.Transport
@@ -735,6 +743,12 @@ func (nInfo *DefaultNetInfo) GetNodeManagementIP(hostSubnet *net.IPNet) *net.IPN
 	return GetNodeManagementIfAddr(hostSubnet)
 }
 
+// IPAMType returns the ipam.type configured in the NAD. Default network never
+// uses an external IPAM plugin, so this is always "".
+func (nInfo *DefaultNetInfo) IPAMType() string {
+	return ""
+}
+
 // userDefinedNetInfo holds the network name information for a User Defined Network if non-nil
 type userDefinedNetInfo struct {
 	mutableNetInfo
@@ -759,10 +773,18 @@ type userDefinedNetInfo struct {
 	defaultGatewayIPs   []net.IP
 	managementIPs       []net.IP
 
+	macSecurityMode string
+
 	transport    string
 	evpn         *ovncnitypes.EVPNConfig
 	outboundSNAT string
 	uplink       string
+
+	// ipamType is the ipam.type value from the NAD config. It is "" for
+	// both the enabled and disabled IPAM modes, which are inferred from the
+	// subnets presence instead. The only supported value for now is "dhcp"
+	// (that delegates IPAM to an external DHCP server).
+	ipamType string
 }
 
 func (nInfo *userDefinedNetInfo) GetNetInfo() NetInfo {
@@ -909,6 +931,14 @@ func (nInfo *userDefinedNetInfo) PhysicalNetworkName() string {
 	return nInfo.physicalNetworkName
 }
 
+// MACSecurityMode returns MAC security mode to be set for the network LSPs
+func (nInfo *userDefinedNetInfo) MACSecurityMode() string {
+	if nInfo.macSecurityMode == "" {
+		return types.MACSecurityModeEnabled
+	}
+	return nInfo.macSecurityMode
+}
+
 // Transport returns the transport protocol for east-west traffic
 func (nInfo *userDefinedNetInfo) Transport() string {
 	return nInfo.transport
@@ -1008,6 +1038,12 @@ func (nInfo *userDefinedNetInfo) GetNodeManagementIP(hostSubnet *net.IPNet) *net
 	return GetNodeManagementIfAddr(hostSubnet)
 }
 
+// IPAMType returns the ipam.type configured in the NAD (e.g. "dhcp" on a
+// localnet secondary network when IPAM is delegated to an external DHCP server).
+func (nInfo *userDefinedNetInfo) IPAMType() string {
+	return nInfo.ipamType
+}
+
 // IPMode returns the ipv4/ipv6 mode
 func (nInfo *userDefinedNetInfo) IPMode() (bool, bool) {
 	return nInfo.ipv4mode, nInfo.ipv6mode
@@ -1103,6 +1139,9 @@ func (nInfo *userDefinedNetInfo) canReconcile(other NetInfo) bool {
 	if nInfo.physicalNetworkName != other.PhysicalNetworkName() {
 		return false
 	}
+	if nInfo.ipamType != other.IPAMType() {
+		return false
+	}
 	if nInfo.Transport() != other.Transport() {
 		return false
 	}
@@ -1128,29 +1167,63 @@ func (nInfo *userDefinedNetInfo) canReconcile(other NetInfo) bool {
 		return false
 	}
 
-	lessCIDRNetworkEntry := func(a, b config.CIDRNetworkEntry) bool { return a.String() < b.String() }
-	if !cmp.Equal(nInfo.Subnets(), other.Subnets(), cmpopts.SortSlices(lessCIDRNetworkEntry)) {
-		// For Layer3 topology, adding subnets is considered compatible and reconcilable
-		// CRD validation ensures only subnet additions are allowed
-		if nInfo.topology != types.Layer3Topology {
-			return false
-		}
+	// omitted mode-security mode is equivalent to enabled (preserves current behavior)
+	if nInfo.MACSecurityMode() != other.MACSecurityMode() {
+		return false
 	}
 
-	lessIPNet := func(a, b net.IPNet) bool { return a.String() < b.String() }
-	if !cmp.Equal(nInfo.excludeSubnets, other.ExcludeSubnets(), cmpopts.SortSlices(lessIPNet)) {
+	// For Layer3 topology, adding subnets is considered compatible and reconcilable.
+	// CRD validation ensures only subnet additions are allowed.
+	if nInfo.topology != types.Layer3Topology && !cidrNetworkEntriesEqual(nInfo.Subnets(), other.Subnets()) {
 		return false
 	}
-	if !cmp.Equal(nInfo.reservedSubnets, other.ReservedSubnets(), cmpopts.SortSlices(lessIPNet)) {
+
+	if !IsIPNetsEqual(nInfo.excludeSubnets, other.ExcludeSubnets()) {
 		return false
 	}
-	if !cmp.Equal(nInfo.infrastructureSubnets, other.InfrastructureSubnets(), cmpopts.SortSlices(lessIPNet)) {
+	if !IsIPNetsEqual(nInfo.reservedSubnets, other.ReservedSubnets()) {
 		return false
 	}
-	if !cmp.Equal(nInfo.joinSubnets, other.JoinSubnets(), cmpopts.SortSlices(lessIPNet)) {
+	if !IsIPNetsEqual(nInfo.infrastructureSubnets, other.InfrastructureSubnets()) {
 		return false
 	}
-	return cmp.Equal(nInfo.transitSubnets, other.TransitSubnets(), cmpopts.SortSlices(lessIPNet))
+	if !IsIPNetsEqual(nInfo.joinSubnets, other.JoinSubnets()) {
+		return false
+	}
+	return IsIPNetsEqual(nInfo.transitSubnets, other.TransitSubnets())
+}
+
+// cidrNetworkEntriesEqual compares subnet entries without changing either input's
+// order. Nil and empty slices are distinct, and duplicate counts must match.
+//
+// When the in-order comparison fails, copies are sorted by CIDRNetworkEntry.String
+// and compared element-wise. Entries produced by net.ParseCIDR render identically
+// when they are equal, so equal entries always pair up. Malformed entries that both
+// render as "<nil>" could tie while comparing unequal, which can only make a
+// reordered pair report unequal.
+func cidrNetworkEntriesEqual(a, b []config.CIDRNetworkEntry) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	equal := func(a, b config.CIDRNetworkEntry) bool {
+		return a.HostSubnetLength == b.HostSubnetLength && isIPNetEqual(a.CIDR, b.CIDR)
+	}
+	// Most comparisons are unchanged configurations in the same order. Avoid
+	// allocating and sorting copies for that case.
+	if slices.EqualFunc(a, b, equal) {
+		return true
+	}
+	// A single entry cannot be reordered, so the in-order result above is final.
+	if len(a) < 2 {
+		return false
+	}
+	a, b = slices.Clone(a), slices.Clone(b)
+	compare := func(a, b config.CIDRNetworkEntry) int {
+		return strings.Compare(a.String(), b.String())
+	}
+	slices.SortStableFunc(a, compare)
+	slices.SortStableFunc(b, compare)
+	return slices.EqualFunc(a, b, equal)
 }
 
 func (nInfo *userDefinedNetInfo) copy() *userDefinedNetInfo {
@@ -1176,6 +1249,8 @@ func (nInfo *userDefinedNetInfo) copy() *userDefinedNetInfo {
 		evpn:                  nInfo.evpn,
 		outboundSNAT:          nInfo.outboundSNAT,
 		uplink:                nInfo.uplink,
+		ipamType:              nInfo.ipamType,
+		macSecurityMode:       nInfo.macSecurityMode,
 	}
 	// copy mutables
 	c.mutableNetInfo.copyFrom(&nInfo.mutableNetInfo)
@@ -1280,6 +1355,7 @@ func newLayer2NetConfInfo(netconf *ovncnitypes.NetConf) (MutableNetInfo, error) 
 		transport:             netconf.Transport,
 		evpn:                  netconf.EVPN,
 		uplink:                netconf.Uplink,
+		macSecurityMode:       netconf.MACSecurityMode,
 		mutableNetInfo: mutableNetInfo{
 			id:      types.InvalidID,
 			nads:    sets.Set[string]{},
@@ -1314,6 +1390,8 @@ func newLocalnetNetConfInfo(netconf *ovncnitypes.NetConf) (MutableNetInfo, error
 		allowPersistentIPs:  netconf.AllowPersistentIPs,
 		physicalNetworkName: netconf.PhysicalNetworkName,
 		uplink:              netconf.Uplink,
+		ipamType:            netconf.IPAM.Type,
+		macSecurityMode:     netconf.MACSecurityMode,
 		mutableNetInfo: mutableNetInfo{
 			id:      types.InvalidID,
 			nads:    sets.Set[string]{},
@@ -1321,6 +1399,11 @@ func newLocalnetNetConfInfo(netconf *ovncnitypes.NetConf) (MutableNetInfo, error
 		},
 	}
 	ni.ipv4mode, ni.ipv6mode = getIPMode(subnets)
+	// DHCP mode doesn't set any subnets to derive IP family from. We only
+	// support DHCP mode for ipv4.
+	if ni.ipamType == types.IPAMTypeDHCP {
+		ni.ipv4mode = true
+	}
 	return ni, nil
 }
 
@@ -1570,6 +1653,7 @@ func ParseNADInfo(nad *nettypes.NetworkAttachmentDefinition) (NetInfo, error) {
 	}
 	if nad.Annotations[types.OvnNetworkIDAnnotation] != "" {
 		annotated := nad.Annotations[types.OvnNetworkIDAnnotation]
+		// Only ovn-k8s cluster-manager writes network IDs, so malformed values are unexpected.
 		id, err = strconv.Atoi(annotated)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse annotated network ID: %w", err)
@@ -1577,8 +1661,9 @@ func ParseNADInfo(nad *nettypes.NetworkAttachmentDefinition) (NetInfo, error) {
 	}
 	n.SetNetworkID(id)
 
-	if nad.Annotations[types.OvnNetworkTunnelKeysAnnotation] != "" {
-		tunnelKeys, err := ParseTunnelKeysAnnotation(nad.Annotations[types.OvnNetworkTunnelKeysAnnotation])
+	if annotated := nad.Annotations[types.OvnNetworkTunnelKeysAnnotation]; annotated != "" {
+		// Only ovn-k8s cluster-manager writes tunnel keys, so malformed values are unexpected.
+		tunnelKeys, err := ParseTunnelKeysAnnotation(annotated)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse annotated tunnel keys: %w", err)
 		}
@@ -1616,8 +1701,17 @@ func ValidateNetConf(nadName string, netconf *ovncnitypes.NetConf) error {
 		return err
 	}
 
-	if netconf.AllowPersistentIPs && netconf.Topology == types.Layer3Topology {
-		return fmt.Errorf("layer3 topology does not allow persistent IPs")
+	// Persistent IPs preserve OVN-Kubernetes-allocated addresses, so they
+	// require OVN-K IPAM with cluster-wide subnets on a non-layer3 topology.
+	// The CRD rules reject these at admission, so this covers hand-written NADs.
+	if netconf.AllowPersistentIPs {
+		if netconf.Topology == types.Layer3Topology {
+			return fmt.Errorf("layer3 topology does not allow persistent IPs")
+		}
+		if netconf.Subnets == "" {
+			return fmt.Errorf("error parsing Network Attachment Definition %s: allowPersistentIPs requires "+
+				"OVN-Kubernetes-managed IPAM (the subnets attribute must be set)", nadName)
+		}
 	}
 
 	if netconf.Role != "" && netconf.Role != types.NetworkRoleSecondary && netconf.Topology == types.LocalnetTopology {
@@ -1629,8 +1723,23 @@ func ValidateNetConf(nadName string, netconf *ovncnitypes.NetConf) error {
 		return fmt.Errorf("invalid network role value %s", netconf.Role)
 	}
 
-	if netconf.IPAM.Type != "" {
+	if err := validateMacSecurity(netconf); err != nil {
+		return fmt.Errorf("invalid MAC security mode: %w", err)
+	}
+
+	if netconf.IPAM.Type != "" && netconf.IPAM.Type != types.IPAMTypeDHCP {
 		return fmt.Errorf("error parsing Network Attachment Definition %s: %w", nadName, ErrorUnsupportedIPAMKey)
+	}
+	if netconf.IPAM.Type == types.IPAMTypeDHCP && netconf.Topology != types.LocalnetTopology {
+		return fmt.Errorf("error parsing Network Attachment Definition %s: ipam.type %q is only supported with localnet topology",
+			nadName, netconf.IPAM.Type)
+	}
+	// subnets enables OVN-K IPAM, which would compete with the external DHCP
+	// server for address ownership. The CUDN CEL rules already forbid this
+	// combination; enforce it here for hand-written NADs.
+	if netconf.IPAM.Type == types.IPAMTypeDHCP && netconf.Subnets != "" {
+		return fmt.Errorf("error parsing Network Attachment Definition %s: ipam.type %q cannot be used together with the subnets attribute; "+
+			"addresses are assigned by the external DHCP server", nadName, netconf.IPAM.Type)
 	}
 
 	// Validate transport if specified
@@ -1694,6 +1803,39 @@ func ValidateNetConf(nadName string, netconf *ovncnitypes.NetConf) error {
 	return nil
 }
 
+func validateMacSecurity(netconf *ovncnitypes.NetConf) error {
+	if netconf.MACSecurityMode == "" {
+		return nil
+	}
+	validValues := []string{types.MACSecurityModeEnabled, types.MACSecurityModeDisabled}
+	if !slices.Contains(validValues, netconf.MACSecurityMode) {
+		return fmt.Errorf("invalid value, must be one of: %v", validValues)
+	}
+
+	// Enabled mode preserves current behavior, enforcing MAC spoof protection at the LSP level.
+	if netconf.MACSecurityMode == types.MACSecurityModeEnabled {
+		return nil
+	}
+
+	if netconf.MACSecurityMode == types.MACSecurityModeDisabled {
+		if netconf.Role == types.NetworkRolePrimary {
+			return fmt.Errorf("only supported on secondary networks")
+		}
+		supportedTopologies := []string{types.Layer2Topology, types.LocalnetTopology}
+		if !slices.Contains(supportedTopologies, netconf.Topology) {
+			return fmt.Errorf("unsupported topology, must be one of %v", supportedTopologies)
+		}
+		if netconf.Subnets != "" {
+			return fmt.Errorf("cannot be used when IPAM is enabled (subnets are specified)")
+		}
+		if netconf.AllowPersistentIPs {
+			return fmt.Errorf("cannot be used with allowPersistentIPs, which require IPAM to be enabled")
+		}
+	}
+
+	return nil
+}
+
 // SubnetOverlapCheck validates whether user-configured networks (e.g. POD and join subnet) mentioned in
 // a net-attach-def with topology "layer2" and "layer3" overlaps with internal and reserved networks
 // (e.g. ClusterSubnets, ServiceCIDRs, join subnet, etc.).
@@ -1742,11 +1884,9 @@ func SubnetOverlapCheck(netconf *ovncnitypes.NetConf) (*net.IPNet, *net.IPNet, e
 		allSubnets.Append(config.ConfigSubnetTransit, subnet)
 	}
 	if ni.ExcludeSubnets() != nil {
-		for i, configSubnet := range allSubnets.Subnets {
-			if IsContainedInAnyCIDR(configSubnet.Subnet, ni.ExcludeSubnets()...) {
-				allSubnets.Subnets = append(allSubnets.Subnets[:i], allSubnets.Subnets[i+1:]...)
-			}
-		}
+		allSubnets.Subnets = slices.DeleteFunc(allSubnets.Subnets, func(configSubnet config.ConfigSubnet) bool {
+			return IsContainedInAnyCIDR(configSubnet.Subnet, ni.ExcludeSubnets()...)
+		})
 	}
 	subnet1, subnet2, err := allSubnets.CheckForOverlaps()
 	if err != nil {
@@ -2011,6 +2151,12 @@ func DoesNetworkRequireIPAM(netInfo NetInfo) bool {
 	return !((netInfo.TopologyType() == types.Layer2Topology || netInfo.TopologyType() == types.LocalnetTopology) && len(netInfo.Subnets()) == 0)
 }
 
+// DoesNetworkHaveDiscoverablePodIPs returns true when pod IPs on this network
+// are known to ovnkube ie. allocated by its own IPAM, or DHCP-learned.
+func DoesNetworkHaveDiscoverablePodIPs(netInfo NetInfo) bool {
+	return DoesNetworkRequireIPAM(netInfo) || netInfo.IPAMType() == types.IPAMTypeDHCP
+}
+
 func DoesNetworkRequireTunnelIDs(netInfo NetInfo) bool {
 	return netInfo.TopologyType() == types.Layer2Topology
 }
@@ -2058,24 +2204,54 @@ func GetNetworkVRFName(netInfo NetInfo) string {
 	if netInfo.GetNetworkName() == types.DefaultNetworkName {
 		return types.DefaultNetworkName
 	}
-	vrfDeviceName := netInfo.GetNetworkName()
 	// use the CUDN network name as the VRF name if possible
 	udnNamespace, udnName := ParseNetworkName(netInfo.GetNetworkName())
 	if udnName != "" && udnNamespace == "" {
-		vrfDeviceName = udnName
+		if vrfDeviceName := cudnVRFDeviceName(udnName); vrfDeviceName != "" {
+			return vrfDeviceName
+		}
 	}
-	switch {
-	case len(vrfDeviceName) > 15:
-		// not possible if longer than the maximum device name length
-		fallthrough
-	case vrfDeviceName == netInfo.GetNetworkName():
-		// this is not a CUDN
-		fallthrough
-	case vrfDeviceName == types.DefaultNetworkName:
-		// can't be the default network name
-		return fmt.Sprintf("%s%d%s", types.UDNVRFDevicePrefix, netInfo.GetNetworkID(), types.UDNVRFDeviceSuffix)
+	return idDerivedVRFName(netInfo.GetNetworkID())
+}
+
+// cudnVRFDeviceName returns the given CUDN name if it can be used verbatim as
+// the network's VRF device name, or an empty string when the ID-derived
+// fallback name must be used instead: when the name is longer than the maximum
+// device name length or is the default network name.
+func cudnVRFDeviceName(cudnName string) string {
+	if len(cudnName) > types.MaxInterfaceNameLength || cudnName == types.DefaultNetworkName {
+		return ""
 	}
-	return vrfDeviceName
+	return cudnName
+}
+
+// GetCUDNVRFName returns the VRF device name for the CUDN with the given name
+// and network ID. It returns an empty string when the name can't be derived
+// yet, that is when the ID-derived fallback name applies but the network ID is
+// not known (InvalidID).
+func GetCUDNVRFName(cudnName string, networkID int) string {
+	if vrfDeviceName := cudnVRFDeviceName(cudnName); vrfDeviceName != "" {
+		return vrfDeviceName
+	}
+	return GetUDNVRFName(networkID)
+}
+
+// GetUDNVRFName returns the VRF device name for a namespaced UDN given its
+// network ID, or an empty string when the ID is not known yet (InvalidID):
+// the VRF name of a namespaced UDN is always ID-derived.
+func GetUDNVRFName(networkID int) string {
+	if networkID == types.InvalidID {
+		return ""
+	}
+	return idDerivedVRFName(networkID)
+}
+
+// idDerivedVRFName returns the network's ID-derived VRF device name; it is the
+// single source of the format, shared by the node-side device creation path
+// (GetNetworkVRFName) and the name published on the CUDN status
+// (GetCUDNVRFName).
+func idDerivedVRFName(networkID int) string {
+	return fmt.Sprintf("%s%d%s", types.UDNVRFDevicePrefix, networkID, types.UDNVRFDeviceSuffix)
 }
 
 // ParseNetworkIDFromVRFName in the format generated by GetNetworkVRFName.

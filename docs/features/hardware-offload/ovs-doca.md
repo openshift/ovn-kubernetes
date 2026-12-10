@@ -6,7 +6,7 @@ OVS supports [Hardware Acceleration features](https://docs.openvswitch.org/en/la
 
 DOCA (Data Center Infrastructure-on-a-Chip Architecture) is a software stack for NVIDIA Smart NIC (ConnectX) and Data Processing Unit (BlueField) product lines. It contains a runtime and development environment, including libraries and drivers for device management and programmability, for the host (Smart NIC) or as part of the Data Processing Unit (DPU).
 
-OVS-DOCA extends traditional OVS-DPDK and OVS-Kernel data-path offload interfaces (DPIF), adds  OVS-DOCA as an additional DPIF implementation. It preserves the same interfaces as OVS-DPDK and OVS-Kernel while utilizing the DOCA Flow library. OVS-DOCA uses unique hardware offload mechanisms and application techniques to maximize performance and adds other features. OVS Acceleration with kernel datapath is documented [here](https://ovn-kubernetes.io/features/hardware-offload/ovs_acceleration/)
+OVS-DOCA extends traditional OVS-DPDK and OVS-Kernel data-path offload interfaces (DPIF), adds  OVS-DOCA as an additional DPIF implementation. It preserves the same interfaces as OVS-DPDK and OVS-Kernel while utilizing the DOCA Flow library. OVS-DOCA uses unique hardware offload mechanisms and application techniques to maximize performance and adds other features. OVS Acceleration with kernel datapath is documented [here](ovs-kernel.md)
 
 ![ovs-datapath-offload-interfaces](../../images/ovs-datapath-offload-interfaces.png)
 
@@ -39,7 +39,7 @@ OVS-DOCA is part of the DOCA-Host package. DOCA-Host is available in different i
 See more details including supported OS and kernel versions, installation packages and instructions for installation at the corresponding product page for DOCA and OVS-DOCA.
 Additional tuning options for OVS are also provided there.
 
-## Worker Node Configuation
+## Worker Node Configuration
 
 
 ### Configure Huge Pages
@@ -48,7 +48,7 @@ mkdir -p /hugepages
 mount -t hugetlbfs hugetlbfs /hugepages
 echo 4096 > /sys/devices/system/node/node0/hugepages/hugepages-2048kB/nr_hugepages
 ```
-Note: Persistentance of huge pages (node reboot etc.) is beyond the scope of this document.
+Note: Persistence of huge pages (node reboot etc.) is beyond the scope of this document.
 
 ### Switchdev mode
 
@@ -138,8 +138,8 @@ Deploy SR-IOV network device plugin as daemonset see https://github.com/k8snetwo
 
 Deploy multus CNI as daemonset based on https://github.com/k8snetworkplumbingwg/multus-cni/blob/master/deployments/multus-daemonset.yml
 
-## NetworkAttachementDefinition
-Create NetworkAttachementDefinition CRD with OVN CNI config
+## NetworkAttachmentDefinition
+Create NetworkAttachmentDefinition CRD with OVN CNI config
 
 ```yaml
 apiVersion: "k8s.cni.cncf.io/v1"

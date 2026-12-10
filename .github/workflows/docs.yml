@@ -11,17 +11,23 @@ permissions:
 
 jobs:
   test-deploy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: 3.x
+          # Pin below PyO3's max (minify-html). '3.x' can resolve to unsupported majors.
+          python-version: '3.14'
       - run: |
           pip install mkdocs-material
           pip install mkdocs-awesome-pages-plugin
           pip install $(mkdocs-get-deps)
       - run: mkdocs build --strict
+      - name: Test root 404 install helper
+        run: ./hack/test-install-gh-pages-404.sh
       - name: Upload Artifact (Test)
         uses: actions/upload-artifact@v7
         with:
