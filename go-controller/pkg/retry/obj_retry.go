@@ -196,9 +196,15 @@ func (r *RetryFramework) AddRetryObjWithAddNoBackoff(obj interface{}) error {
 		return fmt.Errorf("could not get the key of %s %v: %v", r.ResourceHandler.ObjType, obj, err)
 	}
 	r.DoWithLock(key, func(key string) {
-		r.initRetryObjWithAddBackoff(obj, key, noBackoff)
+		r.InitRetryObjWithAddNoBackoff(obj, key)
 	})
 	return nil
+}
+
+// InitRetryObjWithAddNoBackoff creates or updates an immediate add retry entry.
+// The caller must hold the retry lock for lockedKey.
+func (r *RetryFramework) InitRetryObjWithAddNoBackoff(obj interface{}, lockedKey string) {
+	r.initRetryObjWithAddBackoff(obj, lockedKey, noBackoff)
 }
 
 func (r *RetryFramework) getRetryObj(lockedKey string) (value *retryObjEntry, found bool) {
