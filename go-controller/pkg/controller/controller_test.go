@@ -33,7 +33,7 @@ func getDefaultConfig[T any](reconcileCounter *atomic.Uint64) *ControllerConfig[
 			}
 			return !reflect.DeepEqual(oldObj, newObj)
 		},
-		Reconcile: func(string) error {
+		Reconcile: func(context.Context, string) error {
 			reconcileCounter.Add(1)
 			return nil
 		},
@@ -107,14 +107,15 @@ var _ = Describe("Level-driven controller", func() {
 		startController(getDefaultConfig(), nil, namespace, pod1, pod2)
 		checkReconcileCounterConsistently(2)
 	})
-	It("retries on failure", func() {
+	It("retries on failure and supplies context on every attempt", func() {
 		namespace := util.NewNamespace(namespace1Name)
 		pod := &corev1.Pod{
 			ObjectMeta: util.NewObjectMeta("pod1", namespace.Name),
 		}
 		config := getDefaultConfig()
 		failureCounter := atomic.Uint64{}
-		config.Reconcile = func(string) error {
+		config.Reconcile = func(ctx context.Context, _ string) error {
+			Expect(ctx).NotTo(BeNil())
 			failureCounter.Add(1)
 			if failureCounter.Load() < 3 {
 				return fmt.Errorf("failure")
@@ -133,7 +134,7 @@ var _ = Describe("Level-driven controller", func() {
 		}
 		config := getDefaultConfig()
 		failureCounter := atomic.Uint64{}
-		config.Reconcile = func(string) error {
+		config.Reconcile = func(context.Context, string) error {
 			failureCounter.Add(1)
 			return fmt.Errorf("failure")
 		}
@@ -200,7 +201,7 @@ var _ = Describe("Level-driven controller", func() {
 		}
 		config := getDefaultConfig()
 		updatedPods := sync.Map{}
-		config.Reconcile = func(key string) error {
+		config.Reconcile = func(_ context.Context, key string) error {
 			// add keys that were reconciled
 			updatedPods.LoadOrStore(key, true)
 			return nil
@@ -225,6 +226,115 @@ var _ = Describe("Level-driven controller", func() {
 			})
 			return keys
 		}).Should(BeEquivalentTo(sets.New(pod1Key, pod2Key)))
+	})
+	It("invokes OnDelete with the deleted object", func() {
+		namespace := util.NewNamespace(namespace1Name)
+		pod := &corev1.Pod{
+			ObjectMeta: util.NewObjectMeta("pod1", namespace.Name),
+		}
+		config := getDefaultConfig()
+		// Record namespace by name to prove OnDelete receives the actual
+		// object (not just a key).
+		deleted := sync.Map{}
+		config.OnDelete = func(obj *corev1.Pod) {
+			deleted.Store(obj.Name, obj.Namespace)
+		}
+		startController(config, nil, namespace, pod)
+		checkReconcileCounter(1)
+
+		err := fakeClient.KubeClient.CoreV1().Pods(namespace.Name).Delete(context.TODO(), pod.Name, metav1.DeleteOptions{})
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func() bool {
+			ns, ok := deleted.Load("pod1")
+			return ok && ns == namespace.Name
+		}).Should(BeTrue(), "OnDelete should be called with the deleted pod object")
+	})
+})
+
+var _ = Describe("Level-driven controller deletedObj", func() {
+	c := &controller[corev1.Pod]{name: "test"}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "ns1"}}
+
+	It("returns the object for a plain delete", func() {
+		Expect(c.deletedObj(pod)).To(BeIdenticalTo(pod))
+	})
+	It("unwraps a DeletedFinalStateUnknown tombstone", func() {
+		tombstone := cache.DeletedFinalStateUnknown{Key: "ns1/pod1", Obj: pod}
+		Expect(c.deletedObj(tombstone)).To(BeIdenticalTo(pod))
+	})
+	It("returns nil for an unexpected type", func() {
+		Expect(c.deletedObj("not-a-pod")).To(BeNil())
+	})
+	It("returns nil for a tombstone wrapping an unexpected type", func() {
+		tombstone := cache.DeletedFinalStateUnknown{Key: "ns1/pod1", Obj: "not-a-pod"}
+		Expect(c.deletedObj(tombstone)).To(BeNil())
+	})
+})
+
+var _ = Describe("Level-driven controller onDelete tombstone enqueue", func() {
+	const (
+		// Initial sync and onDelete both use queue.Add, so reconcile is prompt.
+		// Stay above the fake informer's 1s resync period.
+		reconcileTimeout = 2 * time.Second
+		reconcilePolling = 10 * time.Millisecond
+	)
+
+	var (
+		stopChan         chan struct{}
+		reconcileCounter atomic.Uint64
+		ctrl             Controller
+	)
+
+	startNodeController := func(config *ControllerConfig[corev1.Node], objects ...runtime.Object) {
+		fakeClient := util.GetOVNClientset(objects...).GetClusterManagerClientset()
+		coreFactory := informerfactory.NewSharedInformerFactory(fakeClient.KubeClient, time.Second)
+		config.Informer = coreFactory.Core().V1().Nodes().Informer()
+		config.Lister = coreFactory.Core().V1().Nodes().Lister().List
+		if config.RateLimiter == nil {
+			config.RateLimiter = workqueue.NewTypedItemExponentialFailureRateLimiter[string](100*time.Millisecond, 1*time.Second)
+		}
+		ctrl = NewController("controller-name", config)
+		coreFactory.Start(stopChan)
+		err := StartWithInitialSync(nil, ctrl)
+		Expect(err).NotTo(HaveOccurred(), "starting the node controller")
+	}
+
+	BeforeEach(func() {
+		reconcileCounter.Store(0)
+		stopChan = make(chan struct{})
+	})
+
+	AfterEach(func() {
+		close(stopChan)
+		Stop(ctrl)
+	})
+
+	It("enqueues reconcile for DeletedFinalStateUnknown delete events", func() {
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-a"}}
+		config := getDefaultConfig[corev1.Node](&reconcileCounter)
+		var keysMu sync.Mutex
+		var reconciledKeys []string
+		reconcile := config.Reconcile
+		config.Reconcile = func(ctx context.Context, key string) error {
+			keysMu.Lock()
+			reconciledKeys = append(reconciledKeys, key)
+			keysMu.Unlock()
+			return reconcile(ctx, key)
+		}
+		startNodeController(config, node)
+		Eventually(reconcileCounter.Load, reconcileTimeout, reconcilePolling).Should(BeEquivalentTo(1), "initial sync should reconcile the node once")
+		keysMu.Lock()
+		reconciledKeys = nil
+		keysMu.Unlock()
+
+		cc := ctrl.(*controller[corev1.Node])
+		cc.onDelete(cache.DeletedFinalStateUnknown{Key: node.Name, Obj: node})
+		Eventually(func() []string {
+			keysMu.Lock()
+			defer keysMu.Unlock()
+			return append([]string(nil), reconciledKeys...)
+		}, reconcileTimeout, reconcilePolling).Should(Equal([]string{node.Name}), "tombstone delete should enqueue the deleted node key")
 	})
 })
 
@@ -397,14 +507,14 @@ var _ = Describe("Level-driven controllers with shared initialSync", func() {
 		}
 		podConfig := getDefaultConfig[corev1.Pod](&reconcilePodCounter)
 		updatedObjs := sync.Map{}
-		podConfig.Reconcile = func(key string) error {
+		podConfig.Reconcile = func(_ context.Context, key string) error {
 			reconcilePodCounter.Add(1)
 			// add keys that were reconciled
 			updatedObjs.LoadOrStore(key, true)
 			return nil
 		}
 		nsConfig := getDefaultConfig[corev1.Namespace](&reconcileNsCounter)
-		nsConfig.Reconcile = func(key string) error {
+		nsConfig.Reconcile = func(_ context.Context, key string) error {
 			reconcileNsCounter.Add(1)
 			// add keys that were reconciled
 			updatedObjs.LoadOrStore(key, true)

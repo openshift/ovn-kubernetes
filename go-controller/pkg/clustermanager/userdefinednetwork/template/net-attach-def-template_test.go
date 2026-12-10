@@ -266,6 +266,36 @@ var _ = Describe("NetAttachDefTemplate", func() {
 				Topology: udnv1.NetworkTopologyLocalnet, Layer3: &udnv1.Layer3Config{}}}},
 			config.NewTopologyConfigMismatchError(string(udnv1.NetworkTopologyLocalnet)).Error(),
 		),
+		// The IPAMConfig CEL rule rejects this combination at admission; the
+		// renderer re-validates so clusters with CRDs predating the rule are
+		// covered too.
+		Entry("CUDN, localnet: invalid IPAM config: persistent lifecycle & DHCP ipam mode",
+			&udnv1.ClusterUserDefinedNetwork{Spec: udnv1.ClusterUserDefinedNetworkSpec{Network: udnv1.NetworkSpec{
+				Topology: udnv1.NetworkTopologyLocalnet,
+				Localnet: &udnv1.LocalnetConfig{
+					Role: udnv1.NetworkRoleSecondary, PhysicalNetworkName: "localnet1",
+					IPAM: &udnv1.IPAMConfig{
+						Lifecycle: udnv1.IPAMLifecyclePersistent,
+						Mode:      udnv1.IPAMDHCP,
+					},
+				},
+			}}},
+			config.NewIPAMLifecycleNotSupportedError().Error(),
+		),
+		// The localnet CEL rule forbids subnets with DHCP ipam.mode at
+		// admission; render-time rejection covers clusters with CRDs
+		// predating the rule.
+		Entry("CUDN, localnet: invalid IPAM config: DHCP ipam mode & subnets",
+			&udnv1.ClusterUserDefinedNetwork{Spec: udnv1.ClusterUserDefinedNetworkSpec{Network: udnv1.NetworkSpec{
+				Topology: udnv1.NetworkTopologyLocalnet,
+				Localnet: &udnv1.LocalnetConfig{
+					Role: udnv1.NetworkRoleSecondary, PhysicalNetworkName: "localnet1",
+					Subnets: udnv1.DualStackCIDRs{"172.18.0.0/16"},
+					IPAM:    &udnv1.IPAMConfig{Mode: udnv1.IPAMDHCP},
+				},
+			}}},
+			config.NewSubnetsMustBeUnsetError().Error(),
+		),
 		Entry("CUDN, localnet: IPv4 excludeSubnets not in range of subnets",
 			&udnv1.ClusterUserDefinedNetwork{Spec: udnv1.ClusterUserDefinedNetworkSpec{Network: udnv1.NetworkSpec{
 				Topology: udnv1.NetworkTopologyLocalnet,
@@ -445,6 +475,61 @@ var _ = Describe("NetAttachDefTemplate", func() {
 			  "allowPersistentIPs": true
 			}`,
 		),
+		Entry("secondary network, layer2, macSecurity mode Disabled",
+			udnv1.UserDefinedNetworkSpec{
+				Topology: udnv1.NetworkTopologyLayer2,
+				Layer2: &udnv1.Layer2Config{
+					Role:        udnv1.NetworkRoleSecondary,
+					IPAM:        &udnv1.IPAMConfig{Mode: udnv1.IPAMDisabled},
+					MACSecurity: &udnv1.MACSecurityConfig{Mode: udnv1.MACSecurityDisabled},
+				},
+			},
+			`{
+			  "cniVersion": "1.1.0",
+			  "type": "ovn-k8s-cni-overlay",
+			  "name": "mynamespace_test-net",
+			  "netAttachDefName": "mynamespace/test-net",
+			  "role": "secondary",
+			  "topology": "layer2",
+			  "macSecurityMode": "disabled"
+			}`,
+		),
+		Entry("secondary network, layer2, macSecurity mode Enabled",
+			udnv1.UserDefinedNetworkSpec{
+				Topology: udnv1.NetworkTopologyLayer2,
+				Layer2: &udnv1.Layer2Config{
+					Role:        udnv1.NetworkRoleSecondary,
+					IPAM:        &udnv1.IPAMConfig{Mode: udnv1.IPAMDisabled},
+					MACSecurity: &udnv1.MACSecurityConfig{Mode: udnv1.MACSecurityEnabled},
+				},
+			},
+			`{
+			  "cniVersion": "1.1.0",
+			  "type": "ovn-k8s-cni-overlay",
+			  "name": "mynamespace_test-net",
+			  "netAttachDefName": "mynamespace/test-net",
+			  "role": "secondary",
+			  "topology": "layer2",
+			  "macSecurityMode": "enabled"
+			}`,
+		),
+		Entry("secondary network, layer2, macSecurity unset should not render macSecurityMode for backward compatibility",
+			udnv1.UserDefinedNetworkSpec{
+				Topology: udnv1.NetworkTopologyLayer2,
+				Layer2: &udnv1.Layer2Config{
+					Role: udnv1.NetworkRoleSecondary,
+					IPAM: &udnv1.IPAMConfig{Mode: udnv1.IPAMDisabled},
+				},
+			},
+			`{
+			  "cniVersion": "1.1.0",
+			  "type": "ovn-k8s-cni-overlay",
+			  "name": "mynamespace_test-net",
+			  "netAttachDefName": "mynamespace/test-net",
+			  "role": "secondary",
+			  "topology": "layer2"
+			}`,
+		),
 	)
 
 	DescribeTable("should create CUDN NAD from spec",
@@ -613,6 +698,125 @@ var _ = Describe("NetAttachDefTemplate", func() {
 			  "allowPersistentIPs": true
 			}`,
 		),
+		Entry("secondary network, layer2, macSecurity mode Disabled",
+			udnv1.NetworkSpec{
+				Topology: udnv1.NetworkTopologyLayer2,
+				Layer2: &udnv1.Layer2Config{
+					Role:        udnv1.NetworkRoleSecondary,
+					IPAM:        &udnv1.IPAMConfig{Mode: udnv1.IPAMDisabled},
+					MACSecurity: &udnv1.MACSecurityConfig{Mode: udnv1.MACSecurityDisabled},
+				},
+			},
+			`{
+			  "cniVersion": "1.1.0",
+			  "type": "ovn-k8s-cni-overlay",
+			  "name": "cluster_udn_test-net",
+			  "netAttachDefName": "mynamespace/test-net",
+			  "role": "secondary",
+			  "topology": "layer2",
+			  "macSecurityMode": "disabled"
+			}`,
+		),
+		Entry("secondary network, layer2, macSecurity mode Enabled",
+			udnv1.NetworkSpec{
+				Topology: udnv1.NetworkTopologyLayer2,
+				Layer2: &udnv1.Layer2Config{
+					Role:        udnv1.NetworkRoleSecondary,
+					IPAM:        &udnv1.IPAMConfig{Mode: udnv1.IPAMDisabled},
+					MACSecurity: &udnv1.MACSecurityConfig{Mode: udnv1.MACSecurityEnabled},
+				},
+			},
+			`{
+			  "cniVersion": "1.1.0",
+			  "type": "ovn-k8s-cni-overlay",
+			  "name": "cluster_udn_test-net",
+			  "netAttachDefName": "mynamespace/test-net",
+			  "role": "secondary",
+			  "topology": "layer2",
+              "macSecurityMode": "enabled"		  
+			}`,
+		),
+		Entry("secondary network, layer2, macSecurity unset should not render macSecurityMode for backward compatibility",
+			udnv1.NetworkSpec{
+				Topology: udnv1.NetworkTopologyLayer2,
+				Layer2: &udnv1.Layer2Config{
+					Role: udnv1.NetworkRoleSecondary,
+					IPAM: &udnv1.IPAMConfig{Mode: udnv1.IPAMDisabled},
+				},
+			},
+			`{
+			  "cniVersion": "1.1.0",
+			  "type": "ovn-k8s-cni-overlay",
+			  "name": "cluster_udn_test-net",
+			  "netAttachDefName": "mynamespace/test-net",
+			  "role": "secondary",
+			  "topology": "layer2"
+			}`,
+		),
+		Entry("secondary network, localnet, macSecurity mode Disabled",
+			udnv1.NetworkSpec{
+				Topology: udnv1.NetworkTopologyLocalnet,
+				Localnet: &udnv1.LocalnetConfig{
+					Role:                udnv1.NetworkRoleSecondary,
+					PhysicalNetworkName: "mylocalnet1",
+					IPAM:                &udnv1.IPAMConfig{Mode: udnv1.IPAMDisabled},
+					MACSecurity:         &udnv1.MACSecurityConfig{Mode: udnv1.MACSecurityDisabled},
+				},
+			},
+			`{
+			  "cniVersion": "1.1.0",
+			  "type": "ovn-k8s-cni-overlay",
+			  "name": "cluster_udn_test-net",
+			  "netAttachDefName": "mynamespace/test-net",
+			  "role": "secondary",
+			  "topology": "localnet",
+			  "physicalNetworkName": "mylocalnet1",
+			  "mtu": 1500,
+			  "macSecurityMode": "disabled"
+			}`,
+		),
+		Entry("secondary network, localnet, macSecurity mode Enabled",
+			udnv1.NetworkSpec{
+				Topology: udnv1.NetworkTopologyLocalnet,
+				Localnet: &udnv1.LocalnetConfig{
+					Role:                udnv1.NetworkRoleSecondary,
+					PhysicalNetworkName: "mylocalnet1",
+					IPAM:                &udnv1.IPAMConfig{Mode: udnv1.IPAMDisabled},
+					MACSecurity:         &udnv1.MACSecurityConfig{Mode: udnv1.MACSecurityEnabled},
+				},
+			},
+			`{
+			  "cniVersion": "1.1.0",
+			  "type": "ovn-k8s-cni-overlay",
+			  "name": "cluster_udn_test-net",
+			  "netAttachDefName": "mynamespace/test-net",
+			  "role": "secondary",
+			  "topology": "localnet",
+			  "physicalNetworkName": "mylocalnet1",
+			  "mtu": 1500,
+			  "macSecurityMode": "enabled"
+			}`,
+		),
+		Entry("secondary network, localnet, macSecurity unset should not render macSecurityMode for backward compatibility",
+			udnv1.NetworkSpec{
+				Topology: udnv1.NetworkTopologyLocalnet,
+				Localnet: &udnv1.LocalnetConfig{
+					Role:                udnv1.NetworkRoleSecondary,
+					PhysicalNetworkName: "mylocalnet1",
+					IPAM:                &udnv1.IPAMConfig{Mode: udnv1.IPAMDisabled},
+				},
+			},
+			`{
+			  "cniVersion": "1.1.0",
+			  "type": "ovn-k8s-cni-overlay",
+			  "name": "cluster_udn_test-net",
+			  "netAttachDefName": "mynamespace/test-net",
+			  "role": "secondary",
+			  "topology": "localnet",
+			  "physicalNetworkName": "mylocalnet1",
+			  "mtu": 1500
+			}`,
+		),
 		Entry("secondary network, localnet, when MTU is unset it should set default MTU",
 			udnv1.NetworkSpec{
 				Topology: udnv1.NetworkTopologyLocalnet,
@@ -640,6 +844,55 @@ var _ = Describe("NetAttachDefTemplate", func() {
 			  "mtu": 1500,
               "vlanID": 200, 
 			  "allowPersistentIPs": true
+			}`,
+		),
+		Entry("secondary network, localnet, with DHCP IPAM mode should set dhcp ipam",
+			udnv1.NetworkSpec{
+				Topology: udnv1.NetworkTopologyLocalnet,
+				Localnet: &udnv1.LocalnetConfig{
+					Role:                udnv1.NetworkRoleSecondary,
+					PhysicalNetworkName: "mylocalnet1",
+					MTU:                 1600,
+					IPAM: &udnv1.IPAMConfig{
+						Mode: udnv1.IPAMDHCP,
+					},
+				},
+			},
+			`{
+			  "cniVersion": "1.1.0",
+			  "type": "ovn-k8s-cni-overlay",
+			  "name": "cluster_udn_test-net",
+			  "netAttachDefName": "mynamespace/test-net",
+			  "role": "secondary",
+			  "topology": "localnet",
+		      "physicalNetworkName": "mylocalnet1",
+			  "mtu": 1600,
+			  "ipam": {"type": "dhcp"}
+			}`,
+		),
+		Entry("secondary network, localnet, with Enabled IPAM mode should not set ipam key",
+			udnv1.NetworkSpec{
+				Topology: udnv1.NetworkTopologyLocalnet,
+				Localnet: &udnv1.LocalnetConfig{
+					Role:                udnv1.NetworkRoleSecondary,
+					PhysicalNetworkName: "mylocalnet1",
+					MTU:                 1600,
+					Subnets:             udnv1.DualStackCIDRs{"192.168.100.0/24", "2001:dbb::/64"},
+					IPAM: &udnv1.IPAMConfig{
+						Mode: udnv1.IPAMEnabled,
+					},
+				},
+			},
+			`{
+			  "cniVersion": "1.1.0",
+			  "type": "ovn-k8s-cni-overlay",
+			  "name": "cluster_udn_test-net",
+			  "netAttachDefName": "mynamespace/test-net",
+			  "role": "secondary",
+			  "topology": "localnet",
+		      "physicalNetworkName": "mylocalnet1",
+			  "subnets": "192.168.100.0/24,2001:dbb::/64",
+			  "mtu": 1600
 			}`,
 		),
 		Entry("primary network, layer2 with EVPN transport and MAC-VRF",

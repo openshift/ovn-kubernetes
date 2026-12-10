@@ -43,6 +43,8 @@ global:
   enableOvnKubeIdentity: false
   # -- Whether or not to enable hybrid overlay functionality
   enableHybridOverlay: ""
+  # -- Users other than ovnkube-cluster-manager allowed to write the hybrid overlay node subnet annotation
+  hybridOverlaySubnetWriters: []
   # -- A comma separated set of IP subnets and the associated hostsubnetlengths (eg, \"10.128.0.0/14/23,10.0.0.0/14/23\") to use with the extended hybrid network
   hybridOverlayNetCidr: ""
   # -- Whether or not to use Admin Network Policy CRD feature with ovn-kubernetes
@@ -129,10 +131,6 @@ global:
   aclLoggingRateLimit: 20
   # -- If set, then load balancers do not get deleted when all backends are removed
   emptyLbEvents: ""
-  # -- Port of north bound ovsdb
-  nbPort: 6641
-  # -- Port of south bound ovsdb
-  sbPort: 6642
   # -- A comma separated set of NetFlow collectors to export flow data
   netFlowTargets: ""
   # -- A comma separated set of SFlow collectors to export flow data

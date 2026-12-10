@@ -25,9 +25,8 @@ spec:
         type: infra
         kubernetes.io/os: "linux"
         ovn-db-pod: "true"
-      annotations:
-        scheduler.alpha.kubernetes.io/critical-pod: ''
     spec:
+      priorityClassName: "system-node-critical"
       {{- if .Values.global.imagePullSecretName }}
       imagePullSecrets:
       - name: {{ .Values.global.imagePullSecretName }}
@@ -80,7 +79,7 @@ spec:
             memory: 300Mi
         env:
         - name: OVN_DAEMONSET_VERSION
-          value: "1.3.0"
+          value: "1.4.0"
         - name: OVN_LOGLEVEL_NB
           value: {{ default "-vconsole:info -vfile:info" .Values.nbLogLevel | quote }}
         - name: OVN_GATEWAY_MODE
@@ -160,7 +159,7 @@ spec:
             memory: 300Mi
         env:
         - name: OVN_DAEMONSET_VERSION
-          value: "1.3.0"
+          value: "1.4.0"
         - name: OVN_LOGLEVEL_SB
           value: {{ default "-vconsole:info -vfile:info" .Values.sbLogLevel | quote }}
         - name: K8S_APISERVER
@@ -226,7 +225,7 @@ spec:
             memory: 300Mi
         env:
         - name: OVN_DAEMONSET_VERSION
-          value: "1.3.0"
+          value: "1.4.0"
         - name: OVN_LOGLEVEL_NORTHD
           value: {{ default "-vconsole:info -vfile:info" .Values.northdLogLevel | quote }}
         - name: K8S_APISERVER
@@ -248,7 +247,18 @@ spec:
       - name: ovnkube-controller
         image: {{ include "getImage" . }}
         imagePullPolicy: {{ default "IfNotPresent" .Values.global.image.pullPolicy }}
+        {{- if eq (hasKey .Values.global "dummyGatewayBridge" | ternary .Values.global.dummyGatewayBridge false) true }}
+        command:
+        - /bin/bash
+        - -c
+        - |
+          until ovs-vsctl --timeout=15 --may-exist add-br br-ex; do sleep 1; done
+          ip address replace 10.44.0.1/32 dev br-ex
+          ip link set br-ex up
+          exec /root/ovnkube.sh ovnkube-controller-with-node
+        {{- else }}
         command: ["/root/ovnkube.sh", "ovnkube-controller-with-node"]
+        {{- end }}
         securityContext:
           runAsUser: 0
           {{- if eq (hasKey .Values.global "unprivilegedMode" | ternary .Values.global.unprivilegedMode false) false }}
@@ -262,6 +272,13 @@ spec:
         volumeMounts:
         # Common mounts
         # for the iptables wrapper
+        {{- if eq (hasKey .Values.global "unprivilegedMode" | ternary .Values.global.unprivilegedMode false) true }}
+        # the container's own /proc/sys is read-only without privileged: true;
+        # the host's /proc/sys/net is the same network namespace and is writable
+        # with NET_ADMIN, so the gateway sysctls are written through this mount
+        - mountPath: /host/proc/sys/net
+          name: host-proc-sys-net
+        {{- end }}
         - mountPath: /host
           name: host-slash
           readOnly: true
@@ -284,9 +301,13 @@ spec:
           name: host-opt-cni-bin
         - mountPath: /etc/cni/net.d
           name: host-etc-cni-netd
+        # DHCP IPAM delegates to the dhcp CNI plugin, which talks to its
+        # daemon over /run/cni/dhcp.sock
+        - mountPath: /run/cni
+          name: host-run-cni
         - mountPath: /var/run/netns
           name: host-netns
-          mountPropagation: Bidirectional
+          mountPropagation: HostToContainer
         - mountPath: /var/run/openvswitch/
           name: host-var-run-ovs
         - mountPath: /var/run/ovn/
@@ -306,10 +327,12 @@ spec:
         - mountPath: /var/lib/ovn/
           name: host-var-lib-ovs
           readOnly: true
+        {{- if not .Values.global.noSystemd }}
         - mountPath: /run/systemd/private
           name: run-systemd
           subPath: private
           readOnly: true
+        {{- end }}
         - mountPath: /var/run/k8s.cni.cncf.io/devinfo/dp
           name: host-devinfo-dp
           readOnly: true
@@ -330,7 +353,7 @@ spec:
         - name: OVN_EGRESSSERVICE_ENABLE
           value: {{ default "" .Values.global.enableEgressService | quote }}
         - name: OVN_DAEMONSET_VERSION
-          value: "1.3.0"
+          value: "1.4.0"
         - name: OVNKUBE_LOGLEVEL
           value: {{ default 4 .Values.ovnkubeNodeLogLevel | quote }}
         - name: OVNKUBE_LOGFILE_MAXSIZE
@@ -545,7 +568,7 @@ spec:
             memory: 300Mi
         env:
         - name: OVN_DAEMONSET_VERSION
-          value: "1.3.0"
+          value: "1.4.0"
         - name: OVN_LOGLEVEL_CONTROLLER
           value: {{ default "-vconsole:info" .Values.ovnControllerLogLevel | quote }}
         - name: K8S_APISERVER
@@ -588,7 +611,7 @@ spec:
             memory: 300Mi
         env:
         - name: OVN_DAEMONSET_VERSION
-          value: "1.3.0"
+          value: "1.4.0"
         - name: K8S_NODE_IP
           valueFrom:
             fieldRef:
@@ -632,12 +655,22 @@ spec:
       - name: host-etc-cni-netd
         hostPath:
           path: /etc/cni/net.d
+      - name: host-run-cni
+        hostPath:
+          path: /run/cni
+          type: DirectoryOrCreate
       - name: host-slash
         hostPath:
           path: /
       - name: host-netns
         hostPath:
           path: /var/run/netns
+      {{- if eq (hasKey .Values.global "unprivilegedMode" | ternary .Values.global.unprivilegedMode false) true }}
+      - name: host-proc-sys-net
+        hostPath:
+          path: /proc/sys/net
+          type: Directory
+      {{- end }}
       - name: host-var-log-ovs
         hostPath:
           path: /var/log/openvswitch
@@ -660,9 +693,11 @@ spec:
       - name: host-var-lib-ovs
         hostPath:
           path: /var/lib/openvswitch
+      {{- if not .Values.global.noSystemd }}
       - name: run-systemd
         hostPath:
           path: /run/systemd
+      {{- end }}
       - name: host-devinfo-dp
         hostPath:
           path: /var/run/k8s.cni.cncf.io/devinfo/dp

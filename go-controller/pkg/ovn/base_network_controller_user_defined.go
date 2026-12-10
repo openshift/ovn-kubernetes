@@ -4,6 +4,7 @@
 package ovn
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"reflect"
@@ -33,6 +34,7 @@ import (
 	addressset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/address_set"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/addresssetmanager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/controller/udnenabledsvc"
+	logicalswitchmanager "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/logical_switch_manager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	utilerrors "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util/errors"
@@ -60,14 +62,14 @@ func (bsnc *BaseUserDefinedNetworkController) GetInternalCacheEntryForUserDefine
 
 // AddUserDefinedNetworkResourceCommon adds the specified object to the cluster according to its type and returns the error,
 // if any, yielded during object creation. This function is called for User Defined Networks only.
-func (bsnc *BaseUserDefinedNetworkController) AddUserDefinedNetworkResourceCommon(objType reflect.Type, obj interface{}) error {
+func (bsnc *BaseUserDefinedNetworkController) AddUserDefinedNetworkResourceCommon(ctx context.Context, objType reflect.Type, obj interface{}) error {
 	switch objType {
 	case factory.PodType:
 		pod, ok := obj.(*corev1.Pod)
 		if !ok {
 			return fmt.Errorf("could not cast %T object to *knet.Pod", obj)
 		}
-		return bsnc.ensurePodForUserDefinedNetwork(pod, true)
+		return bsnc.reconcilePodForUserDefinedNetwork(ctx, nil, pod, false)
 
 	case factory.NamespaceType:
 		ns, ok := obj.(*corev1.Namespace)
@@ -107,13 +109,13 @@ func (bsnc *BaseUserDefinedNetworkController) AddUserDefinedNetworkResourceCommo
 // called for User Defined Networks only.
 // Given an old and a new object; The inRetryCache boolean argument is to indicate if the given resource
 // is in the retryCache or not.
-func (bsnc *BaseUserDefinedNetworkController) UpdateUserDefinedNetworkResourceCommon(objType reflect.Type, oldObj, newObj interface{}, inRetryCache bool) error {
+func (bsnc *BaseUserDefinedNetworkController) UpdateUserDefinedNetworkResourceCommon(ctx context.Context, objType reflect.Type, oldObj, newObj interface{}, inRetryCache bool) error {
 	switch objType {
 	case factory.PodType:
 		oldPod := oldObj.(*corev1.Pod)
 		newPod := newObj.(*corev1.Pod)
 
-		return bsnc.ensurePodForUserDefinedNetwork(newPod, shouldAddPort(oldPod, newPod, inRetryCache))
+		return bsnc.reconcilePodForUserDefinedNetwork(ctx, oldPod, newPod, inRetryCache)
 
 	case factory.NamespaceType:
 		oldNs, newNs := oldObj.(*corev1.Namespace), newObj.(*corev1.Namespace)
@@ -166,7 +168,7 @@ func (bsnc *BaseUserDefinedNetworkController) UpdateUserDefinedNetworkResourceCo
 // Given an object and optionally a cachedObj; cachedObj is the internal cache entry for this object,
 // used for now for pods.
 // This function is called for User Defined Networks only.
-func (bsnc *BaseUserDefinedNetworkController) DeleteUserDefinedNetworkResourceCommon(objType reflect.Type, obj, cachedObj interface{}) error {
+func (bsnc *BaseUserDefinedNetworkController) DeleteUserDefinedNetworkResourceCommon(ctx context.Context, objType reflect.Type, obj, cachedObj interface{}) error {
 	switch objType {
 	case factory.PodType:
 		var portInfoMap map[string]*lpInfo
@@ -175,7 +177,7 @@ func (bsnc *BaseUserDefinedNetworkController) DeleteUserDefinedNetworkResourceCo
 		if cachedObj != nil {
 			portInfoMap = cachedObj.(map[string]*lpInfo)
 		}
-		return bsnc.removePodForUserDefinedNetwork(pod, portInfoMap)
+		return bsnc.deletePodForUserDefinedNetwork(ctx, pod, portInfoMap)
 
 	case factory.NamespaceType:
 		ns := obj.(*corev1.Namespace)
@@ -203,9 +205,20 @@ func (bsnc *BaseUserDefinedNetworkController) DeleteUserDefinedNetworkResourceCo
 	return nil
 }
 
+// reconcilePodForUserDefinedNetwork coordinates logical port setup and policy
+// membership for the existing pod event/retry framework.
+func (bsnc *BaseUserDefinedNetworkController) reconcilePodForUserDefinedNetwork(ctx context.Context, oldPod, pod *corev1.Pod, inRetryCache bool) error {
+	addPort := oldPod == nil || inRetryCache || util.PodScheduled(oldPod) != util.PodScheduled(pod) ||
+		bsnc.dhcpPodNetworkUpdated(oldPod, pod)
+	if err := bsnc.ensurePodForUserDefinedNetwork(ctx, pod, addPort); err != nil {
+		return err
+	}
+	return bsnc.reconcileNetworkPolicyPortGroups(pod)
+}
+
 // ensurePodForUserDefinedNetwork tries to set up the User Defined Network for a pod. It returns nil on success and error
 // on failure; failure indicates the pod set up should be retried later.
-func (bsnc *BaseUserDefinedNetworkController) ensurePodForUserDefinedNetwork(pod *corev1.Pod, addPort bool) error {
+func (bsnc *BaseUserDefinedNetworkController) ensurePodForUserDefinedNetwork(ctx context.Context, pod *corev1.Pod, addPort bool) error {
 	// Try unscheduled pods later
 	if !util.PodScheduled(pod) {
 		return nil
@@ -291,7 +304,7 @@ func (bsnc *BaseUserDefinedNetworkController) ensurePodForUserDefinedNetwork(pod
 
 	var errs []error
 	for nadKey, network := range networkMap {
-		if err = bsnc.addLogicalPortToNetworkForNAD(pod, nadKey, switchName, network, kubevirtLiveMigrationStatus); err != nil {
+		if err = bsnc.addLogicalPortToNetworkForNAD(ctx, pod, nadKey, switchName, network, kubevirtLiveMigrationStatus); err != nil {
 			errs = append(errs, fmt.Errorf("failed to add logical port of Pod %s/%s for NAD key %s: %w", pod.Namespace, pod.Name, nadKey, err))
 		}
 	}
@@ -301,7 +314,7 @@ func (bsnc *BaseUserDefinedNetworkController) ensurePodForUserDefinedNetwork(pod
 	return nil
 }
 
-func (bsnc *BaseUserDefinedNetworkController) addLogicalPortToNetworkForNAD(pod *corev1.Pod, nadKey, switchName string,
+func (bsnc *BaseUserDefinedNetworkController) addLogicalPortToNetworkForNAD(ctx context.Context, pod *corev1.Pod, nadKey, switchName string,
 	network *nadapi.NetworkSelectionElement, kubevirtLiveMigrationStatus *kubevirt.LiveMigrationStatus,
 ) error {
 	var libovsdbExecuteTime time.Duration
@@ -334,7 +347,7 @@ func (bsnc *BaseUserDefinedNetworkController) addLogicalPortToNetworkForNAD(pod 
 	requiresLogicalPort := isLocalPod || bsnc.isLayer2WithInterconnectTransport()
 
 	if requiresLogicalPort {
-		ops, lsp, podAnnotation, newlyCreated, err = bsnc.addLogicalPortToNetwork(pod, nadKey, network, lspEnabled)
+		ops, lsp, podAnnotation, newlyCreated, err = bsnc.addLogicalPortToNetwork(ctx, pod, nadKey, network, lspEnabled)
 		if err != nil {
 			return err
 		}
@@ -375,18 +388,18 @@ func (bsnc *BaseUserDefinedNetworkController) addLogicalPortToNetworkForNAD(pod 
 		}
 	}
 
-	if bsnc.doesNetworkRequireIPAM() &&
+	// Add membership to the namespace-owned port group, used by multicast and
+	// egress firewall, on networks with known (including DHCP-learned) pod IPs.
+	if bsnc.doesNetworkHaveDiscoverablePodIPs() &&
 		(util.IsMultiNetworkPoliciesSupportEnabled() || (util.IsNetworkSegmentationSupportEnabled() && bsnc.IsPrimaryNetwork())) {
-		// Ensure the namespace/nsInfo exists
 		portUUID := ""
 		if lsp != nil {
 			portUUID = lsp.UUID
 		}
-		addOps, err := bsnc.addPodToNamespaceForUserDefinedNetwork(pod.Namespace, portUUID)
+		ops, err = bsnc.addPodToNamespacePortGroupOps(ops, pod.Namespace, portUUID)
 		if err != nil {
 			return err
 		}
-		ops = append(ops, addOps...)
 	}
 
 	recordOps, txOkCallBack, _, err := bsnc.AddConfigDurationRecord("pod", pod.Namespace, pod.Name)
@@ -425,9 +438,15 @@ func (bsnc *BaseUserDefinedNetworkController) addLogicalPortToNetworkForNAD(pod 
 	return nil
 }
 
+// deletePodForUserDefinedNetwork is the pod delete entry point for UDN
+// controllers. It currently delegates to the legacy remove path.
+func (bsnc *BaseUserDefinedNetworkController) deletePodForUserDefinedNetwork(ctx context.Context, pod *corev1.Pod, portInfoMap map[string]*lpInfo) error {
+	return bsnc.removePodForUserDefinedNetwork(ctx, pod, portInfoMap)
+}
+
 // removePodForUserDefinedNetwork tried to tear down a pod. It returns nil on success and error on failure;
 // failure indicates the pod tear down should be retried later.
-func (bsnc *BaseUserDefinedNetworkController) removePodForUserDefinedNetwork(pod *corev1.Pod, portInfoMap map[string]*lpInfo) error {
+func (bsnc *BaseUserDefinedNetworkController) removePodForUserDefinedNetwork(_ context.Context, pod *corev1.Pod, portInfoMap map[string]*lpInfo) error {
 	if util.PodWantsHostNetwork(pod) || !util.PodScheduled(pod) {
 		return nil
 	}
@@ -446,10 +465,32 @@ func (bsnc *BaseUserDefinedNetworkController) removePodForUserDefinedNetwork(pod
 		portInfoMap = map[string]*lpInfo{}
 	}
 
+	cleanupNetworkPolicyMembership := func() error {
+		if err := bsnc.deletePodNetworkPolicyMembership(pod); err != nil {
+			return fmt.Errorf("failed to delete network policy membership for pod %s/%s network %s: %w", pod.Namespace, pod.Name, bsnc.GetNetworkName(), err)
+		}
+		return nil
+	}
+
 	var alreadyProcessed bool
 	for nadKey, podAnnotation := range podNetworks {
 		networkName := bsnc.networkManager.GetNetworkNameForNADKey(nadKey)
-		if networkName == "" || networkName != bsnc.GetNetworkName() {
+		portInfo := portInfoMap[nadKey]
+		if networkName == "" && portInfo != nil {
+			// The NAD may have been deleted before the Pod delete event is
+			// processed. In that case use the cached switch to determine which
+			// controller owns the port. The port cache is shared by all network
+			// controllers, so the presence of a cached entry alone is not enough.
+			var expectedSwitchName string
+			expectedSwitchName, err = bsnc.getExpectedSwitchName(pod)
+			if err != nil {
+				return fmt.Errorf("failed to determine expected switch for pod %s and NAD %s: %w", podDesc, nadKey, err)
+			}
+			if portInfo.logicalSwitch == expectedSwitchName {
+				networkName = bsnc.GetNetworkName()
+			}
+		}
+		if networkName != bsnc.GetNetworkName() {
 			continue
 		}
 
@@ -462,7 +503,7 @@ func (bsnc *BaseUserDefinedNetworkController) removePodForUserDefinedNetwork(pod
 			// became remote where we might still need to cleanup. On L3 networks
 			// the node switch is removed so there is no need to do this.
 			if bsnc.TopologyType() != types.LocalnetTopology {
-				return nil
+				return cleanupNetworkPolicyMembership()
 			}
 			alreadyProcessed = true
 		}
@@ -473,7 +514,8 @@ func (bsnc *BaseUserDefinedNetworkController) removePodForUserDefinedNetwork(pod
 			}
 		}
 		bsnc.logicalPortCache.remove(pod, nadKey)
-		pInfo, err := bsnc.deletePodLogicalPort(pod, portInfoMap[nadKey], nadKey)
+		var pInfo *lpInfo
+		pInfo, err = bsnc.deletePodLogicalPort(pod, portInfo, nadKey)
 		if err != nil {
 			return err
 		}
@@ -483,39 +525,30 @@ func (bsnc *BaseUserDefinedNetworkController) removePodForUserDefinedNetwork(pod
 			continue
 		}
 
-		// do not release IP address unless we have validated no other pod is using it
 		if pInfo == nil || len(pInfo.ips) == 0 {
-			bsnc.forgetPodReleasedBeforeStartup(string(pod.UID), nadKey)
 			continue
 		}
 
-		// Releasing IPs needs to happen last so that we can deterministically know that if delete failed that
-		// the IP of the pod needs to be released. Otherwise we could have a completed pod failed to be removed
-		// and we dont know if the IP was released or not, and subsequently could accidentally release the IP
-		// while it is now on another pod
+		// Release only after this attachment's port is gone. LSM preserves
+		// any addresses that have since been allocated to a different owner.
 		klog.Infof("Attempting to release IPs for pod: %s/%s, ips: %s network %s", pod.Namespace, pod.Name,
 			util.JoinIPNetIPs(pInfo.ips, " "), bsnc.GetNetworkName())
-		if err = bsnc.releasePodIPs(pInfo); err != nil {
+		if err = bsnc.releasePodIPs(pod, nadKey, pInfo); err != nil {
 			return err
 		}
-
-		bsnc.forgetPodReleasedBeforeStartup(string(pod.UID), nadKey)
-
 	}
-	return nil
+	return cleanupNetworkPolicyMembership()
 }
 
-func (bsnc *BaseUserDefinedNetworkController) syncPodsForUserDefinedNetwork(pods []interface{}) error {
-	annotatedLocalPods := map[*corev1.Pod]map[string]*util.PodAnnotation{}
+func (bsnc *BaseUserDefinedNetworkController) syncPodsForUserDefinedNetwork(_ context.Context, pods []interface{}) error {
+	orderedPods, err := logicalswitchmanager.SortPodsForIPAM(pods)
+	if err != nil {
+		return err
+	}
 	// get the list of logical switch ports (equivalent to pods). Reserve all existing Pod IPs to
 	// avoid subsequent new Pods getting the same duplicate Pod IP.
 	expectedLogicalPorts := make(map[string]bool)
-	for _, podInterface := range pods {
-		pod, ok := podInterface.(*corev1.Pod)
-		if !ok {
-			return fmt.Errorf("spurious object in syncPods: %v", podInterface)
-		}
-
+	for _, pod := range orderedPods {
 		var activeNetwork util.NetInfo
 		var err error
 		if bsnc.IsPrimaryNetwork() {
@@ -565,7 +598,12 @@ func (bsnc *BaseUserDefinedNetworkController) syncPodsForUserDefinedNetwork(pods
 		}
 
 		isLocalPod := bsnc.isPodScheduledOnLocalNode(pod)
-		hasRemotePort := !isLocalPod || bsnc.isLayer2WithInterconnectTransport()
+		// Keep the ports whose annotation another component writes: remote
+		// ports, layer2 interconnect ports, and localnet ports of pods that
+		// are not completed, which the cluster manager (subnets) or the CNI
+		// (DHCP) annotates.
+		keepPort := !isLocalPod || bsnc.isLayer2WithInterconnectTransport() ||
+			(bsnc.TopologyType() == types.LocalnetTopology && !util.PodCompleted(pod))
 
 		for nadKey := range networkMap {
 			annotations, err := util.UnmarshalPodAnnotation(pod.Annotations, nadKey)
@@ -586,36 +624,13 @@ func (bsnc *BaseUserDefinedNetworkController) syncPodsForUserDefinedNetwork(pods
 				if expectedLogicalPortName != "" {
 					expectedLogicalPorts[expectedLogicalPortName] = true
 				}
-
-				if annotatedLocalPods[pod] == nil {
-					annotatedLocalPods[pod] = map[string]*util.PodAnnotation{}
-				}
-				annotatedLocalPods[pod][nadKey] = annotations
-			} else if hasRemotePort {
-				// keep also track of remote ports created for layer2 on
-				// interconnect
+			} else if keepPort {
 				expectedLogicalPorts[bsnc.GetLogicalPortName(pod, nadKey)] = true
 			}
 		}
 	}
 
-	// keep track of which pods might have already been released
-	bsnc.trackPodsReleasedBeforeStartup(annotatedLocalPods)
-
 	return bsnc.deleteStaleLogicalSwitchPorts(expectedLogicalPorts)
-}
-
-// addPodToNamespaceForUserDefinedNetwork returns the ops needed to add pod's IP to the namespace's address set.
-func (bsnc *BaseUserDefinedNetworkController) addPodToNamespaceForUserDefinedNetwork(ns string, portUUID string) ([]ovsdb.Operation, error) {
-	var err error
-	nsInfo, nsUnlock, err := bsnc.ensureNamespaceLockedForUserDefinedNetwork(ns, true, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to ensure namespace locked: %v", err)
-	}
-
-	defer nsUnlock()
-
-	return bsnc.addLocalPodToNamespaceLocked(nsInfo, portUUID)
 }
 
 // AddNamespaceForUserDefinedNetwork creates corresponding addressset in ovn db for User Defined Network
@@ -718,8 +733,7 @@ func (bsnc *BaseUserDefinedNetworkController) WatchMultiNetworkPolicy() error {
 // the NB DB (by ExternalIDs and GWRouterPrefix) and cleans each one via a dummy GatewayManager.
 // Used when gateway managers are empty (e.g. dummy controller or stale cleanup) so cleanup works
 // even when nodes are gone.
-func cleanupGatewayRoutersForNetworkFromDB(
-	nbClient libovsdbclient.Client,
+func cleanupGatewayRoutersForNetworkFromDB(nbClient libovsdbclient.Client,
 	netInfo util.NetInfo,
 	clusterRouterName, joinSwitchName string,
 ) error {
@@ -733,10 +747,9 @@ func cleanupGatewayRoutersForNetworkFromDB(
 	if err != nil {
 		return fmt.Errorf("failed to find gateway routers for network %s: %w", networkName, err)
 	}
-	layer2UseTransitRouter := netInfo.TopologyType() == types.Layer2Topology && config.Layer2UsesTransitRouter
 	for _, lr := range routers {
 		nodeName := netInfo.RemoveNetworkScopeFromName(util.GetWorkerFromGatewayRouter(lr.Name))
-		gw := NewGatewayManagerForCleanup(nbClient, netInfo, clusterRouterName, joinSwitchName, lr.Name, nodeName, layer2UseTransitRouter)
+		gw := NewGatewayManagerForCleanup(nbClient, netInfo, clusterRouterName, joinSwitchName, lr.Name, nodeName)
 		if err := gw.Cleanup(); err != nil {
 			errs = append(errs, fmt.Errorf("failed to cleanup gateway router %s for network %q (node %s): %w", lr.Name, networkName, nodeName, err))
 		}
@@ -747,8 +760,7 @@ func cleanupGatewayRoutersForNetworkFromDB(
 // cleanupLoadBalancerGroups removes load balancer groups for a user-defined network controller.
 // When LB group UUIDs are known (normal controller), they are deleted directly by UUID.
 // Otherwise (dummy/stale cleanup controller), the groups are looked up by network-scoped name.
-func cleanupLoadBalancerGroups(
-	nbClient libovsdbclient.Client,
+func cleanupLoadBalancerGroups(nbClient libovsdbclient.Client,
 	netInfo util.NetInfo,
 	switchLBGroupUUID, clusterLBGroupUUID, routerLBGroupUUID string,
 ) {
@@ -1013,6 +1025,10 @@ func (bsnc *BaseUserDefinedNetworkController) setPodLogicalSwitchPortAddressesAn
 		lsp.Addresses = []string{
 			strings.Join(append([]string{mac}, ips...), " "),
 		}
+
+		if bsnc.MACSecurityMode() == types.MACSecurityModeDisabled {
+			lsp.Addresses = append(lsp.Addresses, "unknown")
+		}
 	}
 	switchName, err := bsnc.getExpectedSwitchName(pod)
 	if err != nil {
@@ -1074,8 +1090,65 @@ func (bsnc *BaseUserDefinedNetworkController) hasPodLogicalPort(pod *corev1.Pod)
 	return pod != nil && (bsnc.isPodScheduledOnLocalNode(pod) || bsnc.isLayer2WithInterconnectTransport())
 }
 
-func shouldAddPort(oldPod, newPod *corev1.Pod, inRetryCache bool) bool {
-	return inRetryCache || util.PodScheduled(oldPod) != util.PodScheduled(newPod)
+// dhcpPodNetworkUpdated returns true when this network learns IPs from an
+// external DHCP server and this network's entries in the pod-networks
+// annotation were added or updated. ovnkube-node patches the DHCP-learned IP
+// into the annotation during CNI ADD after the port was first created, and
+// may patch it again with a different lease if the sandbox is recreated
+// before the pod reaches Running. So the port must be reprocessed to pick up
+// the IP.
+//
+// DHCP IPAM is localnet-secondary only, so the consumers of the
+// changed IP are exactly the features supported on such networks: the LSP
+// itself (addresses/port security) handled here, plus MultiNetworkPolicy and
+// NetworkQoS, which re-evaluate the pod's addresses from their own pod
+// UPDATE handlers.
+//
+// The annotation is a single blob shared by every network the pod attaches
+// to, and DHCP pods are multi-homed by construction (localnet is
+// secondary-only), so a whole-string comparison would turn every other
+// network's annotation write (at least one per network during pod bring-up)
+// into a spurious full addLogicalPort pass with a real NBDB transaction.
+// Compare only the entries belonging to this network, resolved the same way
+// removePodForUserDefinedNetwork does.
+//
+// A removed entry deliberately does NOT trigger: nothing legitimately removes
+// a DHCP entry from a live pod, and reprocessing the port without its
+// annotation would only churn (the CNI is the annotation's single writer).
+func (bsnc *BaseUserDefinedNetworkController) dhcpPodNetworkUpdated(oldPod, newPod *corev1.Pod) bool {
+	if bsnc.IPAMType() != types.IPAMTypeDHCP || oldPod == nil || newPod == nil {
+		return false
+	}
+	if oldPod.Annotations[types.OvnPodAnnotationName] == newPod.Annotations[types.OvnPodAnnotationName] {
+		return false
+	}
+	// If either annotation cannot be parsed, we cannot tell whether this
+	// network's entry changed, so return true and reprocess the port. A
+	// needless reprocess is harmless (addLogicalPort is idempotent), but
+	// skipping a real DHCP IP update would leave the port without its
+	// address forever, as no later event retries it.
+	oldNetworks, err := util.UnmarshalPodAnnotationAllNetworks(oldPod.Annotations)
+	if err != nil {
+		klog.Warningf("Failed to unmarshal pod-networks annotation of old pod %s/%s on network %s, reprocessing the port: %v",
+			oldPod.Namespace, oldPod.Name, bsnc.GetNetworkName(), err)
+		return true
+	}
+	newNetworks, err := util.UnmarshalPodAnnotationAllNetworks(newPod.Annotations)
+	if err != nil {
+		klog.Warningf("Failed to unmarshal pod-networks annotation of pod %s/%s on network %s, reprocessing the port: %v",
+			newPod.Namespace, newPod.Name, bsnc.GetNetworkName(), err)
+		return true
+	}
+	for nadKey, newEntry := range newNetworks {
+		if bsnc.networkManager.GetNetworkNameForNADKey(nadKey) != bsnc.GetNetworkName() {
+			continue
+		}
+		oldEntry, existed := oldNetworks[nadKey]
+		if !existed || !reflect.DeepEqual(oldEntry, newEntry) {
+			return true
+		}
+	}
+	return false
 }
 
 func nodesToInterfaces(nodes []*corev1.Node) []interface{} {

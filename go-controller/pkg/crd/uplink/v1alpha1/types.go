@@ -16,18 +16,21 @@ const (
 )
 
 // Each UplinkState condition has a single writer per node: in split DPU mode
-// the DPU-host owns HostDataReady, the DPU owns Resolved, and the DPU-side
-// gateway coordinator owns GatewayReady. In full mode the discovery
-// reconciler owns Resolved and HostDataReady is not published.
+// the DPU-host owns HostDataReady and HostGatewayReady, the DPU owns Resolved,
+// and the DPU-side gateway coordinator owns GatewayReady. In full mode the
+// discovery reconciler owns Resolved and the host conditions are not
+// published.
 const (
-	UplinkStateConditionResolved      = "Resolved"
-	UplinkStateConditionGatewayReady  = "GatewayReady"
-	UplinkStateConditionHostDataReady = "HostDataReady"
+	UplinkStateConditionResolved         = "Resolved"
+	UplinkStateConditionGatewayReady     = "GatewayReady"
+	UplinkStateConditionHostDataReady    = "HostDataReady"
+	UplinkStateConditionHostGatewayReady = "HostGatewayReady"
 )
 
 const (
 	UplinkStateReasonResolved                        = "Resolved"
 	UplinkStateReasonGatewayConfigured               = "GatewayConfigured"
+	UplinkStateReasonNoActiveCUDNs                   = "NoActiveCUDNs"
 	UplinkStateReasonHostDataDiscovered              = "HostDataDiscovered"
 	UplinkStateReasonHostInterfaceNotFound           = "HostInterfaceNotFound"
 	UplinkStateReasonBridgeNotFound                  = "BridgeNotFound"
@@ -38,7 +41,6 @@ const (
 	UplinkStateReasonGatewayInfoUnavailable          = "GatewayInfoUnavailable"
 	UplinkStateReasonWaitingForDPUHost               = "WaitingForDPUHost"
 	UplinkStateReasonNodeSelectorOverlap             = "NodeSelectorOverlap"
-	UplinkStateReasonGatewayConfigurationPending     = "GatewayConfigurationPending"
 	UplinkStateReasonVRFAttachmentFailed             = "UplinkVRFAttachmentFailed"
 	UplinkStateReasonBridgeMappingFailed             = "UplinkBridgeMappingFailed"
 	UplinkStateReasonGatewayProgrammingFailed        = "UplinkGatewayProgrammingFailed"
@@ -205,15 +207,31 @@ type UplinkStateStatus struct {
 	// +optional
 	MACAddress MACAddress `json:"macAddress,omitempty"`
 
+	// HostFunction identifies the PCI function (a PF, or a VF on that PF)
+	// backing the host interface. Only SR-IOV capable functions are
+	// published: they are the ones that can have a representor on a DPU,
+	// which is what this field exists to resolve. In split DPU mode the
+	// DPU-host publishes it so the DPU can resolve the interface's
+	// representor and OVS bridge directly, without scanning bridges by host
+	// MAC. Absent when the host interface has no such function or its
+	// identity cannot be resolved.
+	// +optional
+	HostFunction *HostFunction `json:"hostFunction,omitempty"`
+
 	// IPAddresses are host-side shared gateway IP addresses.
 	// +kubebuilder:validation:MaxItems=2
 	// +optional
 	// +listType=atomic
 	IPAddresses []IPAddressCIDR `json:"ipAddresses,omitempty"`
 
-	// DefaultGateways are default route next-hop IPs discovered for the
-	// selected host interface.
-	// +kubebuilder:validation:MaxItems=2
+	// DefaultGateways are distinct next-hop IPs from the selected host interface's
+	// lowest-metric default routes per IP family. Among those next hops only the
+	// ones with the highest weight are published; weights themselves are not
+	// represented, so lighter next hops of an unequal-weight multipath route are
+	// omitted rather than programmed as equal-cost paths.
+	// The limit is 256 total across both IP families per node and Uplink; it is
+	// an API bound, not a guarantee of dataplane or hardware offload capacity.
+	// +kubebuilder:validation:MaxItems=256
 	// +optional
 	// +listType=atomic
 	DefaultGateways []IPAddress `json:"defaultGateways,omitempty"`
@@ -226,6 +244,21 @@ type UplinkStateStatus struct {
 	// +patchStrategy=merge
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty" patchMergeKey:"type" patchStrategy:"merge"`
+}
+
+// HostFunction identifies a PCI function: a physical function by its index,
+// or a virtual function by the PF index and its own index on that PF.
+type HostFunction struct {
+	// PFID is the index of the physical function backing the host interface.
+	// +kubebuilder:validation:Minimum=0
+	// +required
+	PFID int32 `json:"pfID"`
+
+	// VFID is the index of the virtual function on the physical function.
+	// Absent when the host interface is the physical function itself.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	VFID *int32 `json:"vfID,omitempty"`
 }
 
 type OVSBridgeStatus struct {

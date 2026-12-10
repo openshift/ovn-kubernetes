@@ -75,6 +75,41 @@ configuration. Please use the `Feature Config` option
 `enable-route-advertisements` under `OVNKubernetesFeatureConfig` config to
 enable it.
 
+## Local KinD demo
+
+A local KinD cluster can enable route advertisements with
+`contrib/kind.sh -mne -rae`.
+For FRR-k8s development, apply the patches in
+`contrib/frr-k8s/patches` to an FRR-k8s checkout and run the patched
+`hack/demo/demo.sh` script from that checkout.
+
+Without arguments, the demo configures the main BGP session only. It discovers
+the KinD node `InternalIP` addresses and the external FRR peer address for each
+available IP family. In a dual-stack cluster, the rendered FRR and Kubernetes
+configuration includes both IPv4 and IPv6 peers.
+
+To add a second BGP session over a VLAN, pass the positional arguments in this
+order:
+
+```shell
+$ cd hack/demo && ./demo.sh <second-session-interface> <second-session-vrf> [<second-session-vlan> [<ipv4-sed> [<ipv6-sed>]]]
+```
+
+- `<second-session-interface>`: VLAN-capable host interface used as the VLAN
+  parent. If omitted, no second BGP session is configured.
+- `<second-session-vrf>`: VRF used by the node-side FRR-k8s session. The demo
+  creates the external FRR peer VRF as `<second-session-vrf>-ext`.
+- `<second-session-vlan>`: VLAN ID for the second session. Default: `221`.
+- `<ipv4-sed>`: sed expression applied to the main IPv4 BGP session IPs to
+  derive the second-session IPv4 addresses. Default: `s|111|221|g`.
+- `<ipv6-sed>`: sed expression applied to the main IPv6 BGP session IPs to
+  derive the second-session IPv6 addresses. Default: `s|c956|ca56|g`.
+
+Because the values are positional, pass the VLAN ID explicitly when overriding
+only the sed expressions. Second-session mode is supported only with host
+networking; it also requires passwordless `sudo` when the demo is not run as
+root, and a VLAN-capable interface connected to the second-session network.
+
 ## User-facing API Changes
 
 A new OVN-Kubernetes API is introduced for this feature:
@@ -99,6 +134,17 @@ export routes for. It also allows to select which `FRRConfiguration` instances
 to use as template, and as a consequence, provides the flexibility to export
 routes in a different number of ways including: which BGP peers to export to,
 the use of iBGP or eBGP, etc.
+
+For user-provided `FRRConfiguration` templates, neighbor lists are preserved,
+including entries that match the target node's address. These peers may use
+different uplinks or VRFs, so OVN-Kubernetes does not use the node's primary
+interface address or Kubernetes `InternalIP` addresses to filter them.
+Administrators must ensure that each template's neighbors are appropriate for
+every node selected by its `nodeSelector`. A shared template peering with
+external routers is valid; for node-to-node full-mesh peering, use per-node
+templates and selectors that exclude each node's own peering address.
+For automatic configuration of node-to-node peers, see
+[managed routing in no-overlay mode](no-overlay.md#managed-routing).
 
 ### Import routes into the default pod network
 
@@ -206,10 +252,10 @@ gateway router of the associated CUDN and hence will be used for the egress
 traffic of the pods on that network.
 
 > [!NOTE]
-> As long as the name of the CUDN is less than 16 characters, the corresponding
-> VRF name for the network will have the same name. Otherwise the name will be
-> pseudo-randomly generated and not easy to predict. Future enhancements will
-> allow for the VRF name to be configurable.
+> For CUDN names of 15 characters or fewer, the corresponding network VRF has
+> the same name. For longer CUDN names, the VRF name is derived from the network
+> ID. Read the actual VRF name from the CUDN `status.vrfName` field instead of
+> deriving it.
 
 > [!NOTE]
 > If you export routes for a CUDN over the default VRF as detailed on the next
@@ -507,7 +553,24 @@ The `RouteAdvertisements` controller reacts to `RouteAdvertisements` instances a
 generates the corresponding `FRRConfiguration` instances to export routes for the
 selected networks. It also annotates the NetworkAttachmentDefinition instances
 for the selected networks to instruct the OVN and host network controllers on
-each node to reconfigure the network.
+each node to reconfigure the network. The `k8s.ovn.org/route-advertisements`
+annotation lists the `RouteAdvertisements` that select the network. The
+`k8s.ovn.org/route-advertisements-intent` annotation records, for each of them
+that advertises the pod network, the target VRF and whether EgressIPs are
+advertised too:
+
+```json
+{
+  "default": {"uid": "uid-a", "generation": 3, "targetVRF": "", "egressIP": true},
+  "extranet": {"uid": "uid-b", "generation": 1, "targetVRF": "auto"}
+}
+```
+
+A cluster-scoped network can have a NAD in several namespaces. If one NAD
+still has the old target VRF, nodes use the entry with the newest generation
+of that RA. A versioned entry takes precedence over an older, unversioned
+entry. If the RA was deleted and recreated under the same name, nodes defer
+that RA while the NADs show different UIDs. Other RAs continue to apply.
 
 #### FRRConfiguration instances generated by OVN-Kubernetes
 
@@ -607,9 +670,9 @@ From this example, it is relevant to highlight a couple of things:
 ### OVN Network controllers: impacts in OVN configuration
 
 OVN Network controllers on each node react to annotations on the
-NetworkAttachmentDefinition, processing the applicable `RouteAdvertisements`
-instances for the network and gathering information on how the network is being
-advertised.
+NetworkAttachmentDefinition, reading from the
+`k8s.ovn.org/route-advertisements-intent` annotation how the network is being
+advertised. They do not read the `RouteAdvertisements` instances themselves.
 
 #### OVN SNAT behavior with BGP Advertisement
 
@@ -800,6 +863,20 @@ To ensure CUDN isolation in local gateway mode filtering rules are added to the 
 These rules are inhibited if OVN-Kubernetes is configured in "loose advertised
 UDN isolation mode".
 
+#### Host service marking
+
+Host service marking follows the same transport-aware routing decision as
+other gateway configuration. For primary user-defined networks, it is enabled
+for unadvertised overlay networks and networks advertised into the default VRF,
+and disabled for EVPN and non-default-VRF routing. An empty no-overlay
+advertisement mapping does not enable default-VRF service marking.
+
+Changes to the routing decision refresh the affected network's service rules,
+removing or restoring service marks even when the Service object itself has
+not changed. Removal checks the existing network mark so a service with an
+overlapping ExternalIP or LoadBalancer address does not remove another
+network's mark during advertisement reconciliation.
+
 ## Troubleshooting
 
 ### Troubleshooting RouteAdvertisements
@@ -812,6 +889,250 @@ NAME       STATUS
 default    Accepted
 extranet   Not Accepted: configuration pending: no networks selected
 ```
+
+#### Acceptance and partial node failures
+
+The `Accepted` condition permits OVN-Kubernetes to configure the requested
+advertisement paths. A valid advertisement remains accepted when individual
+nodes cannot yet be programmed, including when all selected nodes are still
+initializing. The separate `Degraded` condition reports failures recorded by
+reconciliation's status update and becomes `False` after successful
+reconciliation. When the RA remains accepted despite individual configuration failures,
+the `Degraded` reason is `NodeConfigurationFailed`. When the controller reports
+`Accepted=False`, for example because a node has an invalid VTEP annotation,
+the `Degraded` reason is `ReconciliationFailed`. The message lists up to ten
+node or template errors and counts any remaining ones.
+
+Generated `FRRConfiguration` objects select their node by its
+`kubernetes.io/hostname` label. The label can differ from the node name, but
+its value must be unique across the cluster. If it is missing or shared with
+another node, the controller withdraws the affected node's generated configs
+and reports the RA as degraded. Generation resumes when the node has a unique
+hostname label. With a default or explicit target VRF, a node outside
+every selected peering template needs no pod subnet for this RA. If the node
+owns an EgressIP that the RA should advertise, the controller reports the node
+in `Degraded` until a template selects it or the assignment moves. With
+`targetVRF: auto`, the generated configurations must cover every active,
+selected network on the node. For example, if an IPv4 network's VRF
+has only IPv6 numbered peers, its router can be omitted during generation.
+The RA reports the missing network as degraded and keeps the other routers.
+The same applies when a network is waiting for its node subnet. With
+`targetVRF: auto`, the other VRFs on that node keep advertising their own
+prefixes. A default or explicit target VRF shares the selected networks'
+routes and waits for all their pod subnets.
+
+The controller generates each node's peering templates independently. If template
+A carries the pod routes and template B has an invalid neighbor, the controller
+keeps A, withdraws B's old generated object, and reports the node and template
+in the RA's `Degraded` condition. Fixing B restores its routes. If an input
+common to the node is missing, such as its pod subnet, all templates that need
+that input may be withdrawn. Other nodes and RAs continue to reconcile.
+After withdrawals succeed, a rejected create or update degrades that template.
+The controller still writes the other templates, publishes the NAD intent, and
+retries the failed write. A rejected update leaves the previous version in the API.
+If the RA drops blue but keeps red in a shared configuration, a rejected update
+can leave blue's prefixes in that object. Until the FRRConfiguration update
+succeeds, the controller keeps the RA's intent on blue's NAD. The same ordering
+applies when red changes target VRF or stops advertising EgressIPs. If any of
+red's namespaces still records the previous intent, all of red's NADs wait for
+the old export to be withdrawn. Newly selected networks can receive their own
+intent even if deleting an obsolete configuration on one node fails.
+
+When an EgressIP moves, the controller removes it from the old owner's generated
+configurations before publishing it on the new owner. If both nodes keep
+advertising pod routes, those routes stay in place even when the nodes swap
+EgressIPs. While the RA has EgressIPs to publish, a failed withdrawal delays
+replacements across the RA. When the last assignment is removed, there is no
+new owner to wait for. Pod-only writes on other nodes can proceed when the
+controller can identify the affected node. A valid pod-only RA reports
+`Accepted=True` and `Degraded=True` while retrying that node's deletion and
+keeps those conditions if retries are exhausted. NAD references are retained
+until cleanup succeeds. FRR applies these API changes asynchronously.
+`Accepted=True` does not guarantee
+that every node has an FRR configuration, that BGP sessions are established, or
+that routes are reachable.
+
+When `Accepted=True`, behavior depends on the network's transport, independently
+of `Degraded`:
+
+| Transport | Behavior on a node whose FRR configuration could not be generated |
+| --- | --- |
+| Overlay | The node uses the RA's target VRF when its generated configurations together cover all current pod prefixes for that network. If no RA covers the network there, the node uses normal external SNAT. |
+| No-overlay | The valid RA's target-VRF mapping remains in effect. The node continues configuring default-VRF or non-default-VRF routing as requested, even while generation fails. |
+| EVPN | The node continues configuring advertised, non-default-VRF gateway behavior. Its main gateway routing decisions do not wait for successful FRR generation. |
+
+The overlay check needs no marker on the generated configurations. It takes
+the target VRF from the intent recorded on the network's NADs and the pod
+prefixes from the current network and node allocations. For each prefix, a
+generated configuration from that RA must select the node and have a router
+in the target VRF that originates the prefix and permits its export to a peer.
+For example, one template can supply the IPv4 peer and another the IPv6 peer.
+If a dual-stack overlay network has only an IPv4 peer, the RA can report
+`Degraded=False` after generating the IPv4 export. The node keeps normal
+external SNAT for both families until the IPv6 pod prefix also has an export.
+Adding or losing a template leaves SNAT unchanged as long as every prefix
+still has an export. FRR applies these configurations asynchronously.
+The check does not depend on the RA generation: an additive update leaves an
+unchanged network's configurations valid while new objects are published.
+Changing the target VRF, removing the configuration, or losing the node
+selector match invalidates it.
+
+No-overlay and EVPN are always treated as advertised;
+removing their target-VRF mapping could change the routing domain rather than
+provide a fallback. Neither transport gains an unadvertised/SNAT fallback from
+this check. Retaining the intended routing configuration does not guarantee
+external connectivity while FRR configuration is incomplete.
+
+Each node's FRR watch contains only its own generated configurations.
+Configuration changes trigger reconciliation regardless of `Degraded`, including
+recovery while other nodes still fail. Overlay nodes always check their generated
+configurations, even when the RA is healthy: a new node may start before
+cluster manager has reconciled it. Cluster manager reports `Degraded` from its own
+reconciliation results without node feedback; the condition does not control the
+node's readiness check. This is eventually consistent programming state, not
+confirmation that FRR has applied the configuration or established BGP sessions.
+
+Invalid RA input is reported as `Accepted=False` when reconciliation
+reaches the status update. All generated configurations owned by that RA are
+withdrawn, including previously working configurations on healthy nodes. An invalid
+edit never publishes its successfully generated subset. Correcting the input
+allows reconciliation to recreate the configurations.
+
+Withdrawing an obsolete template removes its whole object, including pod and EgressIP routes,
+VRF imports, EVPN bindings, and generated receive filters. The controller does not
+salvage individual networks from an old configuration. An old generated object
+for a failed template is removed even if it previously advertised several networks.
+NAD references are removed only after deletion succeeds. A failure to read the
+inputs or write the API is retried; it is not itself evidence of invalid input.
+FRR applies changes asynchronously, so API deletion does not confirm BGP withdrawal.
+
+Before reconciling an RA again, the controller waits for its informer caches to
+reflect the FRR configurations and NAD annotations it wrote. For example, if an
+EgressIP moves while the old owner's configuration is still arriving in the
+cache, reconciliation waits so it can withdraw that route first. Other RAs can
+continue reconciling.
+
+Node-specific VTEP validation continues to exclude invalid nodes while applying
+configurations generated for the other nodes. If another input error prevents a
+complete result, known invalid VTEP configurations are still withdrawn. A failure
+to read those inputs leaves unrelated nodes unchanged; invalid RA input withdraws the
+whole RA instead.
+
+Selecting no networks or no source configurations
+reports configuration pending after the required updates complete. Withdrawals
+that block the entire RA, including a moved EgressIP still on its old owner,
+and failed NAD writes are retried before publishing status. Until that
+operation succeeds, the existing status and conditions can remain unchanged,
+including `Accepted=True` and `Degraded=False` from an earlier reconciliation.
+At retry exhaustion, failures whose status was not published are reported in the
+RA conditions. Already-published node failures keep their acceptance and
+degradation conditions.
+The existing `status` summary reports acceptance; inspect the conditions for
+degradation details:
+
+```shell
+kubectl describe routeadvertisements <name>
+```
+
+For example, if an overlay RA selects nodes A and B and generation fails only
+on B, the RA reports `Accepted=True` and `Degraded=True`. Node A receives its new
+configuration. Node B's generated configurations for this RA are withdrawn.
+Without another RA advertising the network there, overlay uses unadvertised
+behavior, including normal external SNAT.
+Once B recovers, reconciliation updates its configuration and advertised state. A recovering node can resume
+advertising even if another node still fails and the RA remains degraded.
+
+Network manager takes each RA's target VRF and advertisement types from the
+intent annotation on the network's NADs. The RA controller only changes an
+entry once it has applied a new state, so the last applied intent holds while
+the RA is edited, unaccepted, or missing, and it survives a restart of the
+node's processes. Each entry is evaluated separately: if RA A is rejected, RA B
+can still change its target VRF or recover on a node. Overlay readiness is
+checked against the generated configurations for every entry, so an entry cannot
+keep a network advertised after its configurations disappear. No-overlay and
+EVPN keep their existing transport behavior for as long as the entry exists.
+The entry is removed together with the NAD reference, after route cleanup.
+
+During a rolling upgrade, the previous cluster manager writes only RA names
+on NADs. For a reference that still has only a name, nodes use the previous
+controller's `Accepted=True` for the current RA generation to recover its pod
+advertisement and target VRF. This also works when a node restarts before its
+FRR configurations receive their node-watch label. A running node keeps the last
+accepted VRF for each name-only RA while its next generation is pending, even
+if another RA on the same network has already migrated. As soon as intent is
+available for that RA, overlay uses the local FRR check. An EgressIP-only RA
+does not enable pod advertisement.
+
+A name-only reference omits the previous target VRF. If an FRR update or
+withdrawal fails, cluster manager waits to publish the first intent for that
+network in any namespace. A running node keeps the VRF it previously applied
+for that RA even if the RA now reports `Degraded=True`. A restarted node has
+no previous mapping to recover from that condition. If the RA changes to
+EgressIP-only, its name stays on the NAD. A successful reconcile of that
+generation confirms that the node can drop the old pod VRF. Newly selected,
+independent networks can still receive intent.
+
+#### Invalid configuration
+
+The controller validates every value it interpolates into the generated raw
+FRR configuration before generating it. A `RouteAdvertisements` is reported as
+`Not Accepted` and no `FRRConfiguration` is generated for it when:
+
+- `spec.targetVRF` is set to something other than `auto` that is not a valid
+  Linux interface name (at most 15 bytes, no whitespace, `/` or `:`)
+- a selected network has an EVPN VNI outside 1-16777215, a route target that is
+  not of the form `ASN:NN`, `A.B.C.D:NN` or `*:NN`, or a VRF name that is not
+  a valid interface name
+
+The condition message names the offending field, value and object.
+All `FRRConfiguration` objects generated for that `RouteAdvertisements` are
+deleted, including those previously generated from valid input; once none remain, the
+`RouteAdvertisements` is removed from the annotations of the selected networks
+and they stop being advertised. These checks apply to hand-written
+`NetworkAttachmentDefinition` objects too, which are not covered by the
+`ClusterUserDefinedNetwork` CRD validation.
+
+An invalid neighbor address or interface on a peering template is reported in
+`Degraded`. The controller withdraws that template on nodes that use the
+affected router. With `targetVRF: auto`, an invalid peer in blue's VRF leaves
+the same template's configuration intact on a node where blue is inactive.
+
+An active EVPN IP-VRF needs a default-VRF router with EVPN peers on the same
+node. Separate templates can supply the two routers. If the peering template
+only selects another node, the controller keeps the tenant configuration and
+reports the missing peers in `Degraded`.
+
+For EVPN networks, the controller also validates selected entries in each
+selected node's `k8s.ovn.org/vteps` annotation. Addresses must be global unicast,
+have no zone identifier, and belong to the referenced VTEP's configured CIDRs.
+IPv4-mapped IPv6 addresses are evaluated as IPv4 after unmapping, including for
+the limit of one address per family. Private IPv4 and IPv6 unique-local
+addresses are allowed. See [VTEP IP Management](evpn.md#vtep-ip-management).
+
+If a selected entry is invalid, or the entire annotation is malformed JSON, the
+controller reports `Accepted=False` on the `RouteAdvertisements` and identifies
+the node in the condition message. It excludes that node and deletes its
+generated `FRRConfiguration` objects for this `RouteAdvertisements`. This can
+withdraw all advertisements provided by those objects, not just the VTEP host
+route. Existing configurations on other valid selected nodes are retained;
+new or updated configurations wait until the RA can be accepted. Wrong-shaped or
+invalid unselected entries do not cause rejection when the overall JSON is
+valid.
+
+VTEP collision checks span RouteAdvertisements sharing the default-VRF
+underlay. They include nodes selected by other EVPN RAs with a configured
+underlay router, even if the current RA selects different nodes or VTEPs.
+Annotations that no such RA selects do not reserve an address. Generated
+configurations across RAs provide evidence of an established advertiser; a
+unique current advertiser is preserved, otherwise conflicting nodes are
+excluded. Each RA withdraws only its own configurations and reports conflicts
+involving its VTEP prefixes. Node, RA selection, and generated configuration
+changes trigger reevaluation across RAs.
+
+The controller does not remove or repair the node annotation. After the
+annotation is corrected, reconciliation can generate the node's configuration
+again and restore its advertisements, provided the remaining validation checks
+pass.
 
 Check that `FRRConfiguration` have been generated as expected:
 
@@ -1008,7 +1329,7 @@ connectivity checks, tcpdump, ovn-trace, ovs-trace, ...
 
 ## Best Practices
 
-TBD
+<!-- TBD -->
 
 ## Future Items
 

@@ -29,15 +29,15 @@ func (fnc *FakeNetworkController) Start(_ context.Context) error {
 
 func (fnc *FakeNetworkController) Stop() {}
 
-func (fnc *FakeNetworkController) Cleanup() error {
+func (fnc *FakeNetworkController) Cleanup(context.Context) error {
 	return nil
 }
 
-func (fnc *FakeNetworkController) Reconcile(util.NetInfo) error {
+func (fnc *FakeNetworkController) Reconcile(context.Context, util.NetInfo) error {
 	return nil
 }
 
-func (fnc *FakeNetworkController) HandleNetworkRefChange(_ string, _ bool) {}
+func (fnc *FakeNetworkController) HandleNetworkRefChange(context.Context, string, bool) {}
 
 type FakeControllerManager struct{}
 
@@ -72,6 +72,11 @@ type FakeNetworkManager struct {
 	UDNNamespaces sets.Set[string]
 	// NotFoundNamespaces are namespaces absent from the informer cache for GetActiveNetworkForNamespace.
 	NotFoundNamespaces sets.Set[string]
+	// DefaultNetwork, when set, is returned (as a copy) for non-UDN namespaces by
+	// GetActiveNetworkForNamespace[Fast], mirroring the real nadController which returns
+	// a copy of the live default network (carrying managed state such as pod-network
+	// advertisement) rather than a blank DefaultNetInfo.
+	DefaultNetwork util.NetInfo
 	// ActiveNodes tracks node activity per network for Dynamic UDN tests.
 	ActiveNodes map[string]map[string]bool
 	// StartFunc overrides Start when set. Used by tests that need custom
@@ -212,6 +217,9 @@ func (fnm *FakeNetworkManager) GetActiveNetworkForNamespaceFast(namespace string
 	}
 	if fnm.UDNNamespaces != nil && fnm.UDNNamespaces.Has(namespace) {
 		return nil
+	}
+	if fnm.DefaultNetwork != nil {
+		return util.NewMutableNetInfo(fnm.DefaultNetwork)
 	}
 	return &util.DefaultNetInfo{}
 }

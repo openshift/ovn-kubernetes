@@ -7,7 +7,7 @@ Resource Definitions.
 ## Core Kubernetes features API Reference
 
 This section contains the API Reference guide for core
-Kubernetes APIs that is watched by OVN-Kubernetes
+Kubernetes APIs that OVN-Kubernetes watches
 
 * [Nodes](https://kubernetes.io/docs/reference/kubernetes-api/cluster-resources/node-v1/)
 * [Namespaces](https://kubernetes.io/docs/reference/kubernetes-api/cluster-resources/namespace-v1/)
@@ -20,7 +20,7 @@ Kubernetes APIs that is watched by OVN-Kubernetes
 ## Extended Kubernetes features API Reference
 
 This section contains the API Reference guide for extended
-Kubernetes ecosystem APIs that is watched and implemented by OVN-Kubernetes
+Kubernetes ecosystem APIs that OVN-Kubernetes watches and implements
 
 * [AdminNetworkPolicies](https://network-policy-api.sigs.k8s.io/reference/spec/#policy.networking.k8s.io%2fv1alpha1.AdminNetworkPolicy) - shipped by SIG-Network-Policy-API
 * [BaselineAdminNetworkPolicies](https://network-policy-api.sigs.k8s.io/reference/spec/#policy.networking.k8s.io%2fv1alpha1.BaselineAdminNetworkPolicy) - shipped by SIG-Network-Policy-API
@@ -32,12 +32,19 @@ Kubernetes ecosystem APIs that is watched and implemented by OVN-Kubernetes
 This section contains the API Reference guide for features
 designed and implemented by OVN-Kubernetes
 
-* [EgressIP](https://ovn-kubernetes.io/api-reference/egress-ip-api-spec/)
-* [EgressService](https://ovn-kubernetes.io/api-reference/egress-service-api-spec/)
-* [EgressQoS](https://ovn-kubernetes.io/api-reference/egress-qos-api-spec/)
-* [EgressFirewall](https://ovn-kubernetes.io/api-reference/egress-firewall-api-spec/)
-* [AdminPolicyBasedExternalRoutes](https://ovn-kubernetes.io/api-reference/admin-epbr-api-spec/)
-* [UserDefinedNetwork](https://ovn-kubernetes.io/api-reference/userdefinednetwork-api-spec/)
+* [EgressIP](egress-ip-api-spec.md)
+* [EgressService](egress-service-api-spec.md)
+* [EgressQoS](egress-qos-api-spec.md)
+* [EgressFirewall](egress-firewall-api-spec.md)
+* [AdminPolicyBasedExternalRoutes](admin-epbr-api-spec.md)
+* [UserDefinedNetwork](userdefinednetwork-api-spec.md)
+* [Uplink and UplinkState](uplink-api-spec.md)
 * [RouteAdvertisements](routeadvertisements-api-spec.md)
 * [VTEP](vtep-api-spec.md)
 * [ClusterNetworkConnect](clusternetworkconnect-api-spec.md)
+
+## Updating API reference docs
+Update the API reference docs by running the following make target:
+```bash
+$ make -C docs/ generate-api-reference
+```

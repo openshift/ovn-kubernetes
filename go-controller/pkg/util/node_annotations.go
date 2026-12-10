@@ -4,6 +4,7 @@
 package util
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -17,6 +18,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
@@ -100,13 +102,11 @@ const (
 	// OvnNodeMasqCIDR is the CIDR form representation of the masquerade subnet that is currently configured on this node (i.e. 169.254.169.0/29)
 	OvnNodeMasqCIDR = "k8s.ovn.org/node-masquerade-subnet"
 
-	// OvnNodeEgressLabel is a user assigned node label indicating to ovn-kubernetes that the node is to be used for egress IP assignment
-	ovnNodeEgressLabel = "k8s.ovn.org/egress-assignable"
-
 	// OVNNodeHostCIDRs is used to track the different host IP addresses and subnet masks on the node
 	OVNNodeHostCIDRs = "k8s.ovn.org/host-cidrs"
 
-	// OVNNodePrimaryDPUHostAddr is used to track the primary DPU host address on the node
+	// OVNNodePrimaryDPUHostAddr tracks the primary DPU host address on the node.
+	// Its presence identifies a node whose host-side ovnkube-node runs in DPU-host mode.
 	OVNNodePrimaryDPUHostAddr = "k8s.ovn.org/primary-dpu-host-addr"
 
 	// OVNNodeSecondaryHostEgressIPs contains EgressIP addresses that aren't managed by OVN. The EIP addresses are assigned to
@@ -440,7 +440,7 @@ func UpdateNodeManagementPortAnnotation(kube kube.Interface, nodeName string, cf
 		return fmt.Errorf("failed to marshal node management port details %v: %w", cfgs, err)
 	}
 	return retry.RetryOnConflict(OvnConflictBackoff, func() error {
-		return kube.SetAnnotationsOnNode(nodeName, map[string]interface{}{OvnNodeManagementPort: string(bytes)})
+		return kube.SetAnnotationsOnNode(context.TODO(), nodeName, map[string]interface{}{OvnNodeManagementPort: string(bytes)})
 	})
 }
 
@@ -514,23 +514,19 @@ func ParseNodeManagementPortMACAddresses(node *corev1.Node, netName string) (net
 }
 
 func HasUDNLayer2NodeGRLRPTunnelID(node *corev1.Node, netName string) bool {
-	var nodeTunMap map[string]json.RawMessage
-	annotation, ok := node.Annotations[types.UDNLayer2NodeGRLRPTunnelIDAnnotation]
-	if !ok {
-		return false
-	}
-	if err := json.Unmarshal([]byte(annotation), &nodeTunMap); err != nil {
-		return false
-	}
-	if _, ok := nodeTunMap[netName]; ok {
-		return true
-	}
-
-	return false
+	// an ID that ParseUDNLayer2NodeGRLRPTunnelIDs reports as unset is not an
+	// allocation, so answering from the bare annotation would disagree with
+	// every caller that goes on to read it
+	_, err := ParseUDNLayer2NodeGRLRPTunnelIDs(node, netName)
+	return err == nil
 }
 
 // ParseUDNLayer2NodeGRLRPTunnelIDs parses the UDN L2 node GR LRP tunnel ID annotation
-// for the specified network in 'netName' and returns the tunnelID.
+// for the specified network in 'netName' and returns the tunnelID. An ID outside
+// [1, types.MaxLogicalPortTunnelKey) is reported as unset so that a usable one is
+// allocated in its place. Zero is excluded because it is the reserved NoTunnelID:
+// the allocator hands it to no one, so reserving an annotated zero for a node
+// fails and aborts network setup.
 func ParseUDNLayer2NodeGRLRPTunnelIDs(node *corev1.Node, netName string) (int, error) {
 	tunnelIDsMap, err := parseNetworkMapAnnotation(node.Annotations, types.UDNLayer2NodeGRLRPTunnelIDAnnotation)
 	if err != nil {
@@ -542,7 +538,23 @@ func ParseUDNLayer2NodeGRLRPTunnelIDs(node *corev1.Node, netName string) (int, e
 		return types.InvalidID, newAnnotationNotSetError("node %q has no %q annotation for network %s", node.Name, types.UDNLayer2NodeGRLRPTunnelIDAnnotation, netName)
 	}
 
-	return strconv.Atoi(tunnelID)
+	id, err := strconv.Atoi(tunnelID)
+	if err != nil {
+		return types.InvalidID, err
+	}
+	// Existing annotations may contain invalid IDs, and callers only screen
+	// the result against InvalidID. Report an out of range ID as unset rather
+	// than as an error: callers replace an unset ID with a freshly allocated
+	// one, whereas an error here aborts network setup for every node. Zero is
+	// out of range too: it is the reserved NoTunnelID, so reserving it for a
+	// node clashes with that reservation and fails.
+	if id <= 0 || id >= types.MaxLogicalPortTunnelKey {
+		klog.Warningf("Ignoring out of range %q tunnel ID %q for network %s on node %q, expected [1, %d)",
+			types.UDNLayer2NodeGRLRPTunnelIDAnnotation, tunnelID, netName, node.Name, types.MaxLogicalPortTunnelKey)
+		return types.InvalidID, newAnnotationNotSetError("node %q has no usable %q annotation for network %s",
+			node.Name, types.UDNLayer2NodeGRLRPTunnelIDAnnotation, netName)
+	}
+	return id, nil
 }
 
 // UpdateUDNLayer2NodeGRLRPTunnelIDs updates the UDN L2 node GR LRP tunnel ID annotation for the network name 'netName' with the tunnel id 'tunnelID'.
@@ -733,6 +745,9 @@ func convertPrimaryIfAddrAnnotationToIPNet(ifAddr PrimaryIfAddrAnnotation) ([]*n
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse IPv4 address %s, err: %w", ifAddr.IPv4, err)
 		}
+		if ip.To4() == nil {
+			return nil, fmt.Errorf("IPv4 address field contains non-IPv4 CIDR %s", ifAddr.IPv4)
+		}
 		ipAddrs = append(ipAddrs, &net.IPNet{IP: ip, Mask: ipNet.Mask})
 	}
 
@@ -740,6 +755,9 @@ func convertPrimaryIfAddrAnnotationToIPNet(ifAddr PrimaryIfAddrAnnotation) ([]*n
 		ip, ipNet, err := net.ParseCIDR(ifAddr.IPv6)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse IPv6 address %s, err: %w", ifAddr.IPv6, err)
+		}
+		if ip.To4() != nil {
+			return nil, fmt.Errorf("IPv6 address field contains non-IPv6 CIDR %s", ifAddr.IPv6)
 		}
 		ipAddrs = append(ipAddrs, &net.IPNet{IP: ip, Mask: ipNet.Mask})
 	}
@@ -851,11 +869,6 @@ func parseNodeEgressIPConfig(egressIPConfig *nodeEgressIPConfiguration) (*Parsed
 		}
 	}
 	return parsedEgressIPConfig, nil
-}
-
-// GetNodeEgressLabel returns label annotation needed for marking nodes as egress assignable
-func GetNodeEgressLabel() string {
-	return ovnNodeEgressLabel
 }
 
 func SetNodeHostCIDRs(nodeAnnotator kube.Annotator, cidrs sets.Set[string]) error {
@@ -1125,8 +1138,8 @@ func UpdateNodeIDAnnotation(annotations map[string]interface{}, nodeID int) map[
 }
 
 // GetNodeID returns the id of the node set in the 'OvnNodeID' node annotation.
-// Returns InvalidNodeID (-1) if the 'OvnNodeID' node annotation is not set or if the value is
-// not an integer value. On error also returns:
+// Returns InvalidNodeID (-1) if the 'OvnNodeID' node annotation is not set, if the value is
+// not an integer value, or if it falls outside [types.MinNodeID, types.MaxNodeIDs]. On error also returns:
 // - NewAnnotationNotSetError if the annotation is missing
 // - strconv.Atoi error if the annotation value is not a valid integer
 func GetNodeID(node *corev1.Node) (int, error) {
@@ -1138,6 +1151,13 @@ func GetNodeID(node *corev1.Node) (int, error) {
 	id, err := strconv.Atoi(nodeID)
 	if err != nil {
 		return InvalidNodeID, err
+	}
+	// Existing annotations must be checked too, so the value has to be
+	// kept inside the range the ID allocator and the OVN resources derived from
+	// it can represent.
+	if id < types.MinNodeID || id > types.MaxNodeIDs {
+		return InvalidNodeID, fmt.Errorf("%s annotation %q on node %s is out of range [%d, %d]",
+			OvnNodeID, nodeID, node.Name, types.MinNodeID, types.MaxNodeIDs)
 	}
 	return id, nil
 }
@@ -1356,6 +1376,12 @@ func GetNodePrimaryDPUHostAddrAnnotation(node *corev1.Node) (*ifAddr, error) {
 	}
 	if nodeIfAddr.IPv4 == "" && nodeIfAddr.IPv6 == "" {
 		return nil, fmt.Errorf("node: %q does not have any IP information set", node.Name)
+	}
+	if _, err := convertPrimaryIfAddrAnnotationToIPNet(PrimaryIfAddrAnnotation{
+		IPv4: nodeIfAddr.IPv4,
+		IPv6: nodeIfAddr.IPv6,
+	}); err != nil {
+		return nil, fmt.Errorf("failed to parse annotation: %s for node %q, err: %w", OVNNodePrimaryDPUHostAddr, node.Name, err)
 	}
 	return nodeIfAddr, nil
 }

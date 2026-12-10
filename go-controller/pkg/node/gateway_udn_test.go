@@ -5,12 +5,15 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -19,13 +22,17 @@ import (
 	"github.com/containernetworking/plugins/pkg/testutils"
 	nadapi "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	nadfake "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/fake"
+	frrfake "github.com/metallb/frr-k8s/pkg/client/clientset/versioned/fake"
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/mock"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	informerfactory "k8s.io/client-go/informers"
+	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
@@ -39,6 +46,8 @@ import (
 	rafakeclient "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/routeadvertisements/v1/apis/clientset/versioned/fake"
 	uplinkv1alpha1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1"
 	uplinkfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1/apis/clientset/versioned/fake"
+	uplinkinformerfactory "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1/apis/informers/externalversions"
+	uplinkinformers "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1/apis/informers/externalversions/uplink/v1alpha1"
 	uplinklisters "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1/apis/listers/uplink/v1alpha1"
 	udnfakeclient "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1/apis/clientset/versioned/fake"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
@@ -67,6 +76,54 @@ import (
 	. "github.com/onsi/gomega"
 )
 
+// emptyNodeInformer satisfies the gateway dependency for tests that do not
+// look nodes up through it.
+func emptyNodeInformer() coreinformers.NodeInformer {
+	return informerfactory.NewSharedInformerFactory(fake.NewSimpleClientset(), 0).Core().V1().Nodes()
+}
+
+func nodeInformerWithNode(g Gomega, node *corev1.Node) coreinformers.NodeInformer {
+	informer := emptyNodeInformer()
+	g.Expect(informer.Informer().GetIndexer().Add(node.DeepCopy())).To(Succeed(), "failed to add node %s to the informer cache", node.Name)
+	return informer
+}
+
+func TestUDNGatewayLocalSubnetsObserveInitialAllocation(t *testing.T) {
+	prepareNoOverlayLocalGatewayTestConfig(t)
+	g := NewWithT(t)
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name: "worker1",
+		Annotations: map[string]string{
+			types.NodeSubnetsAnnotation: `{"default":["10.128.0.0/24"]}`,
+		},
+	}}
+	nodeInformer := nodeInformerWithNode(g, node)
+	udng := &UserDefinedNetworkGateway{
+		NetInfo:    noOverlayLayer3NetInfo(t),
+		nodeName:   node.Name,
+		nodeLister: nodeInformer.Lister(),
+	}
+
+	// Gateway construction can precede the cluster manager's subnet allocation.
+	_, err := udng.getLocalSubnets()
+	g.Expect(util.IsAnnotationNotSetError(err)).To(BeTrue(), "expected the missing subnet annotation error, got %v", err)
+
+	updatedNode := node.DeepCopy()
+	updatedNode.Annotations = map[string]string{
+		types.NodeSubnetsAnnotation: `{"default":["10.128.0.0/24"],"bluenet":["100.128.0.0/24","ae70::/64"]}`,
+	}
+	g.Expect(nodeInformer.Informer().GetIndexer().Update(updatedNode)).To(Succeed(), "failed to update the node in the informer cache")
+	actual, err := udng.getLocalSubnets()
+	g.Expect(err).NotTo(HaveOccurred(), "subnet lookup failed after the subnets were allocated")
+	g.Expect(actual).To(Equal(ovntest.MustParseIPNets("100.128.0.0/24", "ae70::/64")),
+		"subnets allocated after the first lookup were not observed")
+
+	g.Expect(nodeInformer.Informer().GetIndexer().Delete(node)).To(Succeed(), "failed to delete the node from the informer cache")
+	_, err = udng.getLocalSubnets()
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected the Node lookup error, got %v", err)
+	g.Expect(err.Error()).To(ContainSubstring("failed to get node worker1"), "the error does not name the missing node")
+}
+
 func getCreationFakeCommands(fexec *ovntest.FakeExec, mgtPort, mgtPortMAC, netName, nodeName string, mtu int) {
 	fexec.AddFakeCmdsNoOutputNoError([]string{
 		"ovs-vsctl --timeout=15" +
@@ -77,31 +134,33 @@ func getCreationFakeCommands(fexec *ovntest.FakeExec, mgtPort, mgtPortMAC, netNa
 			" external-ids:iface-id=" + types.K8sPrefix + netName + "_" + nodeName +
 			fmt.Sprintf(" external-ids:%s=%s", types.NetworkExternalID, netName),
 	})
-
-	fexec.AddFakeCmd(&ovntest.ExpectedCmd{
-		Cmd:    "sysctl -w net.ipv4.conf." + mgtPort + ".forwarding = 1",
-		Output: "net.ipv4.conf." + mgtPort + ".forwarding = 1",
-	})
 }
 
-func getRPFilterLooseModeFakeCommand(fexec *ovntest.FakeExec, ifName string) {
-	setVal := fmt.Sprintf("net.ipv4.conf.%s.rp_filter = 2", strings.ReplaceAll(ifName, ".", "/"))
-	fexec.AddFakeCmd(&ovntest.ExpectedCmd{
-		Cmd:    fmt.Sprintf("sysctl -w %s", setVal),
-		Output: setVal,
-	})
+// expectSysctl asserts the sysctl at path (relative to net/) holds value. g is
+// Default inside a spec, or NewWithT(t) in a plain Go test.
+func expectSysctl(g Gomega, path, value string) {
+	GinkgoHelper()
+	g.Expect(os.ReadFile(util.SysctlNetPath(path))).To(BeEquivalentTo(value))
 }
 
-func getIPv6KeepAddrOnDownFakeCommand(fexec *ovntest.FakeExec, ifName string) {
-	setVal := fmt.Sprintf("net.ipv6.conf.%s.keep_addr_on_down = 1", strings.ReplaceAll(ifName, ".", "/"))
-	fexec.AddFakeCmd(&ovntest.ExpectedCmd{
-		Cmd:    fmt.Sprintf("sysctl -w %s", setVal),
-		Output: setVal,
-	})
+// expectForwardingSysctls asserts the per-interface forwarding sysctls that
+// util.SetForwardingModeForInterface sets for ifName.
+func expectForwardingSysctls(g Gomega, ifName string) {
+	GinkgoHelper()
+	if config.IPv4Mode {
+		expectSysctl(g, "ipv4/conf/"+ifName+"/forwarding", "1")
+	}
+	if config.IPv6Mode && util.SupportsIPv6InterfaceForwarding() {
+		expectSysctl(g, "ipv6/conf/"+ifName+"/force_forwarding", "1")
+	}
 }
 
-func getRPFilterLooseModeFakeCommands(fexec *ovntest.FakeExec) {
-	getRPFilterLooseModeFakeCommand(fexec, "ovn-k8s-mp3")
+// expectMgmtPortSysctls asserts the sysctls set when the management port
+// mgtPort is created: forwarding on, reverse path filtering loose.
+func expectMgmtPortSysctls(g Gomega, mgtPort string) {
+	GinkgoHelper()
+	expectForwardingSysctls(g, mgtPort)
+	expectSysctl(g, "ipv4/conf/"+mgtPort+"/rp_filter", "2")
 }
 
 func TestConfigureUplinkGatewayRPFilter(t *testing.T) {
@@ -155,24 +214,25 @@ func TestConfigureUplinkGatewayRPFilter(t *testing.T) {
 			config.OvnKubeNode.Mode = test.mode
 
 			fexec := ovntest.NewFakeExec()
-			if test.wantSysctl != "" {
-				getRPFilterLooseModeFakeCommand(fexec, test.wantSysctl)
-			}
 			if err := util.SetExec(fexec); err != nil {
 				t.Fatalf("failed to set fake exec: %v", err)
 			}
+			sysctlDir := t.TempDir()
+			t.Cleanup(util.SetProcSysNetForTesting(sysctlDir))
 
 			if err := configureUplinkGatewayRPFilter(test.resolved, test.networkIPv4Mode); err != nil {
 				t.Fatalf("failed to configure Uplink rp_filter: %v", err)
 			}
-			if !fexec.CalledMatchesExpected() {
-				t.Fatalf("%s", fexec.ErrorDesc())
+			if test.wantSysctl != "" {
+				expectSysctl(NewWithT(t), "ipv4/conf/"+test.wantSysctl+"/rp_filter", "2")
+			} else if entries, _ := os.ReadDir(sysctlDir); len(entries) != 0 {
+				t.Fatalf("expected no sysctl to be written, found %v", entries)
 			}
 		})
 	}
 }
 
-func TestEnsureUplinkGatewayRequiresValidInterface(t *testing.T) {
+func TestConfigureResolvedUplinkGatewayRequiresValidInterface(t *testing.T) {
 	if err := config.PrepareTestConfig(); err != nil {
 		t.Fatalf("failed to prepare test config: %v", err)
 	}
@@ -233,30 +293,13 @@ func TestEnsureUplinkGatewayRequiresValidInterface(t *testing.T) {
 				netlinkOps.On("LinkByName", tt.interfaceName).Return(link, nil).Once()
 			}
 
-			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-			state := &uplinkv1alpha1.UplinkState{
-				ObjectMeta: metav1.ObjectMeta{Name: uplinkutil.StateName("uplink1", "node-a")},
-				Spec: uplinkv1alpha1.UplinkStateSpec{
-					UplinkName: "uplink1",
-					NodeName:   "node-a",
-				},
-				Status: uplinkv1alpha1.UplinkStateStatus{
-					Type:              uplinkv1alpha1.UplinkTypeOVSBridge,
-					HostInterfaceName: uplinkv1alpha1.InterfaceName(tt.interfaceName),
-					MACAddress:        "02:42:ac:12:00:02",
-					IPAddresses:       []uplinkv1alpha1.IPAddressCIDR{"ae70::10/64"},
-				},
-			}
-			if err := indexer.Add(state); err != nil {
-				t.Fatalf("failed to add UplinkState: %v", err)
-			}
 			udng := &UserDefinedNetworkGateway{
-				NetInfo:           netInfo,
-				node:              &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}},
-				uplinkStateLister: uplinklisters.NewUplinkStateLister(indexer),
+				NetInfo: netInfo,
 			}
 
-			_, err := udng.ensureUplinkGateway()
+			_, err := udng.configureResolvedUplinkGateway(&resolvedUplinkGateway{
+				hostInterfaceName: tt.interfaceName,
+			})
 			if tt.wantErr == "" {
 				if err != nil {
 					t.Fatalf("expected no error, got %v", err)
@@ -414,6 +457,548 @@ func TestUplinkVRFAttachmentFailureReason(t *testing.T) {
 	}
 }
 
+func resolvedGatewayUplinkState(uplinkName, nodeName string) *uplinkv1alpha1.UplinkState {
+	return &uplinkv1alpha1.UplinkState{
+		ObjectMeta: metav1.ObjectMeta{Name: uplinkutil.StateName(uplinkName, nodeName)},
+		Spec: uplinkv1alpha1.UplinkStateSpec{
+			UplinkName: uplinkName,
+			NodeName:   nodeName,
+		},
+		Status: uplinkv1alpha1.UplinkStateStatus{
+			Type:              uplinkv1alpha1.UplinkTypeOVSBridge,
+			HostInterfaceName: "eth0",
+			OVSBridge:         &uplinkv1alpha1.OVSBridgeStatus{Name: "breth0"},
+			MACAddress:        "02:42:ac:12:00:02",
+			IPAddresses:       []uplinkv1alpha1.IPAddressCIDR{"192.0.2.10/24"},
+			DefaultGateways:   []uplinkv1alpha1.IPAddress{"192.0.2.1"},
+			Conditions: []metav1.Condition{{
+				Type:   uplinkv1alpha1.UplinkStateConditionResolved,
+				Status: metav1.ConditionTrue,
+			}},
+		},
+	}
+}
+
+func newUplinkGatewayReconcileHarness(
+	t *testing.T,
+	state *uplinkv1alpha1.UplinkState,
+) (*UserDefinedNetworkGateway, *utilmocks.NetLinkOps, *v1mocks.NodeLister) {
+	t.Helper()
+	const (
+		uplinkName = "uplink1"
+		nodeName   = "node-a"
+		networkID  = "3"
+	)
+
+	nad := generateUplinkNAD("red", "red-nad", "test", types.Layer3Topology,
+		"100.128.0.0/16/24", types.NetworkRolePrimary, uplinkName)
+	ovntest.AnnotateNADWithNetworkID(networkID, nad)
+	netInfo, err := util.ParseNADInfo(nad)
+	if err != nil {
+		t.Fatalf("failed to parse Uplink network: %v", err)
+	}
+
+	netlinkOps := utilmocks.NewNetLinkOps(t)
+	originalNetlinkOps := util.GetNetLinkOps()
+	util.SetNetLinkOpMockInst(netlinkOps)
+	t.Cleanup(func() { util.SetNetLinkOpMockInst(originalNetlinkOps) })
+	netlinkOps.On("LinkByName", "breth0").Return(
+		&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "breth0", Index: 1}}, nil,
+	).Once()
+
+	uplinkClient := uplinkfake.NewSimpleClientset()
+	if state != nil {
+		if _, err := uplinkClient.K8sV1alpha1().UplinkStates().Create(context.Background(), state, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	informerFactory := uplinkinformerfactory.NewSharedInformerFactory(uplinkClient, 0)
+	uplinkStateInformer := informerFactory.K8s().V1alpha1().UplinkStates()
+	_ = uplinkStateInformer.Informer()
+	statusController := NewUplinkStateGatewayStatusController(
+		nodeName,
+		uplinkClient,
+		uplinkStateInformer,
+	)
+	t.Cleanup(statusController.Stop)
+	nodeLister := v1mocks.NewNodeLister(t)
+	nodeInformer := coreinformermocks.NewNodeInformer(t)
+	nodeInformer.On("Lister").Return(nodeLister)
+	defaultGateway := &gateway{openflowManager: getDummyOpenflowManager()}
+	udnGateway, err := NewUserDefinedNetworkGateway(
+		netInfo,
+		nodeName,
+		nodeInformer,
+		nil,
+		vrfmanager.NewController(nil),
+		nil,
+		defaultGateway,
+		nil,
+		uplinkStateInformer,
+		statusController,
+	)
+	if err != nil {
+		t.Fatalf("failed to create Uplink gateway: %v", err)
+	}
+
+	informerStop := make(chan struct{})
+	informerFactory.Start(informerStop)
+	if !cache.WaitForCacheSync(informerStop, uplinkStateInformer.Informer().HasSynced) {
+		close(informerStop)
+		t.Fatal("failed to sync UplinkState informer")
+	}
+	t.Cleanup(func() {
+		udnGateway.Stop()
+		close(informerStop)
+	})
+	return udnGateway, netlinkOps, nodeLister
+}
+
+// uplinkGatewayHarnessNode returns the harness node, with or without the
+// subnet the cluster manager allocates to it for the harness network.
+func uplinkGatewayHarnessNode(subnetAllocated bool) *corev1.Node {
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}}
+	if subnetAllocated {
+		node.Annotations = map[string]string{
+			types.NodeSubnetsAnnotation: `{"red":["100.128.0.0/24"]}`,
+		}
+	}
+	return node
+}
+
+func expectMissingGatewayVRF(
+	netlinkOps *utilmocks.NetLinkOps,
+	udnGateway *UserDefinedNetworkGateway,
+) {
+	notFoundErr := errors.New("link not found")
+	netlinkOps.On("LinkByName", util.GetNetworkVRFName(udnGateway.NetInfo)).
+		Return(nil, notFoundErr).Once()
+	netlinkOps.On("IsLinkNotFoundError", notFoundErr).Return(true).Once()
+}
+
+type countingGatewayStateLister struct {
+	uplinklisters.UplinkStateLister
+	reads atomic.Int32
+}
+
+func (l *countingGatewayStateLister) Get(name string) (*uplinkv1alpha1.UplinkState, error) {
+	l.reads.Add(1)
+	return l.UplinkStateLister.Get(name)
+}
+
+func TestUserDefinedNetworkGatewayReconcilesUplinkConfiguration(t *testing.T) {
+	if err := config.PrepareTestConfig(); err != nil {
+		t.Fatalf("failed to prepare test config: %v", err)
+	}
+	t.Cleanup(func() { _ = config.PrepareTestConfig() })
+	config.OvnKubeNode.Mode = types.NodeModeDPU
+	config.Gateway.Mode = config.GatewayModeShared
+	config.Gateway.V4MasqueradeSubnet = "169.254.0.0/17"
+	config.IPv4Mode = true
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+	config.OVNKubernetesFeature.EnableUplink = true
+
+	t.Run("startup waits for creation and discovery events without retries", func(t *testing.T) {
+		g := NewWithT(t)
+		udng, _, _ := newUplinkGatewayReconcileHarness(t, nil)
+		lister := &countingGatewayStateLister{UplinkStateLister: udng.uplinkStateLister}
+		udng.uplinkStateLister = lister
+		g.Expect(udng.Start()).To(Succeed())
+		g.Consistently(func() int32 { return lister.reads.Load() }, 150*time.Millisecond, 10*time.Millisecond).Should(Equal(int32(1)))
+		// Advertisement events must also wait for initial gateway programming.
+		g.Expect(udng.reconcileGateway(udng.GetNetworkName())).To(Succeed())
+		state := resolvedGatewayUplinkState("uplink1", "node-a")
+		state.UID = "pending-state"
+		state.Status.Conditions[0].Status = metav1.ConditionFalse
+		client := udng.uplinkStateGatewayStatusController.uplinkClient.K8sV1alpha1().UplinkStates()
+		created, err := client.Create(context.Background(), state, metav1.CreateOptions{})
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Eventually(func() int32 { return lister.reads.Load() }, time.Second, 10*time.Millisecond).Should(Equal(int32(2)))
+		status := udng.uplinkStateGatewayStatusController
+		g.Eventually(func() bool {
+			status.mutex.Lock()
+			defer status.mutex.Unlock()
+			observed := status.uplinks["uplink1"]
+			return observed != nil && observed.networks[udng.GetNetworkName()] != nil &&
+				observed.networks[udng.GetNetworkName()].phase == uplinkGatewayNetworkFailed
+		}, time.Second, 10*time.Millisecond).Should(BeTrue())
+		g.Consistently(func() int32 { return lister.reads.Load() }, 150*time.Millisecond, 10*time.Millisecond).Should(Equal(int32(2)))
+		created.Status.Conditions[0].Message = "discovery changed"
+		_, err = client.Update(context.Background(), created, metav1.UpdateOptions{})
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Eventually(func() int32 { return lister.reads.Load() }, time.Second, 10*time.Millisecond).Should(Equal(int32(3)))
+		g.Consistently(func() int32 { return lister.reads.Load() }, 150*time.Millisecond, 10*time.Millisecond).Should(Equal(int32(3)))
+		g.Expect(client.Delete(context.Background(), created.Name, metav1.DeleteOptions{})).To(Succeed())
+		g.Eventually(func() int32 { return lister.reads.Load() }, time.Second, 10*time.Millisecond).Should(Equal(int32(4)))
+		g.Consistently(func() int32 { return lister.reads.Load() }, 150*time.Millisecond, 10*time.Millisecond).Should(Equal(int32(4)))
+		_, err = client.Create(context.Background(), state, metav1.CreateOptions{})
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Eventually(func() int32 { return lister.reads.Load() }, time.Second, 10*time.Millisecond).Should(Equal(int32(5)))
+		g.Consistently(func() int32 { return lister.reads.Load() }, 150*time.Millisecond, 10*time.Millisecond).Should(Equal(int32(5)))
+	})
+
+	t.Run("missing state cleanup failure remains retryable", func(t *testing.T) {
+		udng, netlinkOps, _ := newUplinkGatewayReconcileHarness(t, nil)
+		udng.uplinkGatewayCleanupRequired = true
+		cleanupErr := errors.New("cleanup failed")
+		netlinkOps.On("LinkByName", util.GetNetworkVRFName(udng.NetInfo)).Return(nil, cleanupErr).Once()
+		netlinkOps.On("IsLinkNotFoundError", cleanupErr).Return(false).Once()
+		err := udng.reconcileUplinkState(uplinkutil.StateName("uplink1", "node-a"))
+		if err == nil || !strings.Contains(err.Error(), cleanupErr.Error()) {
+			t.Fatalf("expected retryable cleanup error, got %v", err)
+		}
+	})
+
+	t.Run("unresolved state unconfigures existing programming", func(t *testing.T) {
+		state := resolvedGatewayUplinkState("uplink1", "node-a")
+		state.Status.Conditions[0].Status = metav1.ConditionFalse
+		udnGateway, netlinkOps, _ := newUplinkGatewayReconcileHarness(t, state)
+		udnGateway.uplinkGatewayCleanupRequired = true
+		udnGateway.uplinkStateUID = "old-uid"
+		udnGateway.uplinkFingerprint = uplinkGatewayFingerprint{bridgeName: "old-bridge"}
+		expectMissingGatewayVRF(netlinkOps, udnGateway)
+
+		_, observedFingerprint, err :=
+			udnGateway.reconcileUplinkConfiguration()
+		if err == nil || uplinkGatewayFailureReason(err) !=
+			uplinkv1alpha1.UplinkStateReasonGatewayProgrammingFailed {
+			t.Fatalf("unexpected unresolved result: %v", err)
+		}
+		if udnGateway.uplinkGatewayCleanupRequired {
+			t.Fatal("unresolved UplinkState retained old gateway programming")
+		}
+		if udnGateway.uplinkFingerprint != (uplinkGatewayFingerprint{}) {
+			t.Fatalf("unresolved UplinkState retained fingerprint: %#v",
+				udnGateway.uplinkFingerprint)
+		}
+		if udnGateway.uplinkStateUID != "" {
+			t.Fatalf("unresolved UplinkState retained UID: %s",
+				udnGateway.uplinkStateUID)
+		}
+		if observedFingerprint != uplinkGatewayFingerprintFromState(state) {
+			t.Fatal("unresolved UplinkState did not produce a status fingerprint")
+		}
+	})
+
+	t.Run("unconfiguration failure retains cleanup ownership", func(t *testing.T) {
+		state := resolvedGatewayUplinkState("uplink1", "node-a")
+		state.Status.Conditions[0].Status = metav1.ConditionFalse
+		udnGateway, netlinkOps, _ := newUplinkGatewayReconcileHarness(t, state)
+		current := uplinkGatewayFingerprint{bridgeName: "old-bridge"}
+		udnGateway.uplinkGatewayCleanupRequired = true
+		udnGateway.uplinkStateUID = "old-uid"
+		udnGateway.uplinkFingerprint = current
+		withdrawErr := errors.New("failed to remove old programming")
+		netlinkOps.On("LinkByName", util.GetNetworkVRFName(udnGateway.NetInfo)).
+			Return(nil, withdrawErr).Once()
+		netlinkOps.On("IsLinkNotFoundError", withdrawErr).Return(false).Once()
+
+		_, _, err := udnGateway.reconcileUplinkConfiguration()
+		if err == nil || !strings.Contains(err.Error(), withdrawErr.Error()) ||
+			uplinkGatewayFailureReason(err) !=
+				uplinkv1alpha1.UplinkStateReasonGatewayProgrammingFailed {
+			t.Fatalf("unexpected unconfiguration failure: %v", err)
+		}
+		if !udnGateway.uplinkGatewayCleanupRequired {
+			t.Fatal("failed withdrawal released ownership of old programming")
+		}
+		// The handled identity is kept for status reporting; the partial
+		// marker keeps the next reconcile from matching it.
+		if !udnGateway.uplinkGatewayPartial {
+			t.Fatal("failed withdrawal did not mark the programming partial")
+		}
+		if udnGateway.uplinkFingerprint != current {
+			t.Fatalf("failed withdrawal changed the handled fingerprint to %#v", udnGateway.uplinkFingerprint)
+		}
+		if udnGateway.uplinkStateUID != "old-uid" {
+			t.Fatal("failed withdrawal released the old UplinkState identity")
+		}
+	})
+
+	t.Run("partial programming is rebuilt even when its fingerprint matches", func(t *testing.T) {
+		state := resolvedGatewayUplinkState("uplink1", "node-a")
+		udnGateway, netlinkOps, nodeLister := newUplinkGatewayReconcileHarness(t, state)
+		udnGateway.uplinkGatewayCleanupRequired = true
+		udnGateway.uplinkGatewayPartial = true
+		udnGateway.uplinkStateUID = state.UID
+		udnGateway.uplinkFingerprint = uplinkGatewayFingerprintFromState(state)
+		expectMissingGatewayVRF(netlinkOps, udnGateway)
+		addErr := errors.New("management port lookup failed")
+		nodeLister.On("Get", "node-a").Return(uplinkGatewayHarnessNode(true), nil).Once()
+		nodeLister.On("Get", "node-a").Return(nil, addErr).Once()
+
+		_, _, err := udnGateway.reconcileUplinkConfiguration()
+		if err == nil || !strings.Contains(err.Error(), addErr.Error()) {
+			t.Fatalf("partial programming was not rebuilt: %v", err)
+		}
+	})
+
+	t.Run("cleanup failure is reported against the handled UplinkState", func(t *testing.T) {
+		state := resolvedGatewayUplinkState("uplink1", "node-a")
+		state.UID = "handled-uid"
+		udnGateway, netlinkOps, _ := newUplinkGatewayReconcileHarness(t, state)
+		udnGateway.uplinkGatewayCleanupRequired = true
+		udnGateway.uplinkStateUID = state.UID
+		udnGateway.uplinkFingerprint = uplinkGatewayFingerprintFromState(state)
+		cleanupErr := errors.New("failed to remove old programming")
+		netlinkOps.On("LinkByName", util.GetNetworkVRFName(udnGateway.NetInfo)).
+			Return(nil, cleanupErr).Once()
+		netlinkOps.On("IsLinkNotFoundError", cleanupErr).Return(false).Once()
+
+		if err := udnGateway.Cleanup(); err == nil || !strings.Contains(err.Error(), cleanupErr.Error()) {
+			t.Fatalf("unexpected cleanup result: %v", err)
+		}
+
+		statusController := udnGateway.uplinkStateGatewayStatusController
+		statusController.mutex.Lock()
+		defer statusController.mutex.Unlock()
+		uplinkState := statusController.uplinks["uplink1"]
+		if uplinkState == nil || uplinkState.networks[udnGateway.GetNetworkName()] == nil {
+			t.Fatal("cleanup failure was not reported")
+		}
+		if phase := uplinkState.networks[udnGateway.GetNetworkName()].phase; phase != uplinkGatewayNetworkFailed {
+			t.Fatalf("cleanup failure reported phase %q", phase)
+		}
+	})
+
+	t.Run("changed default gateways update routes without replacing the gateway", func(t *testing.T) {
+		state := resolvedGatewayUplinkState("uplink1", "node-a")
+		state.UID = "new-uid"
+		udnGateway, _, _ := newUplinkGatewayReconcileHarness(t, state)
+		current := uplinkGatewayFingerprintFromState(state)
+		current.defaultGateways = "192.0.2.254"
+		udnGateway.uplinkGatewayCleanupRequired = true
+		udnGateway.uplinkStateUID = "old-uid"
+		udnGateway.uplinkFingerprint = current
+
+		// No netlink expectation is set: any teardown or setup call fails.
+		if _, _, err := udnGateway.reconcileUplinkConfiguration(); err != nil {
+			t.Fatalf("changed default gateways failed: %v", err)
+		}
+		if !udnGateway.uplinkGatewayCleanupRequired {
+			t.Fatal("changed default gateways released gateway programming")
+		}
+		if udnGateway.uplinkFingerprint != uplinkGatewayFingerprintFromState(state) {
+			t.Fatalf("changed default gateways left fingerprint %#v", udnGateway.uplinkFingerprint)
+		}
+		if udnGateway.uplinkStateUID != state.UID {
+			t.Fatal("changed default gateways did not adopt the handled UplinkState identity")
+		}
+		var nextHops []string
+		for _, nextHop := range udnGateway.nextHops {
+			nextHops = append(nextHops, nextHop.String())
+		}
+		var published []string
+		for _, gateway := range state.Status.DefaultGateways {
+			published = append(published, string(gateway))
+		}
+		if strings.Join(nextHops, ",") != strings.Join(published, ",") {
+			t.Fatalf("next hops %v do not follow the published gateways %v", nextHops, published)
+		}
+	})
+
+	t.Run("failed in-place default gateway update marks the programming partial", func(t *testing.T) {
+		// Only the host modes manage the default routes of the network VRF.
+		config.OvnKubeNode.Mode = types.NodeModeFull
+		t.Cleanup(func() { config.OvnKubeNode.Mode = types.NodeModeDPU })
+		state := resolvedGatewayUplinkState("uplink1", "node-a")
+		state.UID = "new-uid"
+		udnGateway, netlinkOps, _ := newUplinkGatewayReconcileHarness(t, state)
+		current := uplinkGatewayFingerprintFromState(state)
+		current.defaultGateways = "192.0.2.254"
+		udnGateway.uplinkGatewayCleanupRequired = true
+		udnGateway.uplinkStateUID = "old-uid"
+		udnGateway.uplinkFingerprint = current
+		// The IPv4 default is replaced through the VRF manager; the network
+		// has no IPv6 subnet, so no family is left without a gateway.
+		updateErr := errors.New("vrf lookup failed")
+		netlinkOps.On("LinkByName", util.GetNetworkVRFName(udnGateway.NetInfo)).
+			Return(nil, updateErr).Once()
+
+		_, _, err := udnGateway.reconcileUplinkConfiguration()
+		if err == nil || !strings.Contains(err.Error(), updateErr.Error()) ||
+			uplinkGatewayFailureReason(err) !=
+				uplinkv1alpha1.UplinkStateReasonGatewayProgrammingFailed {
+			t.Fatalf("unexpected in-place update failure: %v", err)
+		}
+		if !udnGateway.uplinkGatewayPartial {
+			t.Fatal("failed in-place update did not mark the programming partial")
+		}
+		if udnGateway.uplinkFingerprint != current || udnGateway.uplinkStateUID != "old-uid" {
+			t.Fatalf("failed in-place update changed the handled identity to %s %#v",
+				udnGateway.uplinkStateUID, udnGateway.uplinkFingerprint)
+		}
+	})
+
+	t.Run("unchanged configuration preserves programming", func(t *testing.T) {
+		state := resolvedGatewayUplinkState("uplink1", "node-a")
+		state.UID = "new-uid"
+		udnGateway, _, _ := newUplinkGatewayReconcileHarness(t, state)
+		current := uplinkGatewayFingerprintFromState(state)
+		udnGateway.uplinkGatewayCleanupRequired = true
+		udnGateway.uplinkStateUID = "old-uid"
+		udnGateway.uplinkFingerprint = current
+
+		if _, _, err := udnGateway.reconcileUplinkConfiguration(); err != nil {
+			t.Fatalf("unchanged configuration failed: %v", err)
+		}
+		if !udnGateway.uplinkGatewayCleanupRequired || udnGateway.uplinkFingerprint != current {
+			t.Fatal("unchanged configuration disturbed gateway programming")
+		}
+		if udnGateway.uplinkStateUID != state.UID {
+			t.Fatal("unchanged configuration did not adopt the handled UplinkState identity")
+		}
+	})
+
+	t.Run("advertisement reconciliation reports handled UplinkState identity", func(t *testing.T) {
+		state := resolvedGatewayUplinkState("uplink1", "node-a")
+		state.UID = "new-uid"
+		udnGateway, _, _ := newUplinkGatewayReconcileHarness(t, state)
+		udnGateway.uplinkGatewayCleanupRequired = true
+		udnGateway.uplinkStateUID = "old-uid"
+		udnGateway.uplinkFingerprint = uplinkGatewayFingerprintFromState(state)
+
+		if err := udnGateway.reconcileGateway(udnGateway.GetNetworkName()); err == nil {
+			t.Fatal("expected advertisement reconciliation to fail without bridge configuration")
+		}
+
+		statusController := udnGateway.uplinkStateGatewayStatusController
+		statusController.mutex.Lock()
+		defer statusController.mutex.Unlock()
+		uplinkState := statusController.uplinks["uplink1"]
+		if uplinkState != nil &&
+			uplinkState.networks[udnGateway.GetNetworkName()] != nil {
+			t.Fatal("advertisement reconciliation reported against an unhandled UplinkState")
+		}
+	})
+
+	t.Run("changed configuration unconfigures before replacement", func(t *testing.T) {
+		state := resolvedGatewayUplinkState("uplink1", "node-a")
+		oldState := state.DeepCopy()
+		oldState.Status.IPAddresses = []uplinkv1alpha1.IPAddressCIDR{"192.0.2.9/24"}
+		udnGateway, netlinkOps, nodeLister := newUplinkGatewayReconcileHarness(t, state)
+		udnGateway.uplinkGatewayCleanupRequired = true
+		udnGateway.uplinkStateUID = "old-uid"
+		udnGateway.uplinkFingerprint = uplinkGatewayFingerprintFromState(oldState)
+		expectMissingGatewayVRF(netlinkOps, udnGateway)
+		addErr := errors.New("management port lookup failed")
+		nodeLister.On("Get", "node-a").Return(uplinkGatewayHarnessNode(true), nil).Once()
+		nodeLister.On("Get", "node-a").Return(nil, addErr).Once()
+
+		_, _, err := udnGateway.reconcileUplinkConfiguration()
+		if err == nil || !strings.Contains(err.Error(), addErr.Error()) {
+			t.Fatalf("replacement did not reach gateway programming: %v", err)
+		}
+		if !udnGateway.uplinkGatewayCleanupRequired {
+			t.Fatal("partial replacement was not retained for retry cleanup")
+		}
+		if udnGateway.uplinkFingerprint != (uplinkGatewayFingerprint{}) {
+			t.Fatalf("failed replacement recorded a new fingerprint: %#v",
+				udnGateway.uplinkFingerprint)
+		}
+		if udnGateway.uplinkStateUID != "" {
+			t.Fatalf("failed replacement retained UID: %s",
+				udnGateway.uplinkStateUID)
+		}
+		if err := udnGateway.reconcileGateway(udnGateway.GetNetworkName()); err != nil {
+			t.Fatalf("advertisement reconciliation did not wait for replacement to succeed: %v", err)
+		}
+	})
+
+	t.Run("resolved state starts initial programming", func(t *testing.T) {
+		state := resolvedGatewayUplinkState("uplink1", "node-a")
+		udnGateway, _, nodeLister := newUplinkGatewayReconcileHarness(t, state)
+		addErr := errors.New("management port lookup failed")
+		nodeLister.On("Get", "node-a").Return(uplinkGatewayHarnessNode(true), nil).Once()
+		nodeLister.On("Get", "node-a").Return(nil, addErr).Once()
+
+		_, observedFingerprint, err :=
+			udnGateway.reconcileUplinkConfiguration()
+		if err == nil || !strings.Contains(err.Error(), addErr.Error()) {
+			t.Fatalf("initial reconciliation did not reach gateway programming: %v", err)
+		}
+		if !udnGateway.uplinkGatewayCleanupRequired {
+			t.Fatal("partial initial programming was not retained for retry cleanup")
+		}
+		if udnGateway.uplinkFingerprint != (uplinkGatewayFingerprint{}) {
+			t.Fatalf("failed programming stored fingerprint: %#v",
+				udnGateway.uplinkFingerprint)
+		}
+		if observedFingerprint != uplinkGatewayFingerprintFromState(state) {
+			t.Fatal("failed programming did not produce a status fingerprint")
+		}
+		if err := udnGateway.reconcileGateway(udnGateway.GetNetworkName()); err != nil {
+			t.Fatalf("advertisement reconciliation did not wait for initial programming to succeed: %v", err)
+		}
+	})
+
+	t.Run("subnet allocated after gateway construction is observed on retry", func(t *testing.T) {
+		state := resolvedGatewayUplinkState("uplink1", "node-a")
+		udnGateway, netlinkOps, nodeLister := newUplinkGatewayReconcileHarness(t, state)
+		nodeLister.On("Get", "node-a").Return(uplinkGatewayHarnessNode(false), nil).Once()
+
+		_, _, err := udnGateway.reconcileUplinkConfiguration()
+		if err == nil || !strings.Contains(err.Error(), "cannot determine subnets") {
+			t.Fatalf("programming did not wait for the subnet allocation: %v", err)
+		}
+
+		// The retry cleans up the failed attempt, then reads the node again.
+		expectMissingGatewayVRF(netlinkOps, udnGateway)
+		addErr := errors.New("management port lookup failed")
+		nodeLister.On("Get", "node-a").Return(uplinkGatewayHarnessNode(true), nil).Once()
+		nodeLister.On("Get", "node-a").Return(nil, addErr).Once()
+
+		_, _, err = udnGateway.reconcileUplinkConfiguration()
+		if err == nil || !strings.Contains(err.Error(), addErr.Error()) {
+			t.Fatalf("retry did not get past the subnet lookup: %v", err)
+		}
+	})
+}
+
+func TestNewUserDefinedNetworkGatewayRequiresDependencies(t *testing.T) {
+	if err := config.PrepareTestConfig(); err != nil {
+		t.Fatalf("failed to prepare test config: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = config.PrepareTestConfig()
+	})
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+	config.OVNKubernetesFeature.EnableUplink = true
+	config.Gateway.Mode = config.GatewayModeShared
+
+	nad := generateUplinkNAD("red", "rednad", "greenamespace",
+		types.Layer3Topology, "100.128.0.0/16/24", types.NetworkRolePrimary, "uplink1")
+	netInfo, err := util.ParseNADInfo(nad)
+	if err != nil {
+		t.Fatalf("failed to parse NAD: %v", err)
+	}
+
+	_, err = NewUserDefinedNetworkGateway(
+		netInfo, "node-a", nil, nil, nil, nil, nil, nil, nil, nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "node informer has not been provided") {
+		t.Fatalf("expected missing node informer error, got %v", err)
+	}
+
+	_, err = NewUserDefinedNetworkGateway(
+		netInfo, "node-a", emptyNodeInformer(), nil, nil, nil, nil, nil, nil, nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "UplinkState informer has not been provided") {
+		t.Fatalf("expected missing UplinkState informer error, got %v", err)
+	}
+
+	uplinkStateInformer, statusController := newGatewayUplinkDependencies("node-a")
+	t.Cleanup(statusController.Stop)
+	_, err = NewUserDefinedNetworkGateway(
+		netInfo, "node-a", emptyNodeInformer(), nil, nil, nil, nil, nil, uplinkStateInformer, nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "UplinkState gateway status controller has not been provided") {
+		t.Fatalf("expected missing UplinkState gateway status controller error, got %v", err)
+	}
+}
+
 func TestGetDefaultRouteDoesNotFallBackForUplinkWithoutNextHops(t *testing.T) {
 	if err := config.PrepareTestConfig(); err != nil {
 		t.Fatalf("failed to prepare test config: %v", err)
@@ -467,10 +1052,6 @@ func setManagementPortFakeCommands(fexec *ovntest.FakeExec, nodeName string) {
 		"ovs-vsctl --timeout=15 -- --if-exists del-port br-int " + mpPortLegacyName + " -- --may-exist add-port br-int " + mpPortName + " -- set interface " + mpPortName + " mac=\"0a:58:64:80:00:02\" type=internal mtu_request=1400 external-ids:iface-id=" + mpPortLegacyName,
 	})
 	fexec.AddFakeCmd(&ovntest.ExpectedCmd{
-		Cmd:    "sysctl -w net.ipv4.conf.ovn-k8s-mp0.forwarding = 1",
-		Output: "net.ipv4.conf.ovn-k8s-mp0.forwarding = 1",
-	})
-	fexec.AddFakeCmd(&ovntest.ExpectedCmd{
 		Cmd:    "ip route replace table 7 172.16.1.0/24 via 100.128.0.1 dev ovn-k8s-mp0",
 		Output: "0",
 	})
@@ -496,10 +1077,6 @@ func setManagementPortFakeCommands(fexec *ovntest.FakeExec, nodeName string) {
 		Cmd:    "ip -6 rule add fwmark 0x1745ec lookup 7 prio 30",
 		Output: "0",
 	})
-	fexec.AddFakeCmd(&ovntest.ExpectedCmd{
-		Cmd:    "sysctl -w net.ipv4.conf.ovn-k8s-mp0.rp_filter = 2",
-		Output: "net.ipv4.conf.ovn-k8s-mp0.rp_filter = 2",
-	})
 }
 
 func setUpGatewayFakeOVSCommands(fexec *ovntest.FakeExec) {
@@ -516,12 +1093,6 @@ func setUpGatewayFakeOVSCommands(fexec *ovntest.FakeExec) {
 		Cmd:    "ovs-vsctl --timeout=15 --if-exists get interface breth0 mac_in_use",
 		Output: "00:00:00:55:66:99",
 	})
-	if config.IPv4Mode {
-		fexec.AddFakeCmd(&ovntest.ExpectedCmd{
-			Cmd:    "sysctl -w net.ipv4.conf.breth0.forwarding = 1",
-			Output: "net.ipv4.conf.breth0.forwarding = 1",
-		})
-	}
 	// ovn-bridge-mappings get/set are now handled via libovsdb in
 	// bridgeconfig.bridgedGatewayNodeSetup; no fexec entries needed.
 	fexec.AddFakeCmd(&ovntest.ExpectedCmd{
@@ -716,6 +1287,19 @@ func newGatewayUplinkStateAndLister(
 	return state, uplinklisters.NewUplinkStateLister(indexer)
 }
 
+func newGatewayUplinkDependencies(
+	nodeName string,
+) (uplinkinformers.UplinkStateInformer, *UplinkStateGatewayStatusController) {
+	uplinkClient := uplinkfake.NewSimpleClientset()
+	informerFactory := uplinkinformerfactory.NewSharedInformerFactory(uplinkClient, 0)
+	uplinkStateInformer := informerFactory.K8s().V1alpha1().UplinkStates()
+	return uplinkStateInformer, NewUplinkStateGatewayStatusController(
+		nodeName,
+		uplinkClient,
+		uplinkStateInformer,
+	)
+}
+
 func noOverlayLayer3NetInfo(t *testing.T) util.NetInfo {
 	t.Helper()
 	nad := generateNoOverlayNAD("bluenet", "rednad", "greenamespace",
@@ -728,6 +1312,8 @@ func noOverlayLayer3NetInfo(t *testing.T) util.NetInfo {
 	return netInfo
 }
 
+// TestShouldAddUDNServiceMarkRules checks eligibility for the primary network's
+// default-VRF service path across transports and advertisement targets.
 func TestShouldAddUDNServiceMarkRules(t *testing.T) {
 	if err := config.PrepareTestConfig(); err != nil {
 		t.Fatalf("failed to prepare test config: %v", err)
@@ -767,8 +1353,8 @@ func TestShouldAddUDNServiceMarkRules(t *testing.T) {
 	}
 
 	noOverlayNetInfo := noOverlayLayer3NetInfo(t)
-	if !shouldAddUDNServiceMarkRules(noOverlayNetInfo, nodeName) {
-		t.Fatalf("expected service mark rules for no-overlay network without explicit advertised VRF")
+	if shouldAddUDNServiceMarkRules(noOverlayNetInfo, nodeName) {
+		t.Fatalf("expected no service mark rules for no-overlay network without explicit default VRF")
 	}
 
 	noOverlayDefaultVRFNetInfo := util.NewMutableNetInfo(noOverlayNetInfo)
@@ -932,26 +1518,25 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 		Expect(err).NotTo(HaveOccurred())
 		mgtPortMAC = util.IPAddrToHWAddr(util.GetNodeManagementIfAddr(ipNet).IP).String()
 		getCreationFakeCommands(fexec, mgtPort, mgtPortMAC, netName, nodeName, netInfo.MTU())
-		getRPFilterLooseModeFakeCommands(fexec)
 		nodeLister.On("Get", mock.AnythingOfType("string")).Return(node, nil)
 		factoryMock.On("GetNodeForWindows", "worker1").Return(node, nil)
 
 		err = testNS.Do(func(ns.NetNS) error {
 			defer GinkgoRecover()
 			ofm := getDummyOpenflowManager()
-			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node, factoryMock.NodeCoreInformer().Lister(),
+			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node.Name, factoryMock.NodeCoreInformer(),
 				&kubeMock, vrf, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
 			Expect(err).NotTo(HaveOccurred())
 			localSubnets, err := udnGateway.getLocalSubnets()
-			Expect(err).NotTo(HaveOccurred())
-			udnGateway.mgmtPortController, err = managementport.NewUDNManagementPortController(udnGateway.nodeLister, udnGateway.node.Name, localSubnets, udnGateway.NetInfo)
+			Expect(err).NotTo(HaveOccurred(), "failed to get local subnets for the UDN gateway")
+			udnGateway.mgmtPortController, err = managementport.NewUDNManagementPortController(udnGateway.nodeInformer, udnGateway.nodeName, localSubnets, udnGateway.NetInfo)
 			Expect(err).NotTo(HaveOccurred())
 			err = udnGateway.mgmtPortController.Create()
 			Expect(err).NotTo(HaveOccurred())
 			mpLink, err := util.LinkByName(util.GetNetworkScopedK8sMgmtHostIntfName(uint(udnGateway.GetNetworkID())))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mpLink).NotTo(BeNil())
-			Expect(udnGateway.addUDNManagementPortIPs(mpLink)).Should(Succeed())
+			Expect(udnGateway.addUDNManagementPortIPs(mpLink, localSubnets)).Should(Succeed(), "failed to add the management port IPs")
 			exists, err := util.LinkAddrExist(mpLink, ovntest.MustParseIPNet("100.128.0.2/24"))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(exists).To(BeTrue())
@@ -961,6 +1546,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			return nil
 		})
 		Expect(err).NotTo(HaveOccurred())
+		expectMgmtPortSysctls(Default, mgtPort)
 		Expect(fexec.CalledMatchesExpected()).To(BeTrue(), fexec.ErrorDesc)
 	})
 	ovntest.OnSupportedPlatformsIt("should delete management port for a L3 user defined network", func() {
@@ -988,12 +1574,12 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 		err = testNS.Do(func(ns.NetNS) error {
 			defer GinkgoRecover()
 			ofm := getDummyOpenflowManager()
-			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node, factoryMock.NodeCoreInformer().Lister(),
+			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node.Name, factoryMock.NodeCoreInformer(),
 				&kubeMock, vrf, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
 			Expect(err).NotTo(HaveOccurred())
 			localSubnets, err := udnGateway.getLocalSubnets()
-			Expect(err).NotTo(HaveOccurred())
-			udnGateway.mgmtPortController, err = managementport.NewUDNManagementPortController(udnGateway.nodeLister, udnGateway.node.Name, localSubnets, udnGateway.NetInfo)
+			Expect(err).NotTo(HaveOccurred(), "failed to get local subnets for the UDN gateway")
+			udnGateway.mgmtPortController, err = managementport.NewUDNManagementPortController(udnGateway.nodeInformer, udnGateway.nodeName, localSubnets, udnGateway.NetInfo)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(udnGateway.mgmtPortController.Delete()).To(Succeed())
 			return nil
@@ -1022,25 +1608,24 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 		Expect(err).NotTo(HaveOccurred())
 		mgtPortMAC = util.IPAddrToHWAddr(util.GetNodeManagementIfAddr(ipNet).IP).String()
 		getCreationFakeCommands(fexec, mgtPort, mgtPortMAC, netName, nodeName, netInfo.MTU())
-		getRPFilterLooseModeFakeCommands(fexec)
 		nodeLister.On("Get", mock.AnythingOfType("string")).Return(node, nil)
 		factoryMock.On("GetNodeForWindows", "worker1").Return(node, nil)
 		err = testNS.Do(func(ns.NetNS) error {
 			defer GinkgoRecover()
 			ofm := getDummyOpenflowManager()
-			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node, factoryMock.NodeCoreInformer().Lister(),
+			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node.Name, factoryMock.NodeCoreInformer(),
 				&kubeMock, vrf, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
 			Expect(err).NotTo(HaveOccurred())
 			localSubnets, err := udnGateway.getLocalSubnets()
-			Expect(err).NotTo(HaveOccurred())
-			udnGateway.mgmtPortController, err = managementport.NewUDNManagementPortController(udnGateway.nodeLister, udnGateway.node.Name, localSubnets, udnGateway.NetInfo)
+			Expect(err).NotTo(HaveOccurred(), "failed to get local subnets for the UDN gateway")
+			udnGateway.mgmtPortController, err = managementport.NewUDNManagementPortController(udnGateway.nodeInformer, udnGateway.nodeName, localSubnets, udnGateway.NetInfo)
 			Expect(err).NotTo(HaveOccurred())
 			err = udnGateway.mgmtPortController.Create()
 			Expect(err).NotTo(HaveOccurred())
 			mpLink, err := util.LinkByName(util.GetNetworkScopedK8sMgmtHostIntfName(uint(udnGateway.GetNetworkID())))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mpLink).NotTo(BeNil())
-			Expect(udnGateway.addUDNManagementPortIPs(mpLink)).Should(Succeed())
+			Expect(udnGateway.addUDNManagementPortIPs(mpLink, localSubnets)).Should(Succeed(), "failed to add the management port IPs")
 			exists, err := util.LinkAddrExist(mpLink, ovntest.MustParseIPNet("100.128.0.2/16"))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(exists).To(BeTrue())
@@ -1050,6 +1635,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			return nil
 		})
 		Expect(err).NotTo(HaveOccurred())
+		expectMgmtPortSysctls(Default, mgtPort)
 		Expect(fexec.CalledMatchesExpected()).To(BeTrue(), fexec.ErrorDesc)
 	})
 	ovntest.OnSupportedPlatformsIt("should delete management port for a L2 user defined network", func() {
@@ -1077,12 +1663,12 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 		err = testNS.Do(func(ns.NetNS) error {
 			defer GinkgoRecover()
 			ofm := getDummyOpenflowManager()
-			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node, factoryMock.NodeCoreInformer().Lister(),
+			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node.Name, factoryMock.NodeCoreInformer(),
 				&kubeMock, vrf, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
 			Expect(err).NotTo(HaveOccurred())
 			localSubnets, err := udnGateway.getLocalSubnets()
-			Expect(err).NotTo(HaveOccurred())
-			udnGateway.mgmtPortController, err = managementport.NewUDNManagementPortController(udnGateway.nodeLister, udnGateway.node.Name, localSubnets, udnGateway.NetInfo)
+			Expect(err).NotTo(HaveOccurred(), "failed to get local subnets for the UDN gateway")
+			udnGateway.mgmtPortController, err = managementport.NewUDNManagementPortController(udnGateway.nodeInformer, udnGateway.nodeName, localSubnets, udnGateway.NetInfo)
 			Expect(err).NotTo(HaveOccurred())
 			err = udnGateway.mgmtPortController.Delete()
 			Expect(err).NotTo(HaveOccurred())
@@ -1125,7 +1711,6 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 		Expect(err).NotTo(HaveOccurred())
 		mgtPortMAC = util.IPAddrToHWAddr(util.GetNodeManagementIfAddr(ipNet).IP).String()
 		getCreationFakeCommands(fexec, mgtPort, mgtPortMAC, netName, nodeName, netInfo.MTU())
-		getRPFilterLooseModeFakeCommands(fexec)
 		setUpUDNOpenflowManagerFakeOVSCommands(fexec)
 		getDeletionFakeOVSCommands(fexec, mgtPort)
 		nodeLister.On("Get", mock.AnythingOfType("string")).Return(node, nil)
@@ -1169,10 +1754,10 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			}}).Return(nil)
 		nodeAnnotatorMock.On("Set", mock.Anything, mock.Anything).Return(nil)
 		nodeAnnotatorMock.On("Run").Return(nil)
-		kubeMock.On("SetAnnotationsOnNode", node.Name, map[string]interface{}{
+		kubeMock.On("SetAnnotationsOnNode", mock.Anything, node.Name, map[string]interface{}{
 			"k8s.ovn.org/node-masquerade-subnet": "{\"ipv4\":\"169.254.0.0/17\",\"ipv6\":\"fd69::/112\"}",
 		}).Return(nil)
-		kubeMock.On("SetAnnotationsOnNode", node.Name, map[string]interface{}{
+		kubeMock.On("SetAnnotationsOnNode", mock.Anything, node.Name, map[string]interface{}{
 			"k8s.ovn.org/host-cidrs":          "[\"192.168.1.10/24\",\"fc00:f853:ccd:e793::3/64\"]",
 			"k8s.ovn.org/l3-gateway-config":   "{\"default\":{\"mode\":\"\"}}",
 			"k8s.ovn.org/node-primary-ifaddr": "{\"ipv4\":\"192.168.1.10/24\",\"ipv6\":\"fc00:f853:ccd:e793::3/64\"}",
@@ -1240,7 +1825,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			Expect(err).NotTo(HaveOccurred())
 			localGw.openflowManager.syncFlows()
 
-			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node, wf.NodeCoreInformer().Lister(),
+			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node.Name, wf.NodeCoreInformer(),
 				&kubeMock, vrf, ipRulesManager, localGw, nil, nil, nil)
 			Expect(err).NotTo(HaveOccurred())
 			flowMap := udnGateway.gateway.openflowManager.defaultBridge.flowCache
@@ -1262,7 +1847,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			Expect(udnGateway.openflowManager.defaultBridge.GetNetConfigLen()).To(Equal(1)) // only default network
 
 			addOVSPatchPortInterface(ovsClient, "breth0", "patch-breth0_bluenet_worker1-to-br-int", 15)
-			Expect(udnGateway.AddNetwork()).To(Succeed())
+			Expect(udnGateway.Start()).To(Succeed())
 
 			flowMap = udnGateway.gateway.openflowManager.defaultBridge.flowCache
 			udnDefaultFlows := 22
@@ -1299,7 +1884,8 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			removeOVSPatchPortInterface(ovsClient, "breth0", "patch-breth0_bluenet_worker1-to-br-int")
 			openflowManagerCheckPorts(udnGateway.openflowManager)
 
-			Expect(udnGateway.DelNetwork()).To(Succeed())
+			udnGateway.Stop()
+			Expect(udnGateway.Cleanup()).To(Succeed())
 			flowMap = udnGateway.gateway.openflowManager.defaultBridge.flowCache
 			Expect(flowMap["DEFAULT"]).To(HaveLen(baseFlowCount))
 			Expect(udnGateway.openflowManager.defaultBridge.GetNetConfigLen()).To(Equal(1)) // default network only
@@ -1324,6 +1910,9 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			return nil
 		})
 		Expect(err).NotTo(HaveOccurred())
+		expectMgmtPortSysctls(Default, types.K8sMgmtIntfName)
+		expectForwardingSysctls(Default, "breth0")
+		expectMgmtPortSysctls(Default, mgtPort)
 		Expect(fexec.CalledMatchesExpected()).To(BeTrue(), fexec.ErrorDesc)
 	})
 	ovntest.OnSupportedPlatformsIt("should handle gateway delete idempotently for a L3 user defined network", func() {
@@ -1401,10 +1990,10 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			}}).Return(nil)
 		nodeAnnotatorMock.On("Set", mock.Anything, mock.Anything).Return(nil)
 		nodeAnnotatorMock.On("Run").Return(nil)
-		kubeMock.On("SetAnnotationsOnNode", node.Name, map[string]interface{}{
+		kubeMock.On("SetAnnotationsOnNode", mock.Anything, node.Name, map[string]interface{}{
 			"k8s.ovn.org/node-masquerade-subnet": "{\"ipv4\":\"169.254.0.0/17\",\"ipv6\":\"fd69::/112\"}",
 		}).Return(nil)
-		kubeMock.On("SetAnnotationsOnNode", node.Name, map[string]interface{}{
+		kubeMock.On("SetAnnotationsOnNode", mock.Anything, node.Name, map[string]interface{}{
 			"k8s.ovn.org/host-cidrs":          "[\"192.168.1.10/24\",\"fc00:f853:ccd:e793::3/64\"]",
 			"k8s.ovn.org/l3-gateway-config":   "{\"default\":{\"mode\":\"\"}}",
 			"k8s.ovn.org/node-primary-ifaddr": "{\"ipv4\":\"192.168.1.10/24\",\"ipv6\":\"fc00:f853:ccd:e793::3/64\"}",
@@ -1473,12 +2062,12 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			localGw.openflowManager.syncFlows()
 
 			By("injecting error into ipRulesManager to ensure everything else still cleans up")
-			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node, wf.NodeCoreInformer().Lister(),
+			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node.Name, wf.NodeCoreInformer(),
 				&kubeMock, vrf, &iprulemanager.FakeControllerWithError{}, localGw, nil, nil, nil)
 			Expect(err).NotTo(HaveOccurred())
 			localSubnets, err := udnGateway.getLocalSubnets()
-			Expect(err).NotTo(HaveOccurred())
-			udnGateway.mgmtPortController, err = managementport.NewUDNManagementPortController(udnGateway.nodeLister, udnGateway.node.Name, localSubnets, udnGateway.NetInfo)
+			Expect(err).NotTo(HaveOccurred(), "failed to get local subnets for the UDN gateway")
+			udnGateway.mgmtPortController, err = managementport.NewUDNManagementPortController(udnGateway.nodeInformer, udnGateway.nodeName, localSubnets, udnGateway.NetInfo)
 			Expect(err).NotTo(HaveOccurred())
 			flowMap := udnGateway.gateway.openflowManager.defaultBridge.flowCache
 			baseFlowCount := 52
@@ -1498,7 +2087,8 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			Expect(udnFlows).To(Equal(0))
 			Expect(udnGateway.openflowManager.defaultBridge.GetNetConfigLen()).To(Equal(1)) // only default network
 			By("Deleting the gateway network with injected error")
-			err = udnGateway.DelNetwork()
+			udnGateway.Stop()
+			err = udnGateway.Cleanup()
 			Expect(err).To(MatchError(ContainSubstring("fake delete metadata error")))
 			By("Ensuring everything else was still cleaned up correctly")
 			flowMap = udnGateway.gateway.openflowManager.defaultBridge.flowCache
@@ -1520,6 +2110,8 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			return nil
 		})
 		Expect(err).NotTo(HaveOccurred())
+		expectMgmtPortSysctls(Default, types.K8sMgmtIntfName)
+		expectForwardingSysctls(Default, "breth0")
 		Expect(fexec.CalledMatchesExpected()).To(BeTrue(), fexec.ErrorDesc)
 	})
 	ovntest.OnSupportedPlatformsIt("should create and delete correct openflows on breth0 for a L2 user defined network", func() {
@@ -1555,7 +2147,6 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 		setUpGatewayFakeOVSCommands(fexec)
 		deleteStaleManagementPortFakeCommands(fexec, mgtPort)
 		getCreationFakeCommands(fexec, mgtPort, mgtPortMAC, netName, nodeName, netInfo.MTU())
-		getRPFilterLooseModeFakeCommands(fexec)
 		setUpUDNOpenflowManagerFakeOVSCommands(fexec)
 		getDeletionFakeOVSCommands(fexec, mgtPort)
 		nodeLister.On("Get", mock.AnythingOfType("string")).Return(node, nil)
@@ -1601,7 +2192,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			}}).Return(nil)
 		nodeAnnotatorMock.On("Set", mock.Anything, mock.Anything).Return(nil)
 		nodeAnnotatorMock.On("Run").Return(nil)
-		kubeMock.On("SetAnnotationsOnNode", node.Name, map[string]interface{}{
+		kubeMock.On("SetAnnotationsOnNode", mock.Anything, node.Name, map[string]interface{}{
 			"k8s.ovn.org/node-masquerade-subnet": "{\"ipv4\":\"169.254.0.0/17\",\"ipv6\":\"fd69::/112\"}",
 		}).Return(nil)
 
@@ -1666,7 +2257,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			Expect(err).NotTo(HaveOccurred())
 			localGw.openflowManager.syncFlows()
 
-			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node, wf.NodeCoreInformer().Lister(),
+			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node.Name, wf.NodeCoreInformer(),
 				&kubeMock, vrf, ipRulesManager, localGw, nil, nil, nil)
 			Expect(err).NotTo(HaveOccurred())
 			flowMap := udnGateway.gateway.openflowManager.defaultBridge.flowCache
@@ -1687,7 +2278,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			Expect(udnGateway.openflowManager.defaultBridge.GetNetConfigLen()).To(Equal(1)) // only default network
 
 			addOVSPatchPortInterface(ovsClient, "breth0", "patch-breth0_bluenet_worker1-to-br-int", 15)
-			Expect(udnGateway.AddNetwork()).To(Succeed())
+			Expect(udnGateway.Start()).To(Succeed())
 
 			flowMap = udnGateway.gateway.openflowManager.defaultBridge.flowCache
 			udnDefaultFlows := 22
@@ -1724,7 +2315,8 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			removeOVSPatchPortInterface(ovsClient, "breth0", "patch-breth0_bluenet_worker1-to-br-int")
 			openflowManagerCheckPorts(udnGateway.openflowManager)
 
-			Expect(udnGateway.DelNetwork()).To(Succeed())
+			udnGateway.Stop()
+			Expect(udnGateway.Cleanup()).To(Succeed())
 			flowMap = udnGateway.gateway.openflowManager.defaultBridge.flowCache
 			Expect(flowMap["DEFAULT"]).To(HaveLen(baseFlowCount))
 			Expect(udnGateway.openflowManager.defaultBridge.GetNetConfigLen()).To(Equal(1)) // default network only
@@ -1749,6 +2341,9 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			return nil
 		})
 		Expect(err).NotTo(HaveOccurred())
+		expectMgmtPortSysctls(Default, types.K8sMgmtIntfName)
+		expectForwardingSysctls(Default, "breth0")
+		expectMgmtPortSysctls(Default, mgtPort)
 		Expect(fexec.CalledMatchesExpected()).To(BeTrue(), fexec.ErrorDesc)
 	})
 	// TODO: There is opportunity to fold some of these tests into describetables to cut down code duplication and test plumbing
@@ -1790,7 +2385,6 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 		Expect(err).NotTo(HaveOccurred())
 		mgtPortMAC = util.IPAddrToHWAddr(util.GetNodeManagementIfAddr(ipNet).IP).String()
 		getCreationFakeCommands(fexec, mgtPort, mgtPortMAC, netName, nodeName, mutableNetInfo.MTU())
-		getRPFilterLooseModeFakeCommands(fexec)
 		setUpUDNOpenflowManagerFakeOVSCommands(fexec)
 		getDeletionFakeOVSCommands(fexec, mgtPort)
 		nodeLister.On("Get", mock.AnythingOfType("string")).Return(node, nil)
@@ -1805,6 +2399,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			UplinkClient:              uplinkfake.NewSimpleClientset(),
 			UserDefinedNetworkClient:  udnfakeclient.NewSimpleClientset(),
 			RouteAdvertisementsClient: rafakeclient.NewSimpleClientset(),
+			FRRClient:                 frrfake.NewSimpleClientset(),
 		}
 
 		stop := make(chan struct{})
@@ -1835,10 +2430,10 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			}}).Return(nil)
 		nodeAnnotatorMock.On("Set", mock.Anything, mock.Anything).Return(nil)
 		nodeAnnotatorMock.On("Run").Return(nil)
-		kubeMock.On("SetAnnotationsOnNode", node.Name, map[string]interface{}{
+		kubeMock.On("SetAnnotationsOnNode", mock.Anything, node.Name, map[string]interface{}{
 			"k8s.ovn.org/node-masquerade-subnet": "{\"ipv4\":\"169.254.0.0/17\",\"ipv6\":\"fd69::/112\"}",
 		}).Return(nil)
-		kubeMock.On("SetAnnotationsOnNode", node.Name, map[string]interface{}{
+		kubeMock.On("SetAnnotationsOnNode", mock.Anything, node.Name, map[string]interface{}{
 			"k8s.ovn.org/host-cidrs":          "[\"192.168.1.10/24\",\"fc00:f853:ccd:e793::3/64\"]",
 			"k8s.ovn.org/l3-gateway-config":   "{\"default\":{\"mode\":\"\"}}",
 			"k8s.ovn.org/node-primary-ifaddr": "{\"ipv4\":\"192.168.1.10/24\",\"ipv6\":\"fc00:f853:ccd:e793::3/64\"}",
@@ -1906,7 +2501,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			Expect(err).NotTo(HaveOccurred())
 			localGw.openflowManager.syncFlows()
 
-			udnGateway, err := NewUserDefinedNetworkGateway(mutableNetInfo, node, wf.NodeCoreInformer().Lister(),
+			udnGateway, err := NewUserDefinedNetworkGateway(mutableNetInfo, node.Name, wf.NodeCoreInformer(),
 				&kubeMock, vrf, ipRulesManager, localGw, nil, nil, nil)
 			Expect(err).NotTo(HaveOccurred())
 			flowMap := udnGateway.gateway.openflowManager.defaultBridge.flowCache
@@ -1928,7 +2523,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			Expect(udnGateway.openflowManager.defaultBridge.GetNetConfigLen()).To(Equal(1)) // only default network
 
 			addOVSPatchPortInterface(ovsClient, "breth0", "patch-breth0_bluenet_worker1-to-br-int", 15)
-			Expect(udnGateway.AddNetwork()).To(Succeed())
+			Expect(udnGateway.Start()).To(Succeed())
 
 			flowMap = udnGateway.gateway.openflowManager.defaultBridge.flowCache
 			udnDefaultFlows := 22
@@ -1969,7 +2564,8 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			removeOVSPatchPortInterface(ovsClient, "breth0", "patch-breth0_bluenet_worker1-to-br-int")
 			openflowManagerCheckPorts(udnGateway.openflowManager)
 
-			Expect(udnGateway.DelNetwork()).To(Succeed())
+			udnGateway.Stop()
+			Expect(udnGateway.Cleanup()).To(Succeed())
 			flowMap = udnGateway.gateway.openflowManager.defaultBridge.flowCache
 			Expect(flowMap["DEFAULT"]).To(HaveLen(baseFlowCount))
 			Expect(udnGateway.openflowManager.defaultBridge.GetNetConfigLen()).To(Equal(1)) // default network only
@@ -1994,6 +2590,9 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			return nil
 		})
 		Expect(err).NotTo(HaveOccurred())
+		expectMgmtPortSysctls(Default, types.K8sMgmtIntfName)
+		expectForwardingSysctls(Default, "breth0")
+		expectMgmtPortSysctls(Default, mgtPort)
 		Expect(fexec.CalledMatchesExpected()).To(BeTrue(), fexec.ErrorDesc)
 	})
 	ovntest.OnSupportedPlatformsIt("should compute correct masquerade reply traffic routes for a user defined network", func() {
@@ -2016,7 +2615,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 		err = testNS.Do(func(ns.NetNS) error {
 			defer GinkgoRecover()
 			ofm := getDummyOpenflowManager()
-			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node, nil, nil, vrf, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
+			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node.Name, nodeInformerWithNode(Default, node), nil, vrf, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
 			Expect(err).NotTo(HaveOccurred())
 			mplink, err := netlink.LinkByName(mgtPort)
 			Expect(err).NotTo(HaveOccurred())
@@ -2025,7 +2624,9 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			vrfTableId := util.CalculateRouteTableID(mplink.Attrs().Index)
 			udnGateway.vrfTableId = vrfTableId
 
-			routes, err := udnGateway.computeRoutesForUDN(mplink)
+			localSubnets, err := udnGateway.getLocalSubnets()
+			Expect(err).NotTo(HaveOccurred(), "failed to get local subnets for the UDN gateway")
+			routes, err := udnGateway.computeRoutesForUDN(mplink, localSubnets)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(routes).To(HaveLen(10))
 
@@ -2091,7 +2692,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 		err = testNS.Do(func(ns.NetNS) error {
 			defer GinkgoRecover()
 			ofm := getDummyOpenflowManager()
-			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node, nil, nil, vrf, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
+			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node.Name, nodeInformerWithNode(Default, node), nil, vrf, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
 			Expect(err).NotTo(HaveOccurred())
 			link, err := netlink.LinkByName("breth0")
 			Expect(err).NotTo(HaveOccurred())
@@ -2101,7 +2702,9 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			vrfTableId := util.CalculateRouteTableID(mplink.Attrs().Index)
 			udnGateway.vrfTableId = vrfTableId
 
-			routes, err := udnGateway.computeRoutesForUDN(mplink)
+			localSubnets, err := udnGateway.getLocalSubnets()
+			Expect(err).NotTo(HaveOccurred(), "failed to get local subnets for the UDN gateway")
+			routes, err := udnGateway.computeRoutesForUDN(mplink, localSubnets)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(routes).To(HaveLen(10))
 			Expect(err).NotTo(HaveOccurred())
@@ -2177,7 +2780,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 		err = testNS.Do(func(ns.NetNS) error {
 			defer GinkgoRecover()
 			ofm := getDummyOpenflowManager()
-			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node, nil, nil, vrf, nil,
+			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node.Name, nodeInformerWithNode(Default, node), nil, vrf, nil,
 				&gateway{openflowManager: ofm}, nil, nil, nil)
 			Expect(err).NotTo(HaveOccurred())
 			mplink, err := netlink.LinkByName(mgtPort)
@@ -2185,7 +2788,9 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			vrfTableId := util.CalculateRouteTableID(mplink.Attrs().Index)
 			udnGateway.vrfTableId = vrfTableId
 
-			routes, err := udnGateway.computeRoutesForUDN(mplink)
+			localSubnets, err := udnGateway.getLocalSubnets()
+			Expect(err).NotTo(HaveOccurred(), "failed to get local subnets for the UDN gateway")
+			routes, err := udnGateway.computeRoutesForUDN(mplink, localSubnets)
 			Expect(err).NotTo(HaveOccurred())
 			// Compared to a single-subnet UDN (10 routes) there is one extra
 			// cluster subnet route per IP family, so 12 routes total.
@@ -2261,7 +2866,10 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 		err = testNS.Do(func(ns.NetNS) error {
 			defer GinkgoRecover()
 			ofm := getDummyOpenflowManager()
-			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node, nil, nil, vrf, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
+			uplinkStateInformer, statusController := newGatewayUplinkDependencies(node.Name)
+			DeferCleanup(statusController.Stop)
+			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node.Name, nodeInformerWithNode(Default, node), nil, vrf, nil,
+				&gateway{openflowManager: ofm}, nil, uplinkStateInformer, statusController)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(udnGateway.ensureDPUVRF()).To(Succeed())
 
@@ -2301,7 +2909,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 		err = testNS.Do(func(ns.NetNS) error {
 			defer GinkgoRecover()
 			ofm := getDummyOpenflowManager()
-			udnGateway, err := NewUserDefinedNetworkGateway(mutableNetInfo, node, nil, nil, vrf, nil,
+			udnGateway, err := NewUserDefinedNetworkGateway(mutableNetInfo, node.Name, nodeInformerWithNode(Default, node), nil, vrf, nil,
 				&gateway{openflowManager: ofm, nextHops: ovntest.MustParseIPs(config.Gateway.NextHop)},
 				nil, nil, nil)
 			Expect(err).NotTo(HaveOccurred())
@@ -2312,7 +2920,9 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			vrfTableId := util.CalculateRouteTableID(mplink.Attrs().Index)
 			udnGateway.vrfTableId = vrfTableId
 
-			routes, err := udnGateway.computeRoutesForUDN(mplink)
+			localSubnets, err := udnGateway.getLocalSubnets()
+			Expect(err).NotTo(HaveOccurred(), "failed to get local subnets for the UDN gateway")
+			routes, err := udnGateway.computeRoutesForUDN(mplink, localSubnets)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(routes).To(HaveLen(11))
 			Expect(err).NotTo(HaveOccurred())
@@ -2346,7 +2956,10 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 		err = testNS.Do(func(ns.NetNS) error {
 			defer GinkgoRecover()
 			ofm := getDummyOpenflowManager()
-			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node, nil, nil, vrf, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
+			uplinkStateInformer, statusController := newGatewayUplinkDependencies(node.Name)
+			DeferCleanup(statusController.Stop)
+			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node.Name, nodeInformerWithNode(Default, node), nil, vrf, nil,
+				&gateway{openflowManager: ofm}, nil, uplinkStateInformer, statusController)
 			Expect(err).NotTo(HaveOccurred())
 			mplink, err := netlink.LinkByName(mgtPort)
 			Expect(err).NotTo(HaveOccurred())
@@ -2354,7 +2967,9 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			udnGateway.gwInterfaceIndex = 77
 			udnGateway.nextHops = ovntest.MustParseIPs("192.0.2.1", "2001:db8::1")
 
-			routes, err := udnGateway.computeRoutesForUDN(mplink)
+			localSubnets, err := udnGateway.getLocalSubnets()
+			Expect(err).NotTo(HaveOccurred(), "failed to get local subnets for the UDN gateway")
+			routes, err := udnGateway.computeRoutesForUDN(mplink, localSubnets)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(routes).To(HaveLen(13))
 
@@ -2406,7 +3021,10 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 		err = testNS.Do(func(ns.NetNS) error {
 			defer GinkgoRecover()
 			ofm := getDummyOpenflowManager()
-			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node, nil, nil, vrf, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
+			uplinkStateInformer, statusController := newGatewayUplinkDependencies(node.Name)
+			DeferCleanup(statusController.Stop)
+			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node.Name, nodeInformerWithNode(Default, node), nil, vrf, nil,
+				&gateway{openflowManager: ofm}, nil, uplinkStateInformer, statusController)
 			Expect(err).NotTo(HaveOccurred())
 			mplink, err := netlink.LinkByName(mgtPort)
 			Expect(err).NotTo(HaveOccurred())
@@ -2414,7 +3032,9 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			udnGateway.gwInterfaceIndex = 77
 			udnGateway.nextHops = ovntest.MustParseIPs("192.0.2.1", "2001:db8::1")
 
-			routes, err := udnGateway.computeRoutesForUDN(mplink)
+			localSubnets, err := udnGateway.getLocalSubnets()
+			Expect(err).NotTo(HaveOccurred(), "failed to get local subnets for the UDN gateway")
+			routes, err := udnGateway.computeRoutesForUDN(mplink, localSubnets)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(routes).To(HaveLen(7))
 
@@ -2445,7 +3065,6 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 		config.Gateway.Mode = config.GatewayModeShared
 		config.IPv4Mode = true
 		config.IPv6Mode = true
-		getIPv6KeepAddrOnDownFakeCommand(fexec, "ovsbr1")
 		node := &corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: nodeName,
@@ -2480,9 +3099,12 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			defer GinkgoRecover()
 			ofm := getDummyOpenflowManager()
 			_, uplinkStateLister := newGatewayUplinkStateAndLister("uplink1", node.Name)
-			udnGateway, err := NewUserDefinedNetworkGateway(mutableNetInfo, node, nil, nil, vrf, nil,
-				&gateway{openflowManager: ofm}, nil, uplinkStateLister, nil)
+			uplinkStateInformer, statusController := newGatewayUplinkDependencies(node.Name)
+			DeferCleanup(statusController.Stop)
+			udnGateway, err := NewUserDefinedNetworkGateway(mutableNetInfo, node.Name, nodeInformerWithNode(Default, node), nil, vrf, nil,
+				&gateway{openflowManager: ofm}, nil, uplinkStateInformer, statusController)
 			Expect(err).NotTo(HaveOccurred())
+			udnGateway.uplinkStateLister = uplinkStateLister
 			uplinkLink := ovntest.AddLink("ovsbr1")
 			udnGateway.gwInterfaceName = uplinkLink.Attrs().Name
 			mplink, err := netlink.LinkByName(mgtPort)
@@ -2508,6 +3130,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			return nil
 		})
 		Expect(err).NotTo(HaveOccurred())
+		expectSysctl(Default, "ipv6/conf/ovsbr1/keep_addr_on_down", "1")
 		Expect(fexec.CalledMatchesExpected()).To(BeTrue(), fexec.ErrorDesc)
 	})
 
@@ -2534,14 +3157,16 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 		err = testNS.Do(func(ns.NetNS) error {
 			defer GinkgoRecover()
 			ofm := getDummyOpenflowManager()
-			udnGateway, err := NewUserDefinedNetworkGateway(mutableNetInfo, node, nil, nil, vrf, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
+			udnGateway, err := NewUserDefinedNetworkGateway(mutableNetInfo, node.Name, nodeInformerWithNode(Default, node), nil, vrf, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
 			Expect(err).NotTo(HaveOccurred())
 			mplink, err := netlink.LinkByName(mgtPort)
 			Expect(err).NotTo(HaveOccurred())
 			vrfTableId := util.CalculateRouteTableID(mplink.Attrs().Index)
 			udnGateway.vrfTableId = vrfTableId
 
-			routes, err := udnGateway.computeRoutesForUDN(mplink)
+			localSubnets, err := udnGateway.getLocalSubnets()
+			Expect(err).NotTo(HaveOccurred(), "failed to get local subnets for the UDN gateway")
+			routes, err := udnGateway.computeRoutesForUDN(mplink, localSubnets)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(routes).To(HaveLen(10))
 			Expect(err).NotTo(HaveOccurred())
@@ -2554,7 +3179,6 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 	})
 
 	ovntest.OnSupportedPlatformsIt("should set rp filter to loose mode for management port interface", func() {
-		getRPFilterLooseModeFakeCommands(fexec)
 		err := testNS.Do(func(ns.NetNS) error {
 			defer GinkgoRecover()
 			err := util.SetRPFilterLooseModeForInterface(mgtPort)
@@ -2562,6 +3186,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 			return nil
 		})
 		Expect(err).NotTo(HaveOccurred())
+		expectSysctl(Default, "ipv4/conf/"+mgtPort+"/rp_filter", "2")
 		Expect(fexec.CalledMatchesExpected()).To(BeTrue(), fexec.ErrorDesc)
 	})
 
@@ -2627,22 +3252,16 @@ func TestNoOverlayLocalGatewayUDNGatewayRoutesUseLocalSubnet(t *testing.T) {
 	g := NewWithT(t)
 
 	udnGateway := &UserDefinedNetworkGateway{
-		NetInfo: noOverlayLayer3NetInfo(t),
-		node: &corev1.Node{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "worker1",
-				Annotations: map[string]string{
-					"k8s.ovn.org/node-subnets": `{"bluenet":["100.128.0.0/24", "ae70::/64"]}`,
-				},
-			},
-		},
+		NetInfo:          noOverlayLayer3NetInfo(t),
 		gateway:          &gateway{},
 		vrfTableId:       1007,
 		gwInterfaceIndex: 11,
 	}
+	localSubnets := ovntest.MustParseIPNets("100.128.0.0/24", "ae70::/64")
+
 	mpLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "ovn-k8s-mp3", Index: 23}}
 
-	routes, err := udnGateway.computeRoutesForUDN(mpLink)
+	routes, err := udnGateway.computeRoutesForUDN(mpLink, localSubnets)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(routes).To(HaveLen(12))
 	// routes[0]: IPv4 service CIDR route.
@@ -2681,7 +3300,7 @@ func TestNoOverlayLocalGatewayUDNGatewayRoutesUseLocalSubnet(t *testing.T) {
 	g.Expect(routes[9].Flags).To(Equal(0))
 
 	config.Gateway.Mode = config.GatewayModeShared
-	routes, err = udnGateway.computeRoutesForUDN(mpLink)
+	routes, err = udnGateway.computeRoutesForUDN(mpLink, localSubnets)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(routes).To(HaveLen(10))
 	// routes[4]: IPv4 ETP/local service masquerade IP route.
@@ -2703,23 +3322,17 @@ func TestAdvertisedNoOverlayLocalGatewayRoutesDoNotUseConnectedSubnetPrefix(t *t
 	g := NewWithT(t)
 
 	udnGateway := &UserDefinedNetworkGateway{
-		NetInfo: noOverlayLayer3NetInfo(t),
-		node: &corev1.Node{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "worker1",
-				Annotations: map[string]string{
-					"k8s.ovn.org/node-subnets": `{"bluenet":["100.128.0.0/24", "ae70::/64"]}`,
-				},
-			},
-		},
+		NetInfo:             noOverlayLayer3NetInfo(t),
 		gateway:             &gateway{},
 		vrfTableId:          1007,
 		gwInterfaceIndex:    11,
 		isNetworkAdvertised: true,
 	}
 
+	localSubnets := ovntest.MustParseIPNets("100.128.0.0/24", "ae70::/64")
+
 	mpLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "ovn-k8s-mp3", Index: 23}}
-	routes, err := udnGateway.computeRoutesForUDN(mpLink)
+	routes, err := udnGateway.computeRoutesForUDN(mpLink, localSubnets)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(routes).To(HaveLen(12))
 	g.Expect(*routes[4].Dst).To(Equal(*ovntest.MustParseIPNet("100.128.0.1/32")))
@@ -2895,7 +3508,7 @@ func TestConstructUDNVRFIPRules(t *testing.T) {
 				},
 			})
 			g.Expect(err).NotTo(HaveOccurred())
-			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node, nil, nil, nil, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
+			udnGateway, err := NewUserDefinedNetworkGateway(netInfo, node.Name, emptyNodeInformer(), nil, nil, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
 			g.Expect(err).NotTo(HaveOccurred())
 			// delete dummy gateway interface after creating UDN gateway(Need to run this test as root)
 			err = netlink.LinkDel(&netlink.Dummy{
@@ -3079,7 +3692,7 @@ func TestConstructUDNVRFIPRulesPodNetworkAdvertisedToDefaultVRF(t *testing.T) {
 				},
 			})
 			g.Expect(err).NotTo(HaveOccurred())
-			udnGateway, err := NewUserDefinedNetworkGateway(mutableNetInfo, node, nil, nil, nil, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
+			udnGateway, err := NewUserDefinedNetworkGateway(mutableNetInfo, node.Name, emptyNodeInformer(), nil, nil, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
 			g.Expect(err).NotTo(HaveOccurred())
 			// delete dummy gateway interface after creating UDN gateway(Need to run this test as root)
 			err = netlink.LinkDel(&netlink.Dummy{
@@ -3271,7 +3884,7 @@ func TestConstructUDNVRFIPRulesPodNetworkAdvertisedToNonDefaultVRF(t *testing.T)
 				},
 			})
 			g.Expect(err).NotTo(HaveOccurred())
-			udnGateway, err := NewUserDefinedNetworkGateway(mutableNetInfo, node, nil, nil, nil, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
+			udnGateway, err := NewUserDefinedNetworkGateway(mutableNetInfo, node.Name, emptyNodeInformer(), nil, nil, nil, &gateway{openflowManager: ofm}, nil, nil, nil)
 			g.Expect(err).NotTo(HaveOccurred())
 			// delete dummy gateway interface after creating UDN gateway(Need to run this test as root)
 			err = netlink.LinkDel(&netlink.Dummy{
@@ -3633,7 +4246,6 @@ func TestDelUDNMasqIPNeighbors(t *testing.T) {
 			name: "deletes both entries",
 			setup: func(m *utilmocks.NetLinkOps) {
 				m.On("LinkByName", bridgeName).Return(link, nil)
-				m.On("LinkSetUp", link).Return(nil)
 				m.On("NeighDel", mock.MatchedBy(func(n *netlink.Neigh) bool {
 					return n.IP.Equal(v4IP) && n.LinkIndex == linkIndex
 				})).Return(nil).Once()
@@ -3645,15 +4257,24 @@ func TestDelUDNMasqIPNeighbors(t *testing.T) {
 		{
 			name: "returns error on link lookup failure",
 			setup: func(m *utilmocks.NetLinkOps) {
-				m.On("LinkByName", bridgeName).Return(nil, fmt.Errorf("no such device"))
+				lookupErr := fmt.Errorf("netlink receive failed")
+				m.On("LinkByName", bridgeName).Return(nil, lookupErr)
+				m.On("IsLinkNotFoundError", lookupErr).Return(false)
 			},
 			wantErr: "unable to get link for breth0",
+		},
+		{
+			name: "succeeds when the link is gone",
+			setup: func(m *utilmocks.NetLinkOps) {
+				notFoundErr := netlink.LinkNotFoundError{}
+				m.On("LinkByName", bridgeName).Return(nil, notFoundErr)
+				m.On("IsLinkNotFoundError", notFoundErr).Return(true)
+			},
 		},
 		{
 			name: "ignores ENOENT (already deleted)",
 			setup: func(m *utilmocks.NetLinkOps) {
 				m.On("LinkByName", bridgeName).Return(link, nil)
-				m.On("LinkSetUp", link).Return(nil)
 				m.On("NeighDel", mock.MatchedBy(func(n *netlink.Neigh) bool {
 					return n.IP.Equal(v4IP)
 				})).Return(fmt.Errorf("failed: %w", syscall.ENOENT)).Once()
@@ -3666,7 +4287,6 @@ func TestDelUDNMasqIPNeighbors(t *testing.T) {
 			name: "returns error on non-ENOENT NeighDel failure",
 			setup: func(m *utilmocks.NetLinkOps) {
 				m.On("LinkByName", bridgeName).Return(link, nil)
-				m.On("LinkSetUp", link).Return(nil)
 				m.On("NeighDel", mock.MatchedBy(func(n *netlink.Neigh) bool {
 					return n.IP.Equal(v4IP)
 				})).Return(fmt.Errorf("permission denied")).Once()

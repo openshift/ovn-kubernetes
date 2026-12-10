@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,10 +77,26 @@ type DPUOps interface {
 	// for the underlying platform.
 	ResolveDeviceDetails(deviceID string) (*NetworkDeviceDetails, error)
 
+	// ResolvePFIndex returns the PF index of a host physical function
+	// identified by either a PCI address (e.g. "0000:03:00.0") or a netdev
+	// name. It errors when the device is a VF or is not an SR-IOV capable
+	// physical function.
+	ResolvePFIndex(deviceID string) (int, error)
+
 	// GetPortRepresentor finds the DPU-side representor (VF representor in the case of switchdev hardware)
 	// for the given PF and function indices. On simulation this follows the
 	// pattern rep<pfId>-<funcId> (e.g. "rep0-1").
 	GetPortRepresentor(pfId, funcId string) (string, error)
+
+	// GetPFRepresentor finds the DPU-side representor of the host PF with
+	// the given index (e.g. "pf0hpf" on switchdev hardware).
+	GetPFRepresentor(pfId string) (string, error)
+
+	// GetHostPeerMACAddress returns the MAC of the host-side function peered
+	// with the given DPU representor. nodeName is the K8s node name of the
+	// host this DPU operates on behalf of; simulated platforms derive the
+	// peer MAC from it.
+	GetHostPeerMACAddress(rep, nodeName string) (net.HardwareAddr, error)
 
 	// GetDeviceAddress returns an opaque, platform-specific identifier for
 	// a representor interface. On switchdev hardware this is a PCI address
@@ -124,6 +141,91 @@ func IsSimulatedDPU() bool {
 		return config.OvnKubeNode.SimulateDPU
 	}
 	return false
+}
+
+// FindHostRepresentorByFunction returns the DPU-side representor of the host
+// function identified by pfID, and by vfID when that function is a VF. hostMAC
+// is the function's published identity and only rejects a wrong match: the host
+// owns the MAC of its VFs and SFs, so the DPU eswitch commonly has no function
+// MAC to compare a representor against, and the indices then stand on their
+// own. nodeName is the K8s node name of the host this DPU operates on behalf
+// of.
+//
+// TODO: this lookup relies on sriovnet's deprecated
+// GetVfRepresentorDPU/GetPfRepresentorDPU, which only accept PF indices 0 and 1
+// and only match c1/legacy phys_port_name patterns: multi-host DPUs
+// (controllers other than c1) and cards with more than two PFs cannot be
+// resolved this way, and (pfID, vfID) alone is ambiguous across DPUs and
+// controllers in any case. The way out is publishing an unambiguous anchor, the
+// MAC of the backing PF, and resolving through sriovnet's port params API
+// (GetPFRepresentorPortParamsFromMAC and the Get*RepresentorFromPortParams
+// lookups), which works on any controller and PF count.
+func FindHostRepresentorByFunction(pfID int32, vfID *int32, hostMAC net.HardwareAddr,
+	nodeName string) (string, error) {
+	function := HostFunctionName(pfID, vfID)
+	var rep string
+	var err error
+	if vfID != nil {
+		rep, err = GetDPUOps().GetPortRepresentor(strconv.Itoa(int(pfID)), strconv.Itoa(int(*vfID)))
+	} else {
+		rep, err = GetDPUOps().GetPFRepresentor(strconv.Itoa(int(pfID)))
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to find representor for host function %s: %w", function, err)
+	}
+	// The representor's host-side peer MAC — the eswitch's record of the host
+	// function MAC, not the representor netdev's own address — must equal
+	// hostMAC when it is readable, or the indices resolved a function on some
+	// other SR-IOV device. Hardware that leaves representor function MACs unset
+	// reports errors or all zeroes, which offers no identity to compare.
+	peerMAC, err := GetDPUOps().GetHostPeerMACAddress(rep, nodeName)
+	switch {
+	case err != nil:
+		klog.V(2).Infof("Host function %s representor %s has no readable host peer MAC, "+
+			"skipping identity verification: %v", function, rep, err)
+	case !IsUsableEthernetMAC(peerMAC):
+		klog.V(2).Infof("Host function %s representor %s host peer MAC %s is unusable, "+
+			"skipping identity verification", function, rep, peerMAC)
+	case !bytes.Equal(peerMAC, hostMAC):
+		return "", fmt.Errorf("representor %s for host function %s peers with MAC %s, not the published host MAC %s",
+			rep, function, peerMAC, hostMAC)
+	}
+	return rep, nil
+}
+
+// HostFunctionName renders a host function as pf<N> or pf<N>vf<M> for logs and
+// error messages.
+func HostFunctionName(pfID int32, vfID *int32) string {
+	if vfID != nil {
+		return fmt.Sprintf("pf%dvf%d", pfID, *vfID)
+	}
+	return fmt.Sprintf("pf%d", pfID)
+}
+
+// parseSimulatedNetdevName extracts the PF and function indices from a
+// simulated netdevice name (a trailing "<pfId>-<funcId>", e.g. "eth0-5").
+func parseSimulatedNetdevName(name string) (pfId, funcId int, err error) {
+	matches := dpusim.ReSimulationNetdevFunc.FindStringSubmatch(name)
+	if len(matches) != 3 {
+		return 0, 0, fmt.Errorf("interface %s does not match simulated naming pattern *<pfId>-<funcId>", name)
+	}
+	pfId, err = strconv.Atoi(matches[1])
+	if err != nil {
+		return 0, 0, fmt.Errorf("failed to parse PF index from %q: %v", name, err)
+	}
+	funcId, err = strconv.Atoi(matches[2])
+	if err != nil {
+		return 0, 0, fmt.Errorf("failed to parse Function index from %q: %v", name, err)
+	}
+	return pfId, funcId, nil
+}
+
+// IsSimulatedNetdevName reports whether name is a valid simulated netdevice
+// name, the same condition SimulatedDPUOps.ResolveDeviceDetails requires of a
+// device ID.
+func IsSimulatedNetdevName(name string) bool {
+	_, _, err := parseSimulatedNetdevName(name)
+	return err == nil
 }
 
 // ---------------------------------------------------------------------------
@@ -263,8 +365,59 @@ func (n *SwitchdevDPUOps) ResolveDeviceDetails(deviceID string) (*NetworkDeviceD
 	return GetNetworkDeviceDetails(pciAddr)
 }
 
+func (n *SwitchdevDPUOps) ResolvePFIndex(deviceID string) (int, error) {
+	pciAddr := deviceID
+	if !IsPCIDeviceName(deviceID) {
+		var err error
+		pciAddr, err = GetDeviceIDFromNetdevice(deviceID)
+		if err != nil {
+			return -1, fmt.Errorf("failed to read sysfs device link for %s: %v", deviceID, err)
+		}
+	}
+	// A VF has a parent PF behind a physfn link; refuse it here so PF and VF
+	// resolution stay distinct.
+	if _, err := GetSriovnetOps().GetPfPciFromVfPci(pciAddr); err == nil {
+		return -1, fmt.Errorf("device %s is a virtual function, not a physical function", pciAddr)
+	}
+	// Any netdev parses to some PCI function number, so require SR-IOV
+	// capability before treating the device as a PF with a DPU representor.
+	sriovCapable, err := GetFileSystemOps().PathExists(
+		filepath.Join(sriovnet.PciSysDir, pciAddr, "sriov_totalvfs"))
+	if err != nil {
+		return -1, fmt.Errorf("failed to check SR-IOV capability of device %s: %v", pciAddr, err)
+	}
+	if !sriovCapable {
+		return -1, fmt.Errorf("device %s is not an SR-IOV capable physical function", pciAddr)
+	}
+	// The PF index is the PCI function number, the same convention sriovnet
+	// uses to derive a VF's parent PF index.
+	var domain, bus, dev, fn int
+	const pciParts = 4
+	parsed, err := fmt.Sscanf(pciAddr, "%04x:%02x:%02x.%d", &domain, &bus, &dev, &fn)
+	if err != nil || parsed != pciParts {
+		return -1, fmt.Errorf("failed to parse PCI address %s of device %s: parsed %d of %d fields: %v",
+			pciAddr, deviceID, parsed, pciParts, err)
+	}
+	return fn, nil
+}
+
 func (n *SwitchdevDPUOps) GetPortRepresentor(pfId, funcId string) (string, error) {
 	return GetSriovnetOps().GetVfRepresentorDPU(pfId, funcId)
+}
+
+func (n *SwitchdevDPUOps) GetPFRepresentor(pfId string) (string, error) {
+	return GetSriovnetOps().GetPfRepresentorDPU(pfId)
+}
+
+func (n *SwitchdevDPUOps) GetHostPeerMACAddress(rep, _ string) (net.HardwareAddr, error) {
+	flavour, err := GetSriovnetOps().GetRepresentorPortFlavour(rep)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get port flavour for representor %s: %v", rep, err)
+	}
+	if _, ok := hostFacingRepresentorFlavours[flavour]; !ok {
+		return nil, fmt.Errorf("representor %s port flavour %d has no host peer", rep, flavour)
+	}
+	return hostPeerMACAddress(rep, flavour)
 }
 
 func (n *SwitchdevDPUOps) GetDeviceAddress(repName string) (string, error) {
@@ -295,25 +448,15 @@ func (s *SimulatedDPUOps) generateMACForHostToDpu(nodeName, role string, index i
 	return fmt.Sprintf("%s:%02x:%02x:%02x", dpusim.MacOUI, h[0], h[1], index&0xff)
 }
 
-// getDPURepresentor builds rep<pfId>-<funcId> and verifies the link exists.
+// getDPURepresentor builds rep<pfId>-<funcId> and verifies the link exists,
+// resolving it through its alias when it has been renamed.
 func (s *SimulatedDPUOps) getDPURepresentor(pfId, funcId string) (string, error) {
 	rep := fmt.Sprintf(dpusim.DPURepresentorFmt, pfId, funcId)
-	if _, err := GetNetLinkOps().LinkByName(rep); err == nil {
-		return rep, nil
-	}
-
-	links, err := GetNetLinkOps().LinkList()
+	link, err := LinkByNameOrAlias(rep)
 	if err != nil {
-		return "", fmt.Errorf("simulated representor %s not found and link list failed: %v", rep, err)
+		return "", fmt.Errorf("failed to resolve simulated representor %s by link name or alias: %w", rep, err)
 	}
-	for _, link := range links {
-		attrs := link.Attrs()
-		if attrs != nil && attrs.Alias == rep {
-			klog.Infof("Resolved simulated representor %s by alias on netdev %s", rep, attrs.Name)
-			return attrs.Name, nil
-		}
-	}
-	return "", fmt.Errorf("simulated representor %s not found: link name or alias not present", rep)
+	return link.Attrs().Name, nil
 }
 
 func (s *SimulatedDPUOps) GetDPUHostRepInterface(ovsClient libovsdbclient.Client, bridgeName string) (string, error) {
@@ -444,17 +587,9 @@ func simulatedDPURepresentorIndex(iface string) int {
 }
 
 func (s *SimulatedDPUOps) ResolveDeviceDetails(deviceID string) (*NetworkDeviceDetails, error) {
-	matches := dpusim.ReSimulationNetdevFunc.FindStringSubmatch(deviceID)
-	if len(matches) != 3 {
-		return nil, fmt.Errorf("interface %s does not match simulated naming pattern *<pfId>-<funcId>", deviceID)
-	}
-	pfId, err := strconv.Atoi(matches[1])
+	pfId, funcId, err := parseSimulatedNetdevName(deviceID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse PF index from %q: %v", deviceID, err)
-	}
-	funcId, err := strconv.Atoi(matches[2])
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse Function index from %q: %v", deviceID, err)
+		return nil, err
 	}
 	klog.Infof("Device %s resolved as simulated netdev: PfId=%d, FuncId=%d", deviceID, pfId, funcId)
 	return &NetworkDeviceDetails{
@@ -464,8 +599,29 @@ func (s *SimulatedDPUOps) ResolveDeviceDetails(deviceID string) (*NetworkDeviceD
 	}, nil
 }
 
+func (s *SimulatedDPUOps) ResolvePFIndex(string) (int, error) {
+	// Simulated deployments have no host PF; PF uplinks fall back to the host
+	// MAC resolution path.
+	return -1, fmt.Errorf("PF device details are not supported in simulated DPU environments")
+}
+
 func (s *SimulatedDPUOps) GetPortRepresentor(pfId, funcId string) (string, error) {
 	return s.getDPURepresentor(pfId, funcId)
+}
+
+func (s *SimulatedDPUOps) GetPFRepresentor(string) (string, error) {
+	return "", fmt.Errorf("PF representor lookup is not supported in simulated DPU environments")
+}
+
+func (s *SimulatedDPUOps) GetHostPeerMACAddress(rep, nodeName string) (net.HardwareAddr, error) {
+	if nodeName == "" {
+		return nil, fmt.Errorf("nodeName must be provided for simulated GetHostPeerMACAddress")
+	}
+	index := simulatedDPURepresentorIndex(normalizeOVSName(rep))
+	if index < 0 {
+		return nil, fmt.Errorf("interface %s is not a simulated representor", rep)
+	}
+	return net.ParseMAC(s.generateMACForHostToDpu(nodeName, "host", index))
 }
 
 func (s *SimulatedDPUOps) GetDeviceAddress(repName string) (string, error) {
