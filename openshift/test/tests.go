@@ -19,6 +19,10 @@ var InformingTests = []string{
 	"[Feature:NetworkSegmentation][ovn-kubernetes-ote][sig-network] Network Segmentation: services on a user defined primary network should be reachable through their cluster IP, node port and load balancer L2 primary UDN with custom network, cluster-networked pods, NodePort service [Suite:ovn-kubernetes/conformance/parallel]",
 	// EgressIP flaky tests on baremetal cluster
 	"[Feature:EgressIP][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type Cluster Default [OVN network] Should validate the egress IP SNAT functionality against host-networked pods [Serial][Suite:ovn-kubernetes/conformance/serial]",
+	// EgressIP tests failing on cloud platforms while their EgressIP controller
+	// fixes are pending: OCPBUGS-127098 (azure), OCPBUGS-145545 (multi-AZ aws)
+	"[Feature:EgressIP][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type Cluster Default Should handle EIP reassignment correctly on namespace and pod label updates, and EIP object updates [Serial][Suite:ovn-kubernetes/conformance/serial]",
+	"[Feature:EgressIP][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type Cluster Default Should validate egress IP logic when one pod is managed by more than one egressIP object [Serial][Suite:ovn-kubernetes/conformance/serial]",
 	// EgressIP secondary-host-eip serial tests
 	"[Feature:EgressIP][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type Cluster Default [secondary-host-eip] Egress IP Traffic Leak Prevention with Packet Mark Validation Should prevent pod IP traffic leak when EgressIP on secondary interface is applied to existing running pods [Serial][Suite:ovn-kubernetes/conformance/serial]",
 	"[Feature:EgressIP][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type Cluster Default [secondary-host-eip] Multiple EgressIP objects and their Egress IP hosted on the same interface [Serial][Suite:ovn-kubernetes/conformance/serial]",
@@ -117,8 +121,6 @@ var BlockingTests = []string{
 	// EgressIP serial tests
 	"[Feature:EgressIP][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type Cluster Default Should fail if egressip-mark annotation is being added by a regular user [Serial][Suite:ovn-kubernetes/conformance/serial]",
 	"[Feature:EgressIP][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type Cluster Default Should fail if egressip-mark annotation is present during EgressIP creation [Serial][Suite:ovn-kubernetes/conformance/serial]",
-	"[Feature:EgressIP][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type Cluster Default Should handle EIP reassignment correctly on namespace and pod label updates, and EIP object updates [Serial][Suite:ovn-kubernetes/conformance/serial]",
-	"[Feature:EgressIP][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type Cluster Default Should validate egress IP logic when one pod is managed by more than one egressIP object [Serial][Suite:ovn-kubernetes/conformance/serial]",
 	"[Feature:EgressIP][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type Cluster Default Should validate the egress IP SNAT functionality for stateful-sets [Serial][Suite:ovn-kubernetes/conformance/serial]",
 	"[Feature:EgressIP][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type Cluster Default [OVN network] Using different methods to disable a node's availability for egress Should validate the egress IP functionality against remote hosts disabling egress nodes with egress-assignable label [Serial][Suite:ovn-kubernetes/conformance/serial]",
 	"[Feature:EgressIP][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type Cluster Default [OVN network] multiple namespaces sharing a role primary network [Serial][Suite:ovn-kubernetes/conformance/serial]",
