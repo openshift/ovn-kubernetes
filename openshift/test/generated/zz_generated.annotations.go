@@ -1860,6 +1860,14 @@ var AppendedAnnotations = map[string]string{
 
 	"Service Hairpin SNAT Should ensure service hairpin traffic is SNATed to hairpin masquerade IP; Switch LB": "[Disabled:Unimplemented]",
 
+	"Service host-generated PMTUD delivers related ICMP errors to the TCP backend [IPv4] with a backend on another node": "[Suite:ovn-kubernetes/conformance/parallel]",
+
+	"Service host-generated PMTUD delivers related ICMP errors to the TCP backend [IPv4] with a backend on the ingress node": "[Suite:ovn-kubernetes/conformance/parallel]",
+
+	"Service host-generated PMTUD delivers related ICMP errors to the TCP backend [IPv6] with a backend on another node": "[Suite:ovn-kubernetes/conformance/parallel]",
+
+	"Service host-generated PMTUD delivers related ICMP errors to the TCP backend [IPv6] with a backend on the ingress node": "[Suite:ovn-kubernetes/conformance/parallel]",
+
 	"Services All service features work when manually listening on a non-default address": "[Disabled:Unimplemented]",
 
 	"Services Allow connection to an external IP using a source port that is equal to a node port": "[Disabled:Unimplemented]",

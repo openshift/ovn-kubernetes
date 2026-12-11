@@ -17,6 +17,11 @@ package test
 var InformingTests = []string{
 	// The NetworkSegmentation NodePort service E2E is perma failing.
 	"[Feature:NetworkSegmentation][ovn-kubernetes-ote][sig-network] Network Segmentation: services on a user defined primary network should be reachable through their cluster IP, node port and load balancer L2 primary UDN with custom network, cluster-networked pods, NodePort service [Suite:ovn-kubernetes/conformance/parallel]",
+	// Host-generated PMTUD through a NodePort Service.
+	"[Feature:NetworkSegmentation][Feature:Service][ovn-kubernetes-ote][sig-network] Service host-generated PMTUD delivers related ICMP errors to the TCP backend [IPv4] with a backend on the ingress node [Suite:ovn-kubernetes/conformance/parallel]",
+	"[Feature:NetworkSegmentation][Feature:Service][ovn-kubernetes-ote][sig-network] Service host-generated PMTUD delivers related ICMP errors to the TCP backend [IPv4] with a backend on another node [Suite:ovn-kubernetes/conformance/parallel]",
+	"[Feature:NetworkSegmentation][Feature:Service][ovn-kubernetes-ote][sig-network] Service host-generated PMTUD delivers related ICMP errors to the TCP backend [IPv6] with a backend on the ingress node [Suite:ovn-kubernetes/conformance/parallel]",
+	"[Feature:NetworkSegmentation][Feature:Service][ovn-kubernetes-ote][sig-network] Service host-generated PMTUD delivers related ICMP errors to the TCP backend [IPv6] with a backend on another node [Suite:ovn-kubernetes/conformance/parallel]",
 	// EgressIP flaky tests on baremetal cluster
 	"[Feature:EgressIP][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type Cluster Default [OVN network] Should validate the egress IP SNAT functionality against host-networked pods [Serial][Suite:ovn-kubernetes/conformance/serial]",
 	// EgressIP secondary-host-eip serial tests
