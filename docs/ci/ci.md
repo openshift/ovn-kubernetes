@@ -8,6 +8,12 @@ are used to run a subset of the Kubernetes E2E tests on each pull request. The
 local workflow that controls the test run is located in
 [ovn-kubernetes/.github/workflows/test.yml](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/.github/workflows/test.yml).
 
+For pull requests that only change documentation (`docs/**`, Markdown files,
+`mkdocs.yml`, or `.github/ISSUE_TEMPLATE/**`), a lightweight file check runs and
+skips the build, lint, and test jobs. This lets the required `Build-PR` check report
+as skipped instead of remaining pending because the entire workflow was skipped.
+Scheduled, manual, and merge-group runs still run the full suite.
+
 The following tasks are performed:
 
 - Build OVN-Kubernetes
@@ -99,8 +105,7 @@ Instead, they must explicitly be requested with `make -C test control-plane WHAT
 ### Github CI integration through Github Actions Matrix
 
 Each of these shards and control-plane tests can then be run in a [Github Actions matrix](https://docs.github.com/en/actions/learn-github-actions/managing-complex-workflows#using-a-build-matrix) of:
-* Local Gateway Mode and Shared Gateway Mode. See:
-[Enable Node-Local Services Access in Shared Gateway Mode](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/docs/design/shared_gw_dgp.md)
+* Local Gateway Mode and Shared Gateway Mode. See [Gateway Modes](../design/gateway-modes.md).
 * IPv4 Only, IPv6 Only and Dualstack
 * Disabled SNAT Multiple Gateways or Enabled SNAT Gateways
 * Single bridge or two bridges
@@ -108,6 +113,36 @@ Each of these shards and control-plane tests can then be run in a [Github Action
 To reduce the explosion of tests being run in CI, the test cases run are limited
 using an `exclude:` statement in 
 [ovn-kubernetes/.github/workflows/test.yml](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/.github/workflows/test.yml).
+
+# CRD Integration Tests
+
+Tests from
+[`test/crd-integration/`](https://github.com/ovn-kubernetes/ovn-kubernetes/tree/master/test/crd-integration)
+verify **CRD admission behaviour** against a real kube-apiserver via
+[envtest](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/envtest), with
+no Kind cluster required.  Because they are lightweight, they run as a step in
+the `Test-PR` unit-test job rather than in a dedicated lane.  See the
+[Local Testing Guide](../developer-guide/local_testing_guide.md#crd-integration-tests)
+for prerequisites, how to run them, and how to add new tests.
+
+## What belongs here
+
+These tests are the intended home for **CRD admission behaviour** that can
+be verified without live pod networking:
+
+- **Defaulting** — fields with `+kubebuilder:default` markers are filled in
+  correctly when absent from a user's YAML
+- **Validation** — `+kubebuilder:validation` constraints reject invalid objects
+- **CEL rules** — `+kubebuilder:validation:XValidation` expressions behave as
+  specified
+
+Do **not** add these to `test/e2e/` or `test/e2e/testscenario/`.  The E2E
+suite requires a full Kind cluster; CRD admission tests do not.  Adding them
+to the E2E suite makes them slower, harder to run locally, and harder to
+iterate on.  Schema-only tests currently in
+[`test/e2e/testscenario/`](https://github.com/ovn-kubernetes/ovn-kubernetes/tree/master/test/e2e/testscenario)
+should be migrated here over time (tracked in
+[ovn-kubernetes#6932](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/6932)).
 
 # Conformance Tests
 

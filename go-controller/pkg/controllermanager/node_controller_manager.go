@@ -32,6 +32,7 @@ import (
 	ovsops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/controllers/dpu"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/controllers/evpn"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/controllers/macbinding"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/iprulemanager"
@@ -86,8 +87,10 @@ type NodeControllerManager struct {
 	evpnController *evpn.Controller
 	// uplink controller that publishes node-local UplinkState
 	uplinkController *nodeuplink.Controller
-	// coordinates aggregate gateway programming for CUDNs using each Uplink
-	uplinkGatewayController *node.UplinkGatewayController
+	// aggregates gateway readiness for CUDNs using each Uplink
+	uplinkStateGatewayStatusController *node.UplinkStateGatewayStatusController
+	// dpu controller that manages DPU representor port lifecycle for all networks
+	dpuController *dpu.Controller
 	// macBindingController disables UDN ARP/NDP fan-out/flood
 	macBindingController *macbinding.MACBindingController
 }
@@ -107,7 +110,8 @@ func (ncm *NodeControllerManager) NewNetworkController(nInfo util.NetInfo) (netw
 		// informers for UDNs.
 		udnc, err := node.NewUserDefinedNodeNetworkController(ncm.newCommonNetworkControllerInfo(ncm.watchFactory.(*factory.WatchFactory).ShallowClone()),
 			nInfo, ncm.networkManager.Interface(), ncm.vrfManager, ncm.ruleManager, ncm.mpdm,
-			ncm.defaultNodeNetworkController.Gateway, ncm.ovsClient, ncm.uplinkGatewayController)
+			ncm.defaultNodeNetworkController.Gateway, ncm.ovsClient,
+			ncm.uplinkStateGatewayStatusController)
 		if err != nil && ncm.mpdm != nil && util.IsNetworkSegmentationSupportEnabled() && nInfo.IsPrimaryNetwork() {
 			_ = ncm.mpdm.ReleaseDeviceIDForNetwork(nInfo.GetNetworkName())
 		}
@@ -135,7 +139,7 @@ func (ncm *NodeControllerManager) syncManagementPorts(validNetworks ...util.NetI
 	validMpx.Insert(util.GetNetworkScopedK8sMgmtHostIntfName(0))
 	validMpx.Insert(util.GetNetworkScopedK8sMgmtHostIntfName(0) + "_0")
 
-	if config.OvnKubeNode.Mode != ovntypes.NodeModeDPUHost && ncm.ovsClient != nil {
+	if !config.IsModeDPUHost() && ncm.ovsClient != nil {
 		// then get all existing management ports for primary UDNs
 		// internal management port map, key is managementPortIfName (types.K8sMgmtIntfNamePrefix + <networkID>), value is management port OVS interface name
 		internalMgmtPorts := make(map[string]string)
@@ -198,7 +202,7 @@ func (ncm *NodeControllerManager) syncManagementPorts(validNetworks ...util.NetI
 	}
 
 	// cleanup stale management port netdev
-	if config.OvnKubeNode.Mode != ovntypes.NodeModeDPU {
+	if !config.IsModeDPU() {
 		links, err := util.GetNetLinkOps().LinkList()
 		if err == nil {
 			for _, link := range links {
@@ -236,8 +240,8 @@ func (ncm *NodeControllerManager) CleanupStaleNetworks(validNetworks ...util.Net
 	if !util.IsNetworkSegmentationSupportEnabled() {
 		return nil
 	}
-	if ncm.uplinkGatewayController != nil {
-		if err := ncm.uplinkGatewayController.SyncNetworks(validNetworks...); err != nil {
+	if ncm.uplinkStateGatewayStatusController != nil {
+		if err := ncm.uplinkStateGatewayStatusController.SyncNetworks(validNetworks...); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -272,7 +276,7 @@ func (ncm *NodeControllerManager) newCommonNetworkControllerInfo(wf factory.Node
 // (1) dpu mode is enabled when multiple networks feature is enabled
 // (2) primary user-defined networks is enabled (all modes)
 func isNetworkManagerRequiredForNode() bool {
-	return (config.OVNKubernetesFeature.EnableMultiNetwork && config.OvnKubeNode.Mode == ovntypes.NodeModeDPU) ||
+	return (config.OVNKubernetesFeature.EnableMultiNetwork && config.IsModeDPU()) ||
 		util.IsNetworkSegmentationSupportEnabled() ||
 		util.IsRouteAdvertisementsEnabled()
 }
@@ -310,7 +314,7 @@ func NewNodeControllerManager(ovnClient *util.OVNClientset, wf factory.NodeWatch
 		}
 	}
 
-	if config.OvnKubeNode.MgmtPortDPResourceName != "" && config.OvnKubeNode.Mode != ovntypes.NodeModeDPU {
+	if config.OvnKubeNode.MgmtPortDPResourceName != "" && !config.IsModeDPU() {
 		ncm.deviceAllocator, err = deviceresource.DeviceResourceManager().GetDeviceResourceAllocator(config.OvnKubeNode.MgmtPortDPResourceName)
 		if err != nil {
 			if err.Error() != deviceresource.ErrResourceNotDefined.Error() {
@@ -331,17 +335,17 @@ func NewNodeControllerManager(ovnClient *util.OVNClientset, wf factory.NodeWatch
 		// routes into OVN. Full mode uses one VRF manager for both.
 		ncm.vrfManager = vrfmanager.NewController(ncm.routeManager)
 	}
-	if util.IsNetworkSegmentationSupportEnabled() && config.OvnKubeNode.Mode != ovntypes.NodeModeDPU {
+	if util.IsNetworkSegmentationSupportEnabled() && !config.IsModeDPU() {
 		ncm.ruleManager = iprulemanager.NewController(config.IPv4Mode, config.IPv6Mode)
 	}
 	if util.IsUplinkEnabled() {
-		ncm.uplinkGatewayController = node.NewUplinkGatewayController(
+		ncm.uplinkStateGatewayStatusController = node.NewUplinkStateGatewayStatusController(
 			name,
 			ncm.ovnNodeClient.UplinkClient,
-			wf.UplinkStateInformer().Lister(),
+			wf.UplinkStateInformer(),
 		)
-		ncm.uplinkController = nodeuplink.NewController(name, wf, ncm.ovnNodeClient, ncm.ovsClient,
-			ncm.uplinkGatewayController)
+		ncm.uplinkController = nodeuplink.NewController(
+			name, wf, ncm.ovnNodeClient, ncm.ovsClient)
 	}
 
 	return ncm, nil
@@ -428,7 +432,7 @@ func (ncm *NodeControllerManager) Start(ctx context.Context, isOVNKubeController
 		}
 	}()
 
-	if config.OvnKubeNode.Mode != ovntypes.NodeModeDPUHost {
+	if !config.IsModeDPUHost() {
 		// start health check to ensure there are no stale OVS internal ports
 		go wait.Until(func() {
 			checkForStaleOVSInternalPorts()
@@ -443,7 +447,7 @@ func (ncm *NodeControllerManager) Start(ctx context.Context, isOVNKubeController
 		ncm.routeManager.Run(ncm.stopChan, 2*time.Minute)
 	}()
 
-	if config.OvnKubeNode.MgmtPortDPResourceName != "" && config.OvnKubeNode.Mode != ovntypes.NodeModeDPU {
+	if config.OvnKubeNode.MgmtPortDPResourceName != "" && !config.IsModeDPU() {
 		ncm.mpdm = managementport.NewMgmtPortDeviceManager(ncm.Kube, ncm.watchFactory, ncm.name, ncm.deviceAllocator)
 		err = ncm.mpdm.Init()
 		if err != nil {
@@ -459,6 +463,12 @@ func (ncm *NodeControllerManager) Start(ctx context.Context, isOVNKubeController
 	err = ncm.initNodeMacBindingController()
 	if err != nil {
 		return fmt.Errorf("failed to init node mac binding controller: %v", err)
+	}
+
+	if ncm.uplinkStateGatewayStatusController != nil {
+		if err := ncm.uplinkStateGatewayStatusController.Start(); err != nil {
+			return fmt.Errorf("failed to start UplinkState gateway status controller: %w", err)
+		}
 	}
 
 	if ncm.macBindingController != nil {
@@ -533,6 +543,14 @@ func (ncm *NodeControllerManager) Start(ctx context.Context, isOVNKubeController
 		}
 	}
 
+	if config.IsModeDPU() {
+		ncm.dpuController = dpu.NewController(ncm.watchFactory, ncm.Kube,
+			ncm.ovnNodeClient.KubeClient, ncm.networkManager.Interface(), ncm.ovsClient, ncm.name)
+		if err := ncm.dpuController.Start(); err != nil {
+			return fmt.Errorf("failed to start DPU controller: %w", err)
+		}
+	}
+
 	// start workaround and remove when ovn has native support for silencing GARPs for LRPs
 	// https://issues.redhat.com/browse/FDP-1537
 	// when in mode ovnkube controller with node, wait until ovnkube controller is syncd before removing drop flows for GARPs
@@ -568,6 +586,11 @@ waitForControllerSyncLoop:
 
 // Stop gracefully stops all managed controllers
 func (ncm *NodeControllerManager) Stop(isOVNKubeControllerSyncd *atomic.Bool) {
+	if ncm.dpuController != nil {
+		ncm.dpuController.Stop()
+		ncm.dpuController = nil
+	}
+
 	// Stop EVPN controller before closing stopChan so NDM doesn't process
 	// stale events while EVPN is shutting down.
 	if ncm.evpnController != nil {
@@ -611,6 +634,9 @@ func (ncm *NodeControllerManager) Stop(isOVNKubeControllerSyncd *atomic.Bool) {
 	// stop the NAD controller
 	if ncm.networkManager != nil {
 		ncm.networkManager.Stop()
+	}
+	if ncm.uplinkStateGatewayStatusController != nil {
+		ncm.uplinkStateGatewayStatusController.Stop()
 	}
 }
 
@@ -760,9 +786,8 @@ func checkForStaleOVSInternalPorts() {
 	}
 }
 
-func (ncm *NodeControllerManager) Reconcile(_ string, current, network util.NetInfo) error {
-	if ncm.uplinkGatewayController == nil || current != nil || network == nil || network.Uplink() == "" {
-		return nil
-	}
-	return ncm.uplinkGatewayController.PrepareNetwork(network)
+// Reconcile implements networkmanager.ControllerManager. Uplink gateway status
+// is reported by the UDN controller after its dataplane operation completes.
+func (ncm *NodeControllerManager) Reconcile(_ string, _, _ util.NetInfo) error {
+	return nil
 }

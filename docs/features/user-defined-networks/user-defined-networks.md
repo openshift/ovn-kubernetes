@@ -71,6 +71,47 @@ existing CRs in the cluster.
 
 Always check the dependencies on the [Requirements page](../requirements.md)
 
+### Primary Layer2 upgrade prerequisite
+
+Primary Layer2 networks must have completed migration from the legacy topology
+before upgrading to this version. The legacy topology connects the pod switch
+directly to each node's gateway router. The current Geneve topology places a
+transit router between the pod switch and the gateway routers, providing a
+stable gateway MAC and IPv6 link-local address across nodes.
+
+Automatic migration support was introduced in **v1.2.0** and is also present in
+**v1.3.0 and v1.4.0**. If a deployment still uses the legacy topology, first use
+one of these migration-capable releases to complete the transition before
+upgrading to this version.
+
+Installing a migration-capable release alone does not complete the transition.
+Its controller selects the new topology at startup only after local primary
+Layer2 workload logical switch ports are absent from the OVN Northbound database
+and cluster-manager has allocated the network tunnel keys. Workload removal
+after startup does not rerun that selection; the controller must restart while
+those conditions hold. Verify that network reconciliation has completed on all
+participating nodes and that any surviving VMs use the stable network gateway
+MAC and IPv6 link-local address rather than the old node-specific gateway
+identities. See the
+[Layer2 transit-router design](../../okeps/okep-5094-layer2-transit-router.md#rolling-upgrade-and-traffic-disruption)
+for the transition details.
+
+Controller startup now selects the current topology unconditionally; it no
+longer defers conversion based on existing workloads or tunnel-key readiness.
+Upgrading with an unmigrated topology is unsupported. The conversion and
+mixed-topology compatibility code has been removed, including temporary upgrade
+ports and EgressIP next-hop conversion. Complete migration and cleanup of its
+temporary topology on an intermediate release; this version cannot finish that
+transition or maintain connectivity to legacy nodes.
+
+The node annotation `k8s.ovn.org/layer2-topology-version: "2.0"` is still published
+for compatibility with older peers during rolling upgrades. The annotation
+records topology selection, not successful completion of all network
+reconciliation. Setting it manually does not migrate an existing network.
+
+This prerequisite concerns legacy primary Layer2 deployments. Secondary Layer2
+networks and the current EVPN topology retain their existing behavior.
+
 ## Performance/Scale Optimizations for UDN
 
 UDN scale is currently constrained to a couple of hundred UDNs when every UDN is
@@ -118,6 +159,15 @@ See the [api-specification-docs] for information on each of the fields
 [api-specification-docs]: ../../api-reference/userdefinednetwork-api-spec.md
 
 ### OVN-Kubernetes Implementation Details
+
+OVN-Kubernetes copies UDN and CUDN annotations to the NADs it creates, except
+for annotations with the `k8s.ovn.org` prefix. On update, annotations present
+on the UDN or CUDN take precedence, while annotations added only to a NAD are
+preserved. Annotation reconciliation uses server-side apply: removing a
+previously copied annotation from a UDN or CUDN removes it from its NADs unless
+another field manager also owns the key. When upgrading existing NADs, current
+parent annotations are adopted, but annotations already absent from the parent
+cannot be distinguished from NAD-local annotations and are preserved.
 
 `UserDefinedNetworks` is an opinionated implementation
 of multi-networking in Kubernetes. There are two types of
@@ -670,6 +720,61 @@ on OVN-Kubernetes and can easily live migrate the VMs across nodes
 along with preserving their IPs.
 
 ![overlapping-podips](images/Layer2VMMigration.png)
+
+### MAC Security
+
+By default, secondary UDNs restrict each pod interface to its assigned MAC address.
+Disabling MAC security allows traffic with other source and destination MAC
+addresses, supporting workloads such as nested virtualization, network functions
+that forward traffic for other MAC addresses, or workloads sharing a virtual MAC
+for high availability.
+
+MAC security can only be disabled on secondary `Layer2` and `Localnet` networks
+with IPAM disabled. Set `macSecurity.mode: Disabled` and `ipam.mode: Disabled`
+under the topology's configuration when creating the network. If `macSecurity`
+is omitted, MAC security remains enabled. Changing the mode after creation is
+not supported.
+
+For example, create a Layer2 `UserDefinedNetwork`:
+
+```yaml
+apiVersion: k8s.ovn.org/v1
+kind: UserDefinedNetwork
+metadata:
+  name: virt-l2-net
+  namespace: blue
+spec:
+  topology: Layer2
+  layer2:
+    role: Secondary
+    ipam:
+      mode: Disabled
+    macSecurity:
+      mode: Disabled
+```
+
+For a Layer2 `ClusterUserDefinedNetwork`, use the same configuration under
+`spec.network.layer2`. Localnet is available through `ClusterUserDefinedNetwork`:
+
+```yaml
+apiVersion: k8s.ovn.org/v1
+kind: ClusterUserDefinedNetwork
+metadata:
+  name: virt-localnet
+spec:
+  namespaceSelector:
+    matchLabels:
+      tenant: yellow
+  network:
+    topology: Localnet
+    localnet:
+      role: Secondary
+      physicalNetworkName: localnet1
+      ipam:
+        mode: Disabled
+      macSecurity:
+        mode: Disabled
+```
 
 ### Services on UDNs
 
