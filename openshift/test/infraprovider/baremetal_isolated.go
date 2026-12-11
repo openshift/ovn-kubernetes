@@ -1,28 +1,17 @@
 // SPDX-FileCopyrightText: Copyright The OVN-Kubernetes Contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// baremetal_isolated.go provides external containers with their own network
-// identity on the baremetal machine network.
+// baremetal_isolated.go creates baremetal primary-network containers on
+// ovnk-e2e-isolated.
 //
-// The default baremetal path gives primary-network containers the hypervisor's
-// network namespace, which is enough for specs that only need an external host.
-// Some specs need external hosts with their own IP and MAC on the cluster's L2
-// network, and change the container's MAC or link: with host networking they
-// would all share the hypervisor's IP/MAC and the link changes would hit the
-// hypervisor. Containers that opt in by name (isolatedContainerNames) are
-// therefore created through the normal container engine on ovnk-e2e-isolated,
-// a dedicated unmanaged podman network on the machine network bridge, with
-// static addresses from the e2e primary IP allocator.
+// Specs ask for ostestbm_net. Host networking would give every one of those
+// containers the hypervisor's IP and MAC, and a link change would hit the
+// hypervisor. They are created through the normal container engine on
+// ovnk-e2e-isolated, an unmanaged podman network on the machine network
+// bridge, with addresses from the e2e primary IP allocator.
 //
-// The first user is the upstream "MAC binding mirroring with ARP/NDP flood
-// disabled" group (two containers, A and B). The egress firewall specs with
-// external containers, disabled in test/annotate/rules.go for the same reason,
-// are the next candidate.
-//
-// TODO(CORENET-7750): when the existing primary-network containers move off
-// host networking onto a container network backend, fold this file into
-// baremetal.go and drop the name-based isolation; specs that need their own
-// L2 identity on the machine network stay the exception.
+// frr and lbclient are pre-created on ostestbm_net and are not created here.
+// Secondary containers stay in the hypervisor netns.
 package infraprovider
 
 import (
@@ -30,8 +19,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"regexp"
-	"slices"
 	"strings"
 	"sync"
 
@@ -44,44 +31,27 @@ import (
 )
 
 const (
-	// nofloodContainerPrefix is the prefix of the upstream no-flood container
-	// name format "noflood-ext-%d-%s". Its matcher and the rename contract test
-	// both derive from it.
-	nofloodContainerPrefix = "noflood-ext-"
-
-	// isolatedNetworkName is the dedicated podman network. It is
-	// deliberately not ostestbm_net, which belongs to the BGP pre-step and is
-	// the base provider's host-networked routing key.
+	// isolatedNetworkName is the podman network primary containers use.
+	// It is deliberately not ostestbm_net, which belongs to the BGP pre-step
+	// and is the name specs pass for the machine network.
 	isolatedNetworkName = "ovnk-e2e-isolated"
 )
 
 // isolatedNetwork is ovnk-e2e-isolated as the engine addresses it.
 var isolatedNetwork api.Network = &network.ContainerEngineNetwork{NetName: isolatedNetworkName}
 
-// isolatedContainerNames are the primary-network container names that get
-// their own network identity. Each entry belongs to an upstream spec group
-// whose container names are pinned by a contract test.
-var isolatedContainerNames = []*regexp.Regexp{
-	// "MAC binding mirroring with ARP/NDP flood disabled": containers A and B,
-	// created as noflood-ext-<index>-<random>.
-	regexp.MustCompile("^" + regexp.QuoteMeta(nofloodContainerPrefix) + "[0-9]+-"),
-}
-
-// needsIsolation reports whether a primary-network container with this name
-// gets its own network identity.
-func needsIsolation(name string) bool {
-	return slices.ContainsFunc(isolatedContainerNames, func(re *regexp.Regexp) bool { return re.MatchString(name) })
-}
-
-// isolatedContainers creates the isolated external containers.
+// isolatedContainers creates primary-network containers on ovnk-e2e-isolated.
 type isolatedContainers struct {
-	// mu serializes create within this process. It does not order
-	// separate test processes: the specs using isolated containers are
-	// Serial, so no other spec runs alongside them.
+	// mu serializes create within this process. It does not order separate
+	// test processes: the suite that creates these containers runs one spec
+	// at a time, and each spec is its own process.
 	mu              sync.Mutex
 	runner          api.Runner
 	machineNetwork  api.Network
 	hostNetworkInfo *api.NetworkInterface
+	// created names live on ovnk-e2e-isolated. Interface lookups still receive
+	// ostestbm_net, so these names are resolved against isolatedNetwork.
+	created map[string]struct{}
 }
 
 func newIsolatedContainers(r api.Runner, machineNetwork api.Network, hostNetworkInfo *api.NetworkInterface) *isolatedContainers {
@@ -89,6 +59,7 @@ func newIsolatedContainers(r api.Runner, machineNetwork api.Network, hostNetwork
 		runner:          r,
 		machineNetwork:  machineNetwork,
 		hostNetworkInfo: hostNetworkInfo,
+		created:         map[string]struct{}{},
 	}
 }
 
@@ -96,7 +67,15 @@ func (f *isolatedContainers) podman(args ...string) (string, error) {
 	return f.runner.Run(containerRuntime, args...)
 }
 
-// create runs the creation sequence for one isolated container: the dedicated
+// isIsolated reports whether create placed this container on ovnk-e2e-isolated.
+func (f *isolatedContainers) isIsolated(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.created[name]
+	return ok
+}
+
+// create runs the creation sequence for one primary container: the dedicated
 // network, then creation through the base provider's engine path with
 // addresses from the e2e primary IP allocator.
 func (f *isolatedContainers) create(ec api.ExternalContainer, base *baseContextProvider) (api.ExternalContainer, error) {
@@ -144,6 +123,7 @@ func (f *isolatedContainers) create(ec api.ExternalContainer, base *baseContextP
 	if err != nil {
 		return created, wrap(err)
 	}
+	f.created[created.Name] = struct{}{}
 	return created, nil
 }
 

@@ -151,10 +151,10 @@ without it the specs skip.
 ```
 
 - The specs need two external containers with their own IP and MAC on the
-  cluster's L2 network. On baremetal, containers named `noflood-ext-<n>-*`
-  on the primary network get an isolated container on the dedicated unmanaged
-  `ovnk-e2e-isolated` network instead of the shared host-networked one (see
+  cluster's L2 network. On baremetal, every primary-network container is a
+  podman container on the unmanaged `ovnk-e2e-isolated` network (see
   [infraprovider/README.md](infraprovider/README.md#isolated-external-containers)).
+  Secondary-network containers stay in the hypervisor netns.
 - AWS, Azure, GCP Excluded in `shouldIncludeTest`: on cloud platforms the external
   containers share the bastion's IP, so the specs could pass without testing
   two distinct hosts.

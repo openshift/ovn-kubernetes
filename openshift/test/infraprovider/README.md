@@ -38,8 +38,10 @@ machine network.
 
 - **SSH access**: `root@<server-ip>` using `equinix-ssh-key` or `packet-ssh-key`
   from `CLUSTER_PROFILE_DIR`
-- **Primary network**: `ostestbm_net` built from
-  `Infrastructure.Spec.PlatformSpec.BareMetal.MachineNetworks`
+- **Primary network**: specs ask for `ostestbm_net`, built from
+  `Infrastructure.Spec.PlatformSpec.BareMetal.MachineNetworks`. Containers
+  created on it run on `ovnk-e2e-isolated`. The pre-created `frr` and
+  `lbclient` containers stay on `ostestbm_net`
 - **Secondary network** (optional): `secondarynetwork` with subnets
   `10.10.10.0/24` and `2001:db8:abcd:1234::/64`, discovered from the hypervisor
 - **Firewall**: Port range 12000-65535/tcp is opened via `firewall-cmd` on the
@@ -49,13 +51,12 @@ machine network.
 
 #### Isolated External Containers
 
-Some specs need external containers with their own IP and MAC on the machine
-network, and change the container's MAC or take its link down, which host
-networking can't provide safely. Primary-network containers whose name is
-listed in `isolatedContainerNames` are therefore not host-networked:
-`baremetal_isolated.go` creates them through the normal container engine
-(`podman run` with `--ip`/`--ip6`, cleanup with the test context) on a
-dedicated network. All other containers keep the host-networked behaviour.
+Primary-network containers need their own IP and MAC on the machine network.
+Host networking would give them all the hypervisor's IP and MAC, and a link
+change would hit the hypervisor. `baremetal_isolated.go` creates them through the
+normal container engine (`podman run` with `--ip`/`--ip6`, cleanup with the
+test context) on `ovnk-e2e-isolated`. Secondary-network containers stay in
+the hypervisor netns so they keep the hypervisor's secondary address.
 
 - **Addresses**: the e2e primary IP allocator (`test/e2e/allocators/
   ipalloc.go`), which the other specs already use for machine-network
