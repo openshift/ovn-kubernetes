@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
+	"sort"
 	"testing"
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
@@ -108,6 +110,85 @@ func TestGetPortBridge(t *testing.T) {
 			}
 			if got.Name != tt.expectName {
 				t.Fatalf("expected bridge %q, got %q", tt.expectName, got.Name)
+			}
+		})
+	}
+}
+
+func TestFindPortsForPortOrInterface(t *testing.T) {
+	bridgeUUID := buildNamedUUID()
+	ownPortUUID := buildNamedUUID()
+	ownInterfaceUUID := buildNamedUUID()
+	bondPortUUID := buildNamedUUID()
+	bondMemberInterfaceUUID := buildNamedUUID()
+	otherInterfaceUUID := buildNamedUUID()
+
+	ovs := &vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{bridgeUUID}}
+	ownPort := &vswitchd.Port{UUID: ownPortUUID, Name: "pf0vf0", Interfaces: []string{ownInterfaceUUID}}
+	ownInterface := &vswitchd.Interface{UUID: ownInterfaceUUID, Name: "pf0vf0"}
+	// pf0vf0 enslaved in a bond: the Interface keeps its name under a Port
+	// named differently.
+	bondPort := &vswitchd.Port{UUID: bondPortUUID, Name: "bond0",
+		Interfaces: []string{bondMemberInterfaceUUID, otherInterfaceUUID}}
+	bondMemberInterface := &vswitchd.Interface{UUID: bondMemberInterfaceUUID, Name: "pf0vf0"}
+	otherInterface := &vswitchd.Interface{UUID: otherInterfaceUUID, Name: "eth7"}
+
+	tests := []struct {
+		desc            string
+		name            string
+		expectPortNames []string
+		initialOvs      libovsdbtest.TestSetup
+	}{
+		{
+			desc:            "finds the port named after the interface",
+			name:            "pf0vf0",
+			expectPortNames: []string{"pf0vf0"},
+			initialOvs: libovsdbtest.TestSetup{OVSData: []libovsdbtest.TestData{
+				ovs.DeepCopy(),
+				&vswitchd.Bridge{UUID: bridgeUUID, Name: "br-x", Ports: []string{ownPortUUID}},
+				ownPort.DeepCopy(), ownInterface.DeepCopy(),
+			}},
+		},
+		{
+			desc:            "finds the port holding the interface as a member",
+			name:            "pf0vf0",
+			expectPortNames: []string{"bond0"},
+			initialOvs: libovsdbtest.TestSetup{OVSData: []libovsdbtest.TestData{
+				ovs.DeepCopy(),
+				&vswitchd.Bridge{UUID: bridgeUUID, Name: "br-x", Ports: []string{bondPortUUID}},
+				bondPort.DeepCopy(), bondMemberInterface.DeepCopy(), otherInterface.DeepCopy(),
+			}},
+		},
+		{
+			desc:            "returns no ports for an unknown name",
+			name:            "no-such-netdev",
+			expectPortNames: []string{},
+			initialOvs: libovsdbtest.TestSetup{OVSData: []libovsdbtest.TestData{
+				ovs.DeepCopy(),
+				&vswitchd.Bridge{UUID: bridgeUUID, Name: "br-x", Ports: []string{ownPortUUID}},
+				ownPort.DeepCopy(), ownInterface.DeepCopy(),
+			}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			ovsClient, cleanup, err := libovsdbtest.NewOVSTestHarness(tt.initialOvs)
+			if err != nil {
+				t.Fatalf("test: %q failed to set up harness: %v", tt.desc, err)
+			}
+			t.Cleanup(cleanup.Cleanup)
+
+			ports, err := FindPortsForPortOrInterface(ovsClient, tt.name)
+			if err != nil {
+				t.Fatalf("FindPortsForPortOrInterface() error = %v", err)
+			}
+			portNames := make([]string, 0, len(ports))
+			for _, port := range ports {
+				portNames = append(portNames, port.Name)
+			}
+			sort.Strings(portNames)
+			if !reflect.DeepEqual(portNames, tt.expectPortNames) {
+				t.Fatalf("expected ports %v, got %v", tt.expectPortNames, portNames)
 			}
 		})
 	}
@@ -895,6 +976,189 @@ func TestDeletePortWithInterfaces(t *testing.T) {
 			err = DeletePortWithInterfaces(ovsClient, "br-int", tt.portName)
 			if err != nil && !tt.expectErr {
 				t.Fatal(fmt.Errorf("DeletePortWithInterfaces() error = %v", err))
+			}
+			if err == nil && tt.expectErr {
+				t.Fatal("expected error but got nil")
+			}
+
+			matcher := libovsdbtest.HaveData(tt.expectedOvs.OVSData)
+			success, err := matcher.Match(ovsClient)
+			if !success {
+				t.Fatal(fmt.Errorf("test: \"%s\" didn't match expected with actual, err: %v", tt.desc, matcher.FailureMessage(ovsClient)))
+			}
+			if err != nil {
+				t.Fatal(fmt.Errorf("test: \"%s\" encountered error: %v", tt.desc, err))
+			}
+		})
+	}
+}
+
+func TestDeleteMultiplePortsWithInterfaces(t *testing.T) {
+	bridgeUUID := buildNamedUUID()
+	otherBridgeUUID := buildNamedUUID()
+	port1UUID := buildNamedUUID()
+	port2UUID := buildNamedUUID()
+	iface1UUID := buildNamedUUID()
+	iface2UUID := buildNamedUUID()
+	otherPortUUID := buildNamedUUID()
+	otherIfaceUUID := buildNamedUUID()
+
+	port1 := vswitchd.Port{UUID: port1UUID, Name: "del-port-1", Interfaces: []string{iface1UUID}}
+	port2 := vswitchd.Port{UUID: port2UUID, Name: "del-port-2", Interfaces: []string{iface2UUID}}
+	iface1 := vswitchd.Interface{UUID: iface1UUID, Name: "del-port-1", Type: "internal"}
+	iface2 := vswitchd.Interface{UUID: iface2UUID, Name: "del-port-2", Type: "internal"}
+	otherPort := vswitchd.Port{UUID: otherPortUUID, Name: "other-port", Interfaces: []string{otherIfaceUUID}}
+	otherIface := vswitchd.Interface{UUID: otherIfaceUUID, Name: "other-port", Type: "internal"}
+
+	tests := []struct {
+		desc        string
+		portNames   []string
+		expectErr   bool
+		initialOvs  libovsdbtest.TestSetup
+		expectedOvs libovsdbtest.TestSetup
+	}{
+		{
+			desc:      "deletes multiple ports from the bridge in one transaction",
+			portNames: []string{"del-port-1", "del-port-2"},
+			expectErr: false,
+			initialOvs: libovsdbtest.TestSetup{
+				OVSData: []libovsdbtest.TestData{
+					&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{bridgeUUID}},
+					&vswitchd.Bridge{UUID: bridgeUUID, Name: "br-int", Ports: []string{port1UUID, port2UUID}},
+					port1.DeepCopy(), port2.DeepCopy(), iface1.DeepCopy(), iface2.DeepCopy(),
+				},
+			},
+			expectedOvs: libovsdbtest.TestSetup{
+				OVSData: []libovsdbtest.TestData{
+					&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{bridgeUUID}},
+					&vswitchd.Bridge{UUID: bridgeUUID, Name: "br-int"},
+				},
+			},
+		},
+		{
+			desc:      "is idempotent for missing ports and deletes existing ones",
+			portNames: []string{"del-port-1", "no-such-port"},
+			expectErr: false,
+			initialOvs: libovsdbtest.TestSetup{
+				OVSData: []libovsdbtest.TestData{
+					&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{bridgeUUID}},
+					&vswitchd.Bridge{UUID: bridgeUUID, Name: "br-int", Ports: []string{port1UUID}},
+					port1.DeepCopy(), iface1.DeepCopy(),
+				},
+			},
+			expectedOvs: libovsdbtest.TestSetup{
+				OVSData: []libovsdbtest.TestData{
+					&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{bridgeUUID}},
+					&vswitchd.Bridge{UUID: bridgeUUID, Name: "br-int"},
+				},
+			},
+		},
+		{
+			desc:      "skips ports attached to another bridge",
+			portNames: []string{"del-port-1", "other-port"},
+			expectErr: false,
+			initialOvs: libovsdbtest.TestSetup{
+				OVSData: []libovsdbtest.TestData{
+					&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{bridgeUUID, otherBridgeUUID}},
+					&vswitchd.Bridge{UUID: bridgeUUID, Name: "br-int", Ports: []string{port1UUID}},
+					&vswitchd.Bridge{UUID: otherBridgeUUID, Name: "br-other", Ports: []string{otherPortUUID}},
+					port1.DeepCopy(), iface1.DeepCopy(), otherPort.DeepCopy(), otherIface.DeepCopy(),
+				},
+			},
+			expectedOvs: libovsdbtest.TestSetup{
+				OVSData: []libovsdbtest.TestData{
+					&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{bridgeUUID, otherBridgeUUID}},
+					&vswitchd.Bridge{UUID: bridgeUUID, Name: "br-int"},
+					&vswitchd.Bridge{UUID: otherBridgeUUID, Name: "br-other", Ports: []string{otherPortUUID}},
+					otherPort.DeepCopy(), otherIface.DeepCopy(),
+				},
+			},
+		},
+		{
+			desc:      "deduplicates repeated port names",
+			portNames: []string{"del-port-1", "del-port-2", "del-port-1"},
+			expectErr: false,
+			initialOvs: libovsdbtest.TestSetup{
+				OVSData: []libovsdbtest.TestData{
+					&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{bridgeUUID}},
+					&vswitchd.Bridge{UUID: bridgeUUID, Name: "br-int", Ports: []string{port1UUID, port2UUID}},
+					port1.DeepCopy(), port2.DeepCopy(), iface1.DeepCopy(), iface2.DeepCopy(),
+				},
+			},
+			expectedOvs: libovsdbtest.TestSetup{
+				OVSData: []libovsdbtest.TestData{
+					&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{bridgeUUID}},
+					&vswitchd.Bridge{UUID: bridgeUUID, Name: "br-int"},
+				},
+			},
+		},
+		{
+			desc:      "is a no-op when the named bridge does not exist",
+			portNames: []string{"del-port-1"},
+			expectErr: false,
+			initialOvs: libovsdbtest.TestSetup{
+				OVSData: []libovsdbtest.TestData{
+					&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{otherBridgeUUID}},
+					&vswitchd.Bridge{UUID: otherBridgeUUID, Name: "br-other", Ports: []string{otherPortUUID}},
+					otherPort.DeepCopy(), otherIface.DeepCopy(),
+				},
+			},
+			expectedOvs: libovsdbtest.TestSetup{
+				OVSData: []libovsdbtest.TestData{
+					&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{otherBridgeUUID}},
+					&vswitchd.Bridge{UUID: otherBridgeUUID, Name: "br-other", Ports: []string{otherPortUUID}},
+					otherPort.DeepCopy(), otherIface.DeepCopy(),
+				},
+			},
+		},
+		{
+			desc:      "is a no-op when all requested ports are missing",
+			portNames: []string{"no-such-port-1", "no-such-port-2"},
+			expectErr: false,
+			initialOvs: libovsdbtest.TestSetup{
+				OVSData: []libovsdbtest.TestData{
+					&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{bridgeUUID}},
+					&vswitchd.Bridge{UUID: bridgeUUID, Name: "br-int"},
+				},
+			},
+			expectedOvs: libovsdbtest.TestSetup{
+				OVSData: []libovsdbtest.TestData{
+					&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{bridgeUUID}},
+					&vswitchd.Bridge{UUID: bridgeUUID, Name: "br-int"},
+				},
+			},
+		},
+		{
+			desc:      "is a no-op when no port names are provided",
+			portNames: nil,
+			expectErr: false,
+			initialOvs: libovsdbtest.TestSetup{
+				OVSData: []libovsdbtest.TestData{
+					&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{bridgeUUID}},
+					&vswitchd.Bridge{UUID: bridgeUUID, Name: "br-int", Ports: []string{port1UUID, port2UUID}},
+					port1.DeepCopy(), port2.DeepCopy(), iface1.DeepCopy(), iface2.DeepCopy(),
+				},
+			},
+			expectedOvs: libovsdbtest.TestSetup{
+				OVSData: []libovsdbtest.TestData{
+					&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{bridgeUUID}},
+					&vswitchd.Bridge{UUID: bridgeUUID, Name: "br-int", Ports: []string{port1UUID, port2UUID}},
+					port1.DeepCopy(), port2.DeepCopy(), iface1.DeepCopy(), iface2.DeepCopy(),
+				},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			ovsClient, cleanup, err := libovsdbtest.NewOVSTestHarness(tt.initialOvs)
+			if err != nil {
+				t.Fatalf("test: \"%s\" failed to set up test harness: %v", tt.desc, err)
+			}
+			t.Cleanup(cleanup.Cleanup)
+
+			err = DeleteMultiplePortsWithInterfaces(ovsClient, "br-int", tt.portNames...)
+			if err != nil && !tt.expectErr {
+				t.Fatal(fmt.Errorf("DeleteMultiplePortsWithInterfaces() error = %v", err))
 			}
 			if err == nil && tt.expectErr {
 				t.Fatal("expected error but got nil")

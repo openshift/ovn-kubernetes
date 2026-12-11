@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
 	"reflect"
 	"strings"
@@ -31,6 +32,14 @@ import (
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 )
+
+func init() {
+	// Disable VF collection for package-level link operations; it is costly on PFs
+	// with many VFs and unnecessary.
+	if err := netlink.ConfigureHandle(netlink.HandleOptions{DisableVFInfoCollection: true}); err != nil {
+		panic(fmt.Sprintf("failed to configure netlink package handle: %v", err))
+	}
+}
 
 type NetLinkOps interface {
 	LinkList() ([]netlink.Link, error)
@@ -58,6 +67,7 @@ type NetLinkOps interface {
 	RouteAdd(route *netlink.Route) error
 	RouteReplace(route *netlink.Route) error
 	RouteListFiltered(family int, filter *netlink.Route, filterMask uint64) ([]netlink.Route, error)
+	RouteListFilteredIter(family int, filter *netlink.Route, filterMask uint64, f func(netlink.Route) bool) error
 	RuleListFiltered(family int, filter *netlink.Rule, filterMask uint64) ([]netlink.Rule, error)
 	RuleAdd(rule *netlink.Rule) error
 	RuleDel(rule *netlink.Rule) error
@@ -96,6 +106,28 @@ type defaultNetLinkOps struct {
 var netLinkOps NetLinkOps = &defaultNetLinkOps{}
 
 // SetNetLinkOpMockInst method would be used by unit tests in other packages
+// LinkByNameOrAlias returns the link named name, falling back to the link
+// whose alias matches name. Callers that rename a link record its original
+// name as the alias so it can be found and renamed back later; name-based
+// resolution (e.g. simulated DPU netdevices, which have no PCI identity)
+// needs the fallback to survive such renames.
+func LinkByNameOrAlias(name string) (netlink.Link, error) {
+	link, err := GetNetLinkOps().LinkByName(name)
+	if err != nil && GetNetLinkOps().IsLinkNotFoundError(err) {
+		links, listErr := GetNetLinkOps().LinkList()
+		if listErr != nil {
+			return nil, fmt.Errorf("link %s not found and listing links failed: %v", name, listErr)
+		}
+		for _, l := range links {
+			if attrs := l.Attrs(); attrs != nil && attrs.Alias == name {
+				klog.Infof("Resolved netdevice %s by alias on link %s", name, attrs.Name)
+				return l, nil
+			}
+		}
+	}
+	return link, err
+}
+
 func SetNetLinkOpMockInst(mockInst NetLinkOps) {
 	netLinkOps = mockInst
 }
@@ -233,6 +265,10 @@ func (defaultNetLinkOps) RouteReplace(route *netlink.Route) error {
 
 func (defaultNetLinkOps) RouteListFiltered(family int, filter *netlink.Route, filterMask uint64) ([]netlink.Route, error) {
 	return netlink.RouteListFiltered(family, filter, filterMask)
+}
+
+func (defaultNetLinkOps) RouteListFilteredIter(family int, filter *netlink.Route, filterMask uint64, f func(netlink.Route) bool) error {
+	return netlink.RouteListFilteredIter(family, filter, filterMask, f)
 }
 
 func (defaultNetLinkOps) RuleListFiltered(family int, filter *netlink.Rule, filterMask uint64) ([]netlink.Rule, error) {
@@ -1091,6 +1127,13 @@ func SetRPFilterLooseModeForInterface(ifName string) error {
 
 // SetIPv6KeepAddrOnDownForInterface preserves global IPv6 addresses when an
 // interface changes state while it is attached to or detached from a VRF.
+// IsIPv6SysctlSupported reports whether the kernel exposes IPv6 sysctls: a
+// kernel with IPv6 disabled (ipv6.disable=1) has no /proc/sys/net/ipv6 tree.
+func IsIPv6SysctlSupported() bool {
+	_, err := os.Stat("/proc/sys/net/ipv6")
+	return err == nil
+}
+
 func SetIPv6KeepAddrOnDownForInterface(ifName string) error {
 	setVal := fmt.Sprintf("net.ipv6.conf.%s.keep_addr_on_down = 1", sysctlIfName(ifName))
 	stdout, stderr, err := RunSysctl("-w", setVal)
@@ -1099,4 +1142,50 @@ func SetIPv6KeepAddrOnDownForInterface(ifName string) error {
 			ifName, stdout, stderr, err)
 	}
 	return nil
+}
+
+// FilterRoutesByIfIndex sieves the provided routes to those that reference
+// the provided interface index. Filtering with netlink.RT_FILTER_OIF instead
+// would miss multipath routes, whose interfaces are carried in the nexthops
+// of Route.MultiPath while the top-level LinkIndex is 0.
+// FilterRoutesByIfIndex will return:
+//
+//	a) if ifIdx <= 0: routesUnfiltered
+//	b) else: a filtered list of routes
+//
+// The filter works as follows:
+//
+//	i)  return routes with LinkIndex == ifIdx
+//	ii) return routes with LinkIndex == 0 and where *all* MultiPaths have LinkIndex == ifIdx
+//
+// That also means: if a MultiPath route points out different interfaces,
+// then skip that route and do not return it.
+func FilterRoutesByIfIndex(routesUnfiltered []netlink.Route, ifIdx int) []netlink.Route {
+	if ifIdx <= 0 {
+		return routesUnfiltered
+	}
+	var routes []netlink.Route
+	for _, r := range routesUnfiltered {
+		if r.LinkIndex == ifIdx ||
+			multipathRouteMatchesIfIndex(r, ifIdx) {
+			routes = append(routes, r)
+		}
+	}
+	return routes
+}
+
+// multipathRouteMatchesIfIndex is a helper for FilterRoutesByIfIndex.
+func multipathRouteMatchesIfIndex(r netlink.Route, ifIdx int) bool {
+	if r.LinkIndex != 0 {
+		return false
+	}
+	if len(r.MultiPath) == 0 {
+		return false
+	}
+	for _, mr := range r.MultiPath {
+		if mr.LinkIndex != ifIdx {
+			return false
+		}
+	}
+	return true
 }

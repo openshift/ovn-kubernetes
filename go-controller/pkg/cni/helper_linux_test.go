@@ -20,9 +20,15 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
+	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ktypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/kubernetes/fake"
+	corev1listers "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	kexec "k8s.io/utils/exec"
 	"sigs.k8s.io/knftables"
 
@@ -42,7 +48,9 @@ func TestRenameLink(t *testing.T) {
 	mockNetLinkOps := new(util_mocks.NetLinkOps)
 	mockLink := new(netlink_mocks.Link)
 	// below sets the `netLinkOps` in util/net_linux.go to a mock instance for purpose of unit tests execution
+	origNetLinkOps := util.GetNetLinkOps()
 	util.SetNetLinkOpMockInst(mockNetLinkOps)
+	t.Cleanup(func() { util.SetNetLinkOpMockInst(origNetLinkOps) })
 
 	tests := []struct {
 		desc                 string
@@ -125,7 +133,9 @@ func TestMoveIfToNetns(t *testing.T) {
 	mockNetNS := new(cni_ns_mocks.NetNS)
 	mockLink := new(netlink_mocks.Link)
 	// below sets the `netLinkOps` in util/net_linux.go to a mock instance for purpose of unit tests execution
+	origNetLinkOps := util.GetNetLinkOps()
 	util.SetNetLinkOpMockInst(mockNetLinkOps)
+	t.Cleanup(func() { util.SetNetLinkOpMockInst(origNetLinkOps) })
 
 	tests := []struct {
 		desc                 string
@@ -193,7 +203,9 @@ func TestSafeMoveIfToNetns(t *testing.T) {
 	mockNetNS := new(cni_ns_mocks.NetNS)
 	mockLink := new(netlink_mocks.Link)
 	// below sets the `netLinkOps` in util/net_linux.go to a mock instance for purpose of unit tests execution
+	origNetLinkOps := util.GetNetLinkOps()
 	util.SetNetLinkOpMockInst(mockNetLinkOps)
+	t.Cleanup(func() { util.SetNetLinkOpMockInst(origNetLinkOps) })
 
 	tests := []struct {
 		desc                 string
@@ -273,7 +285,9 @@ func TestSetupNetwork(t *testing.T) {
 	mockNetLinkOps := new(util_mocks.NetLinkOps)
 	mockLink := new(netlink_mocks.Link)
 	// below sets the `netLinkOps` in util/net_linux.go to a mock instance for purpose of unit tests execution
+	origNetLinkOps := util.GetNetLinkOps()
 	util.SetNetLinkOpMockInst(mockNetLinkOps)
+	t.Cleanup(func() { util.SetNetLinkOpMockInst(origNetLinkOps) })
 
 	tests := []struct {
 		desc                 string
@@ -447,7 +461,9 @@ func TestSetupInterface(t *testing.T) {
 	mockNetLinkOps := new(util_mocks.NetLinkOps)
 	mockNS := new(cni_ns_mocks.NetNS)
 	// below sets the `netLinkOps` in util/net_linux.go to a mock instance for purpose of unit tests execution
+	origNetLinkOps := util.GetNetLinkOps()
 	util.SetNetLinkOpMockInst(mockNetLinkOps)
+	t.Cleanup(func() { util.SetNetLinkOpMockInst(origNetLinkOps) })
 
 	/* Need the below to test the Do() function that requires root and needs to be figured out
 	testOSNameSpace, err := ns.GetCurrentNS()
@@ -526,9 +542,15 @@ func TestSetupSriovInterface(t *testing.T) {
 	mockKexecIface := new(mock_k8s_io_utils_exec.Interface)
 	mockCmd := new(mock_k8s_io_utils_exec.Cmd)
 	// below sets the `netLinkOps` in util/net_linux.go to a mock instance for purpose of unit tests execution
+	origNetLinkOps := util.GetNetLinkOps()
+	origSriovnetOps := util.GetSriovnetOps()
 	util.SetNetLinkOpMockInst(mockNetLinkOps)
 	// set `sriovnetOps` in util/sriovnet_linux.go to a mock instance for unit tests execution
 	util.SetSriovnetOpsInst(mockSriovnetOps)
+	t.Cleanup(func() {
+		util.SetNetLinkOpMockInst(origNetLinkOps)
+		util.SetSriovnetOpsInst(origSriovnetOps)
+	})
 
 	res, err := sriovnet.GetUplinkRepresentor("0000:01:00.0")
 	t.Log(res, err)
@@ -565,6 +587,25 @@ func TestSetupSriovInterface(t *testing.T) {
 		runnerInstance       kexec.Interface
 	}{
 		{
+			desc:         "test code path when LinkSetAlias() returns error",
+			inpNetNS:     mockNS,
+			inpContID:    "35b82dbe2c39768d9874861aee38cf569766d4855b525ae02bff2bfbda73392a",
+			inpIfaceName: "eth0",
+			inpPodIfaceInfo: &PodInterfaceInfo{
+				PodAnnotation: util.PodAnnotation{},
+				MTU:           1500,
+				NetdevName:    "en01",
+			},
+			inpPCIAddrs:        "0000:03:00.1",
+			errExp:             true,
+			sriovOpsMockHelper: []ovntest.TestifyMockHelper{},
+			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{fmt.Errorf("mock error")}},
+			},
+			runnerInstance: mockKexecIface,
+		},
+		{
 			desc:         "test code path when moveIfToNetns() returns error",
 			inpNetNS:     mockNS,
 			inpContID:    "35b82dbe2c39768d9874861aee38cf569766d4855b525ae02bff2bfbda73392a",
@@ -578,6 +619,8 @@ func TestSetupSriovInterface(t *testing.T) {
 			errExp:             true,
 			sriovOpsMockHelper: []ovntest.TestifyMockHelper{},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{nil, fmt.Errorf("mock error")}},
 			},
 			runnerInstance: mockKexecIface,
@@ -596,6 +639,8 @@ func TestSetupSriovInterface(t *testing.T) {
 			errExp:             true,
 			sriovOpsMockHelper: []ovntest.TestifyMockHelper{},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
 			},
@@ -625,6 +670,8 @@ func TestSetupSriovInterface(t *testing.T) {
 			},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
 			},
 			nsMockHelper: []ovntest.TestifyMockHelper{
@@ -652,6 +699,8 @@ func TestSetupSriovInterface(t *testing.T) {
 				{OnCallMethodName: "GetVfIndexByPciAddress", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{-1, fmt.Errorf("mock error")}},
 			},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
 			},
@@ -682,6 +731,8 @@ func TestSetupSriovInterface(t *testing.T) {
 			},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
 			},
 			nsMockHelper: []ovntest.TestifyMockHelper{
@@ -711,6 +762,8 @@ func TestSetupSriovInterface(t *testing.T) {
 				{OnCallMethodName: "GetVfIndexByPciAddress", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{0, nil}},
 			},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
 				// The below two mock calls are needed for the moveIfToNetns() call that internally invokes them
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
@@ -746,6 +799,8 @@ func TestSetupSriovInterface(t *testing.T) {
 				{OnCallMethodName: "GetVfIndexByPciAddress", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{0, nil}},
 			},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
 				// The below two mock calls are needed for the moveIfToNetns() call that internally invokes them
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
@@ -782,6 +837,8 @@ func TestSetupSriovInterface(t *testing.T) {
 			sriovOpsMockHelper: []ovntest.TestifyMockHelper{},
 			runnerInstance:     mockKexecIface,
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
 				// The below two mock calls are needed for the moveIfToNetns() call that internally invokes them
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
@@ -809,6 +866,8 @@ func TestSetupSriovInterface(t *testing.T) {
 			errExp:             true,
 			sriovOpsMockHelper: []ovntest.TestifyMockHelper{},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
 				// The below two mock calls are needed for the moveIfToNetns() call that internally invokes them
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
@@ -832,6 +891,8 @@ func TestSetupSriovInterface(t *testing.T) {
 			errExp:             true,
 			sriovOpsMockHelper: []ovntest.TestifyMockHelper{},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
 				// The below two mock calls are needed for the moveIfToNetns() call that internally invokes them
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
@@ -856,6 +917,8 @@ func TestSetupSriovInterface(t *testing.T) {
 			errExp:             true,
 			sriovOpsMockHelper: []ovntest.TestifyMockHelper{},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
 				// The below two mock calls are needed for the moveIfToNetns() call that internally invokes them
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
@@ -881,6 +944,8 @@ func TestSetupSriovInterface(t *testing.T) {
 			errExp:             true,
 			sriovOpsMockHelper: []ovntest.TestifyMockHelper{},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
 				// The below two mock calls are needed for the moveIfToNetns() call that internally invokes them
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
@@ -907,6 +972,8 @@ func TestSetupSriovInterface(t *testing.T) {
 			errExp:             true,
 			sriovOpsMockHelper: []ovntest.TestifyMockHelper{},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
 				// The below two mock calls are needed for the moveIfToNetns() call that internally invokes them
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
@@ -934,6 +1001,8 @@ func TestSetupSriovInterface(t *testing.T) {
 			errExp:             true,
 			sriovOpsMockHelper: []ovntest.TestifyMockHelper{},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
 				// The below two mock calls are needed for the moveIfToNetns() call that internally invokes them
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
@@ -962,6 +1031,8 @@ func TestSetupSriovInterface(t *testing.T) {
 			errExp:             true,
 			sriovOpsMockHelper: []ovntest.TestifyMockHelper{},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
 				// The below two mock calls are needed for the moveIfToNetns() call that internally invokes them
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
@@ -991,6 +1062,8 @@ func TestSetupSriovInterface(t *testing.T) {
 			errExp:             true,
 			sriovOpsMockHelper: []ovntest.TestifyMockHelper{},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
 				// The below two mock calls are needed for the moveIfToNetns() call that internally invokes them
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
@@ -1023,6 +1096,8 @@ func TestSetupSriovInterface(t *testing.T) {
 			errExp:             true,
 			sriovOpsMockHelper: []ovntest.TestifyMockHelper{},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
 				// The below two mock calls are needed for the moveIfToNetns() call that internally invokes them
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
@@ -1060,6 +1135,8 @@ func TestSetupSriovInterface(t *testing.T) {
 			errExp:             true,
 			sriovOpsMockHelper: []ovntest.TestifyMockHelper{},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
 				// The below two mock calls are needed for the moveIfToNetns() call that internally invokes them
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
@@ -1103,6 +1180,8 @@ func TestSetupSriovInterface(t *testing.T) {
 			errExp:             true,
 			sriovOpsMockHelper: []ovntest.TestifyMockHelper{},
 			netLinkOpsMockHelper: []ovntest.TestifyMockHelper{
+				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
+				{OnCallMethodName: "LinkSetAlias", OnCallMethodArgType: []string{"*mocks.Link", "string"}, RetArgList: []interface{}{nil}},
 				// The below two mock calls are needed for the moveIfToNetns() call that internally invokes them
 				{OnCallMethodName: "LinkByName", OnCallMethodArgType: []string{"string"}, RetArgList: []interface{}{mockLink, nil}},
 				{OnCallMethodName: "LinkSetNsFd", OnCallMethodArgType: []string{"*mocks.Link", "int"}, RetArgList: []interface{}{nil}},
@@ -1162,7 +1241,9 @@ func TestPodRequest_deletePodConntrack(t *testing.T) {
 	mockTypeResult := new(cni_type_mocks.Result)
 	mockNetLinkOps := new(util_mocks.NetLinkOps)
 	// below sets the `netLinkOps` in util/net_linux.go to a mock instance for purpose of unit tests execution
+	origNetLinkOps := util.GetNetLinkOps()
 	util.SetNetLinkOpMockInst(mockNetLinkOps)
+	t.Cleanup(func() { util.SetNetLinkOpMockInst(origNetLinkOps) })
 	tests := []struct {
 		desc                 string
 		inpPodRequest        PodRequest
@@ -1244,8 +1325,317 @@ func TestPodRequest_deletePodConntrack(t *testing.T) {
 					}
 				}
 			}
-			tc.inpPodRequest.deletePodConntrack()
+			tc.inpPodRequest.deletePodConntrack(nil, nil)
 			mockTypeResult.AssertExpectations(t)
+		})
+	}
+}
+
+func TestPodRequest_migrationPreservedIPs(t *testing.T) {
+	const (
+		ns      = "kv-live-migration-84"
+		vmName  = "vm1"
+		srcName = "virt-launcher-vm1-source"
+		tgtName = "virt-launcher-vm1-target"
+		udnNAD  = ns + "/net1"
+
+		// The default-network IPs are pod-specific: the cluster default
+		// network allocates per-node subnets, so they are never preserved
+		// across live migration and are released with their pod.
+		srcDefaultIPv4 = "10.244.1.4"
+		tgtDefaultIPv4 = "10.244.2.20"
+
+		// The (dual-stack) UDN IPs are common to source and target pods:
+		// they are preserved across live migration via the IPAMClaim.
+		commonUDNIPv4 = "10.100.200.5"
+		commonUDNIPv6 = "fd10:0:2b:f000::5"
+	)
+
+	var (
+		migrationTargetReadyAnnotation = map[string]string{
+			kubevirtv1.MigrationTargetReadyTimestamp: "2026-06-29T06:14:48Z",
+		}
+	)
+
+	// podNetworksAnnotation renders the OVN pod-networks annotation wire
+	// format for the given NAD key -> IPs (CIDR) mapping.
+	podNetworksAnnotation := func(networks map[string][]string) string {
+		podNetworks := map[string]map[string][]string{}
+		for nad, ips := range networks {
+			podNetworks[nad] = map[string][]string{"ip_addresses": ips}
+		}
+		raw, err := json.Marshal(podNetworks)
+		require.NoError(t, err)
+		return string(raw)
+	}
+
+	srcNetworks := map[string][]string{
+		"default": {srcDefaultIPv4 + "/24"},
+		udnNAD:    {commonUDNIPv4 + "/24", commonUDNIPv6 + "/64"},
+	}
+
+	tgtNetworks := map[string][]string{
+		"default": {tgtDefaultIPv4 + "/24"},
+		udnNAD:    {commonUDNIPv4 + "/24", commonUDNIPv6 + "/64"},
+	}
+
+	tgtNetworksIPv6Only := map[string][]string{
+		"default": {tgtDefaultIPv4 + "/24"},
+		udnNAD:    {commonUDNIPv6 + "/64"},
+	}
+
+	// virtPod builds a virt-launcher pod for vm1 with the given annotations,
+	// pod phase (defaulting to Running) and OVN pod-networks annotation (NAD key -> IPs in CIDR
+	// format). The target pod gets a later creation timestamp than the
+	// source, since DiscoverLiveMigrationStatus relies on creation time
+	// ordering to tell them apart.
+	virtPod := func(name string, anns map[string]string, phase corev1.PodPhase, networks map[string][]string) *corev1.Pod {
+		if anns == nil {
+			anns = map[string]string{}
+		}
+		if phase == "" {
+			phase = corev1.PodRunning
+		}
+		anns[kubevirtv1.DomainAnnotation] = vmName
+		anns[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = ""
+		if networks != nil {
+			anns[ovntypes.OvnPodAnnotationName] = podNetworksAnnotation(networks)
+		}
+		creation := metav1.NewTime(time.Date(2026, 6, 29, 6, 0, 0, 0, time.UTC))
+		if name == tgtName {
+			creation = metav1.NewTime(creation.Add(time.Minute))
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              name,
+				Namespace:         ns,
+				UID:               ktypes.UID(name),
+				CreationTimestamp: creation,
+				Labels:            map[string]string{kubevirtv1.AppLabel: "virt-launcher", kubevirtv1.VirtualMachineNameLabel: vmName},
+				Annotations:       anns,
+			},
+		}
+		pod.Status.Phase = phase
+		return pod
+	}
+
+	nonVMPod := func(name string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: ktypes.UID(name)}}
+	}
+
+	newLister := func(pods ...*corev1.Pod) corev1listers.PodLister {
+		indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		for _, p := range pods {
+			require.NoError(t, indexer.Add(p))
+		}
+		return corev1listers.NewPodLister(indexer)
+	}
+
+	tests := []struct {
+		desc     string
+		podName  string
+		lister   corev1listers.PodLister
+		expected sets.Set[string]
+	}{
+		{
+			desc:     "nil lister (unprivileged shim) -> nothing preserved, flush all",
+			lister:   nil,
+			expected: sets.New[string](),
+		},
+		{
+			desc:     "pod not in lister -> nothing preserved, flush all",
+			lister:   newLister(virtPod(tgtName, migrationTargetReadyAnnotation, "", tgtNetworks)),
+			expected: sets.New[string](),
+		},
+		{
+			desc:     "single VM pod, no migration -> nothing preserved, flush all",
+			lister:   newLister(virtPod(srcName, nil, "", srcNetworks)),
+			expected: sets.New[string](),
+		},
+		{
+			desc:     "non-VM pod -> nothing preserved, flush all",
+			lister:   newLister(nonVMPod(srcName)),
+			expected: sets.New[string](),
+		},
+		{
+			desc:   "migration in progress -> only the shared UDN IPs preserved (dual-stack), default-network IPs not preserved",
+			lister: newLister(virtPod(srcName, nil, "", srcNetworks), virtPod(tgtName, nil, "", tgtNetworks)),
+			// Default-network IPs come from per-node subnets and move with
+			// the pod, not with the VM: the source one is genuinely released
+			// and the target one is excluded from the preserved set.
+			expected: sets.New(commonUDNIPv4, commonUDNIPv6),
+		},
+		{
+			desc:     "migration target ready -> shared UDN IPs preserved (dual-stack)",
+			lister:   newLister(virtPod(srcName, nil, "", srcNetworks), virtPod(tgtName, migrationTargetReadyAnnotation, "", tgtNetworks)),
+			expected: sets.New(commonUDNIPv4, commonUDNIPv6),
+		},
+		{
+			desc:     "migration in progress, IPv6-only UDN -> IPv6 preserved",
+			lister:   newLister(virtPod(srcName, nil, "", srcNetworks), virtPod(tgtName, nil, "", tgtNetworksIPv6Only)),
+			expected: sets.New(commonUDNIPv6),
+		},
+		{
+			desc:     "migration in progress, target without OVN annotation -> nothing preserved, flush all",
+			lister:   newLister(virtPod(srcName, nil, "", srcNetworks), virtPod(tgtName, nil, "", nil)),
+			expected: sets.New[string](),
+		},
+		{
+			desc:     "migration failed (target completed, source living) -> nothing preserved, flush all",
+			lister:   newLister(virtPod(srcName, nil, "", srcNetworks), virtPod(tgtName, nil, corev1.PodSucceeded, tgtNetworks)),
+			expected: sets.New[string](),
+		},
+		{
+			desc:    "deleting the failed migration target -> shared UDN IPs preserved",
+			podName: tgtName,
+			lister:  newLister(virtPod(srcName, nil, "", srcNetworks), virtPod(tgtName, nil, corev1.PodSucceeded, tgtNetworks)),
+			// The migration failed and the source pod keeps hosting the VM:
+			// its UDN established connections must not be broken. Its
+			// default-network IP is not at risk from the target's DEL (it
+			// lives on another node's subnet and cannot appear in the
+			// target's PrevResult), so it is not in the preserved set.
+			expected: sets.New(commonUDNIPv4, commonUDNIPv6),
+		},
+	}
+
+	for i, tc := range tests {
+		t.Run(fmt.Sprintf("%d:%s", i, tc.desc), func(t *testing.T) {
+			podName := tc.podName
+			if podName == "" {
+				podName = srcName
+			}
+			var pod *corev1.Pod
+			if tc.lister != nil {
+				pod, _ = tc.lister.Pods(ns).Get(podName)
+			}
+			pr := &PodRequest{
+				PodNamespace: ns,
+				PodName:      podName,
+				nadKey:       ovntypes.DefaultNetworkName,
+			}
+			require.Equal(t, tc.expected, pr.migrationPreservedIPs(tc.lister, pod))
+		})
+	}
+}
+
+// TestPodRequest_deletePodConntrackLiveMigration asserts that deletePodConntrack
+// suppresses the conntrack flush exactly for the IPs preserved on the live
+// migration target pod, while still flushing the released ones.
+func TestPodRequest_deletePodConntrackLiveMigration(t *testing.T) {
+	const (
+		ns      = "kv-live-migration-84"
+		vmName  = "vm1"
+		srcName = "virt-launcher-vm1-source"
+		tgtName = "virt-launcher-vm1-target"
+		udnNAD  = ns + "/net1"
+	)
+	// The target pod gets a later creation timestamp than the source, since
+	// DiscoverLiveMigrationStatus relies on creation time ordering to tell
+	// them apart.
+	virtPod := func(name string, networks string) *corev1.Pod {
+		creation := metav1.NewTime(time.Date(2026, 6, 29, 6, 0, 0, 0, time.UTC))
+		if name == tgtName {
+			creation = metav1.NewTime(creation.Add(time.Minute))
+		}
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              name,
+				Namespace:         ns,
+				UID:               ktypes.UID(name),
+				CreationTimestamp: creation,
+				Labels:            map[string]string{kubevirtv1.AppLabel: "virt-launcher", kubevirtv1.VirtualMachineNameLabel: vmName},
+				Annotations: map[string]string{
+					kubevirtv1.DomainAnnotation:                             vmName,
+					kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation: "",
+					ovntypes.OvnPodAnnotationName:                           networks,
+				},
+			},
+		}
+	}
+	newLister := func(pods ...*corev1.Pod) corev1listers.PodLister {
+		indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		for _, p := range pods {
+			require.NoError(t, indexer.Add(p))
+		}
+		return corev1listers.NewPodLister(indexer)
+	}
+	// The pod being torn down owns the released default-network IPv4 address
+	// plus the dual-stack UDN addresses preserved on the migration target.
+	newPodRequest := func(t *testing.T) *PodRequest {
+		t.Helper()
+		prevResult := &current.Result{
+			CNIVersion: "1.1.0",
+			Interfaces: []*current.Interface{{Name: "eth0", Sandbox: "blah"}, {Name: "ovn-udn1", Sandbox: "blah"}},
+			IPs: []*current.IPConfig{
+				{Interface: &[]int{0}[0], Address: *ovntest.MustParseIPNet("10.244.1.4/24")},
+				{Interface: &[]int{1}[0], Address: *ovntest.MustParseIPNet("10.100.200.5/24")},
+				{Interface: &[]int{1}[0], Address: *ovntest.MustParseIPNet("fd10:0:2b:f000::5/64")},
+			},
+		}
+		raw, err := json.Marshal(prevResult)
+		require.NoError(t, err)
+		parsedResult, err := current.NewResult(raw)
+		require.NoError(t, err)
+		return &PodRequest{
+			PodNamespace: ns,
+			PodName:      srcName,
+			nadKey:       ovntypes.DefaultNetworkName,
+			CNIConf: &ovncnitypes.NetConf{
+				NetConf: cnitypes.NetConf{
+					PrevResult: parsedResult,
+				},
+			},
+		}
+	}
+	srcNetworks := `{"default":{"ip_addresses":["10.244.1.4/24"]},"` + udnNAD + `":{"ip_addresses":["10.100.200.5/24","fd10:0:2b:f000::5/64"]}}`
+	tgtNetworks := `{"default":{"ip_addresses":["10.244.2.20/24"]},"` + udnNAD + `":{"ip_addresses":["10.100.200.5/24","fd10:0:2b:f000::5/64"]}}`
+
+	for _, tc := range []struct {
+		name                 string
+		withBridgeAnnotation bool
+	}{
+		{name: "with legacy bridge migration annotation", withBridgeAnnotation: true},
+		{name: "without legacy bridge migration annotation (primary UDN l2bridge)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := virtPod(srcName, srcNetworks)
+			target := virtPod(tgtName, tgtNetworks)
+			if !tc.withBridgeAnnotation {
+				delete(source.Annotations, kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation)
+				delete(target.Annotations, kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation)
+			}
+
+			t.Run("live migration in progress: flushes only the released IP, keeps the preserved dual-stack UDN IPs", func(t *testing.T) {
+				mockNetLinkOps := new(util_mocks.NetLinkOps)
+				util.SetNetLinkOpMockInst(mockNetLinkOps)
+				t.Cleanup(util.ResetNetLinkOpMockInst)
+				// Only the released default-network IPv4 address is flushed; no
+				// IPv6 flush at all since the only IPv6 address is preserved.
+				mockNetLinkOps.On("ConntrackDeleteFilters", netlink.ConntrackTableType(netlink.ConntrackTable), netlink.InetFamily(netlink.FAMILY_V4), mock.Anything).
+					Return(uint(1), nil).Once()
+
+				lister := newLister(source, target)
+				newPodRequest(t).deletePodConntrack(lister, source)
+
+				mockNetLinkOps.AssertExpectations(t)
+				mockNetLinkOps.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 1)
+			})
+
+			t.Run("no other living VM pod: flushes all the IPs", func(t *testing.T) {
+				mockNetLinkOps := new(util_mocks.NetLinkOps)
+				util.SetNetLinkOpMockInst(mockNetLinkOps)
+				t.Cleanup(util.ResetNetLinkOpMockInst)
+				mockNetLinkOps.On("ConntrackDeleteFilters", netlink.ConntrackTableType(netlink.ConntrackTable), netlink.InetFamily(netlink.FAMILY_V4), mock.Anything).
+					Return(uint(1), nil).Twice()
+				mockNetLinkOps.On("ConntrackDeleteFilters", netlink.ConntrackTableType(netlink.ConntrackTable), netlink.InetFamily(netlink.FAMILY_V6), mock.Anything).
+					Return(uint(1), nil).Once()
+
+				lister := newLister(source)
+				newPodRequest(t).deletePodConntrack(lister, source)
+
+				mockNetLinkOps.AssertExpectations(t)
+				mockNetLinkOps.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 3)
+			})
 		})
 	}
 }
@@ -1255,8 +1645,14 @@ func TestConfigureOVS(t *testing.T) {
 	mockNetLinkOps := new(util_mocks.NetLinkOps)
 	mockSriovnetOps := new(util_mocks.SriovnetOps)
 
+	origNetLinkOps := util.GetNetLinkOps()
+	origSriovnetOps := util.GetSriovnetOps()
 	util.SetNetLinkOpMockInst(mockNetLinkOps)
 	util.SetSriovnetOpsInst(mockSriovnetOps)
+	t.Cleanup(func() {
+		util.SetNetLinkOpMockInst(origNetLinkOps)
+		util.SetSriovnetOpsInst(origSriovnetOps)
+	})
 
 	vfPciAddress := "0000:c5:03.1"
 	fakeIP := "192.168.1.1/24"
@@ -1579,8 +1975,14 @@ func TestConfigureOVS_getPfEncapIpWithError(t *testing.T) {
 	mockNetLinkOps := new(util_mocks.NetLinkOps)
 	mockSriovnetOps := new(util_mocks.SriovnetOps)
 
+	origNetLinkOps := util.GetNetLinkOps()
+	origSriovnetOps := util.GetSriovnetOps()
 	util.SetNetLinkOpMockInst(mockNetLinkOps)
 	util.SetSriovnetOpsInst(mockSriovnetOps)
+	t.Cleanup(func() {
+		util.SetNetLinkOpMockInst(origNetLinkOps)
+		util.SetSriovnetOpsInst(origSriovnetOps)
+	})
 
 	vfPciAddress := "0000:c5:03.1"
 	fakeIP := "192.168.1.1/24"
@@ -1748,4 +2150,160 @@ func genIfaceID(podNamespace, podName string) string {
 
 func genOfctlDumpFlowsCmd(queryStr string) string {
 	return fmt.Sprintf("ovs-ofctl --timeout=10 --no-stats --strict dump-flows br-int %s", queryStr)
+}
+
+func TestReturnSimulatedNetdevsToHost(t *testing.T) {
+	linkWith := func(name, alias string) *netlink_mocks.Link {
+		link := new(netlink_mocks.Link)
+		link.On("Attrs").Return(&netlink.LinkAttrs{Name: name, Alias: alias, Index: 4})
+		return link
+	}
+
+	tests := []struct {
+		desc string
+		// links present in the pod netns, keyed by name -> alias
+		links        [][2]string
+		linkListErr  error
+		netlinkFails string // netlink op that returns an error, if any
+		expRenames   map[string]string
+		expMoved     []string
+		errExp       bool
+	}{
+		{
+			desc:  "no simulated netdevs is a no-op",
+			links: [][2]string{{"lo", ""}, {"eth0", ""}},
+		},
+		{
+			desc:       "primary UDN netdev restored from the link alias",
+			links:      [][2]string{{"lo", ""}, {primaryUDNIfName, "eth0-5"}},
+			expRenames: map[string]string{primaryUDNIfName: "eth0-5"},
+			expMoved:   []string{primaryUDNIfName},
+		},
+		{
+			desc:     "netdev left under its simulated name is moved without a rename",
+			links:    [][2]string{{"eth0-5", ""}},
+			expMoved: []string{"eth0-5"},
+		},
+		{
+			desc:  "primary UDN netdev without a recoverable name is left in place",
+			links: [][2]string{{primaryUDNIfName, ""}},
+		},
+		{
+			desc:  "foreign alias is not a rename target",
+			links: [][2]string{{primaryUDNIfName, "some ifAlias set by an admin"}},
+		},
+		{
+			desc:        "link list failure is an error",
+			linkListErr: fmt.Errorf("mock error"),
+			errExp:      true,
+		},
+		{
+			desc:         "rename failure is an error",
+			links:        [][2]string{{primaryUDNIfName, "eth0-5"}},
+			netlinkFails: "LinkSetName",
+			expRenames:   map[string]string{primaryUDNIfName: "eth0-5"},
+			errExp:       true,
+		},
+		{
+			desc:         "move failure is an error",
+			links:        [][2]string{{primaryUDNIfName, "eth0-5"}},
+			netlinkFails: "LinkSetNsFd",
+			expRenames:   map[string]string{primaryUDNIfName: "eth0-5"},
+			errExp:       true,
+		},
+		{
+			desc:         "link set down failure is an error",
+			links:        [][2]string{{primaryUDNIfName, "eth0-5"}},
+			netlinkFails: "LinkSetDown",
+			errExp:       true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.desc, func(t *testing.T) {
+			origNetLinkOps := util.GetNetLinkOps()
+			mockNetLinkOps := new(util_mocks.NetLinkOps)
+			util.SetNetLinkOpMockInst(mockNetLinkOps)
+			t.Cleanup(func() { util.SetNetLinkOpMockInst(origNetLinkOps) })
+
+			var links []netlink.Link
+			mockLinks := map[string]*netlink_mocks.Link{}
+			for _, nameAlias := range tc.links {
+				link := linkWith(nameAlias[0], nameAlias[1])
+				mockLinks[nameAlias[0]] = link
+				links = append(links, link)
+			}
+			mockNetLinkOps.On("LinkList").Return(links, tc.linkListErr)
+			for _, op := range []string{"LinkSetDown", "LinkSetName", "LinkSetNsFd"} {
+				var ret error
+				if tc.netlinkFails == op {
+					ret = fmt.Errorf("mock %s error", op)
+				}
+				mockNetLinkOps.On(op, mock.Anything, mock.Anything).Return(ret).Maybe()
+				if op == "LinkSetDown" {
+					mockNetLinkOps.On(op, mock.Anything).Return(ret).Maybe()
+				}
+			}
+
+			netNS := new(cni_ns_mocks.NetNS)
+			netNS.On("Do", mock.AnythingOfType("func(ns.NetNS) error")).Return(
+				func(do func(ns.NetNS) error) error { return do(nil) },
+			)
+			hostNS := new(cni_ns_mocks.NetNS)
+			hostNS.On("Fd").Return(uintptr(7)).Maybe()
+
+			err := returnSimulatedNetdevsToHost(netNS, hostNS)
+			if tc.errExp {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			for name, newName := range tc.expRenames {
+				mockNetLinkOps.AssertCalled(t, "LinkSetName", mockLinks[name], newName)
+			}
+			for _, name := range tc.expMoved {
+				if tc.netlinkFails == "" {
+					mockNetLinkOps.AssertCalled(t, "LinkSetNsFd", mockLinks[name], 7)
+				}
+			}
+			if len(tc.expRenames) == 0 {
+				mockNetLinkOps.AssertNotCalled(t, "LinkSetName", mock.Anything, mock.Anything)
+			}
+			if len(tc.expMoved) == 0 && tc.netlinkFails != "LinkSetNsFd" {
+				mockNetLinkOps.AssertNotCalled(t, "LinkSetNsFd", mock.Anything, mock.Anything)
+			}
+		})
+	}
+
+	// The table above drives every netlink operation to a single behavior, so
+	// it cannot express per-device outcomes: cover the partial-failure
+	// contract separately, one device failing must not stop the return of the
+	// others and the error must be reported.
+	t.Run("a failing netdev does not stop the return of the others", func(t *testing.T) {
+		origNetLinkOps := util.GetNetLinkOps()
+		mockNetLinkOps := new(util_mocks.NetLinkOps)
+		util.SetNetLinkOpMockInst(mockNetLinkOps)
+		t.Cleanup(func() { util.SetNetLinkOpMockInst(origNetLinkOps) })
+
+		failing := linkWith(primaryUDNIfName, "eth0-5")
+		succeeding := linkWith("eth0-7", "")
+		mockNetLinkOps.On("LinkList").Return([]netlink.Link{failing, succeeding}, nil)
+		mockNetLinkOps.On("LinkSetDown", failing).Return(nil)
+		mockNetLinkOps.On("LinkSetName", failing, "eth0-5").Return(fmt.Errorf("mock rename error"))
+		mockNetLinkOps.On("LinkSetDown", succeeding).Return(nil)
+		mockNetLinkOps.On("LinkSetNsFd", succeeding, 7).Return(nil)
+
+		netNS := new(cni_ns_mocks.NetNS)
+		netNS.On("Do", mock.AnythingOfType("func(ns.NetNS) error")).Return(
+			func(do func(ns.NetNS) error) error { return do(nil) },
+		)
+		hostNS := new(cni_ns_mocks.NetNS)
+		hostNS.On("Fd").Return(uintptr(7))
+
+		err := returnSimulatedNetdevsToHost(netNS, hostNS)
+		require.ErrorContains(t, err, "mock rename error")
+		mockNetLinkOps.AssertCalled(t, "LinkSetNsFd", succeeding, 7)
+		mockNetLinkOps.AssertNotCalled(t, "LinkSetNsFd", failing, mock.Anything)
+	})
 }

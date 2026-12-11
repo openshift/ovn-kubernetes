@@ -10,9 +10,9 @@ reviews:
   # Place the summary in the walkthrough comment instead of editing the PR description
   # which is pretty invasive
   high_level_summary_in_walkthrough: true
-  poem: true
+  poem: false
   review_status: true
-  collapse_walkthrough: false
+  collapse_walkthrough: true
   slop_detection:
     enabled: true
     label: "coderabbit/ai-slop"
@@ -43,11 +43,30 @@ reviews:
         - Dual-stack (IPv4+IPv6) must always be considered — flag
           changes that only handle single-stack.
         - Every feature or bug fix should include unit tests. Flag PRs
-          that modify behavior without corresponding test updates.
+          that modify product behavior without corresponding test updates,
+          subject to the test/ and website/documentation exceptions below.
+        - Changes under test/ are exempt from requirements to add unit
+          tests. Do not request unit tests for code in this directory,
+          including test helpers, image configuration, deployment
+          configuration, and infrastructure providers. Validate with
+          existing builds and relevant test suites as appropriate, and
+          preserve coverage of existing scenarios. For PRs that also
+          change product code outside test/, apply the usual test
+          requirements to those product changes only.
         - E2E tests are required whenever feasible — be strict. Flag PRs
           that add or change user-facing behavior without E2E coverage.
           Do not accept "will add E2E later" — push back on the author
           to include them in the same PR.
+        - Website infrastructure and documentation changes are exempt
+          from unit, regression, and E2E test requirements. The website
+          has no unit test suite. This includes documentation content,
+          mkdocs.yml (including navigation), website assets/templates,
+          documentation dependencies, and website build/deployment
+          scripts or workflows. Do not request new tests or a test
+          framework for these changes, even when fixing website behavior.
+          Use the existing documentation build and manual preview/link
+          checks as appropriate. For PRs that also change product code,
+          apply test requirements to the product-code changes only.
         - Be strict: docs must be updated in the same PR when relevant.
           Features need user-facing docs, design decisions and non-obvious
           bug fixes need developer-guide updates, process changes need
@@ -78,7 +97,7 @@ reviews:
           update). Flag PRs that mix unrelated changes in a single
           commit.
         - PR description template: "Description", "Additional Information",
-          and "How to verify it" sections must be filled — flag if empty.
+          "Release Notes", and "How to verify it" sections must be filled — flag if empty.
           "Description" must lead with the Why (the problem being solved)
           before explaining What the PR does — flag if it jumps straight
           into implementation details without motivation.
@@ -124,6 +143,10 @@ reviews:
           break users — flag removals, type changes, or new required fields.
         - Any API change must include API reference doc update.
         - New API must be added to the API reference index page.
+        - New or changed CRD API fields must include corresponding CRD
+          integration tests under test/crd-integration/ — flag new/changed
+          API fields that lack tests validating their defaulting, validation
+          (CEL/kubebuilder markers), and admission behavior.
         - CEL validation: flag missing CEL rules where needed, unanchored
           regex, missing enums, absent dual-stack guards, incomplete
           cross-field rules.
@@ -231,6 +254,10 @@ reviews:
           Context/When/It blocks.
         - Flag duplicate tests — new tests covering scenarios already
           tested (implicitly or explicitly) elsewhere in the suite.
+        - Flag pure CRD schema validation (defaulting, kubebuilder/CEL
+          validation, admission) added here that needs no live pod
+          networking — these belong in test/crd-integration/ instead,
+          which runs against envtest without a full cluster.
         - Flag test helpers duplicated across files — shared helpers
           belong in test/e2e/util.go or a dedicated utils file.
         - Adding or refactoring tests must not lose coverage for
@@ -409,6 +436,29 @@ reviews:
           required for this change, document the reasoning in the PR
           description and then use "@coderabbitai ignore pre-merge
           checks" to override.
+      - name: "Metrics Documentation"
+        mode: "warning"
+        instructions: >-
+          Check whether this PR adds, changes, renames, or removes a
+          Prometheus metric, including its name, type, labels, help text,
+          units, feature gate, or registration conditions.
+
+          If metrics change, verify that the relevant page under
+          docs/observability/metrics/ is updated in the same PR:
+
+          - cluster-manager metrics:
+            ovnkube-control-plane.md
+          - ovnkube-controller, ovnkube-node, NetworkQoS,
+            AdminNetworkPolicy, and libovsdb client metrics:
+            ovnkube-node.md
+          - OVN database, ovn-northd, and ovn-controller metrics:
+            ovn.md
+          - Open vSwitch metrics:
+            ovs.md
+
+          Pass if the PR does not change exported metrics or includes the
+          required documentation update. Warn if metric behavior changes
+          without a corresponding documentation change.
       - name: "Stale Project Docs and Config"
         mode: "error"
         instructions: >-
@@ -642,5 +692,24 @@ reviews:
 
           Pass only if none of those files are modified, or the PR
           author is listed in MAINTAINERS.md as a current maintainer.
+      - name: "Release Notes Section"
+        mode: "error"
+        instructions: >-
+          Every PR must include a "Release Notes" section whose
+          `release-note` fenced code block contains either a user-facing
+          release note or the single word `NONE` (both are valid entries).
+
+          Fail if the "Release Notes" section is missing, the
+          `release-note` block is absent or empty, or it still contains
+          only the template comment.
+
+          Also fail if the PR adds, changes, or removes a flag, API, or
+          user-facing behavior, or deprecates something, but the block is
+          left as `NONE` — ask the author to write a short user-facing
+          note instead.
+
+          Pass if the block contains a meaningful user-facing note, or if
+          it contains `NONE` and the PR genuinely has no user-facing
+          impact (tests, refactors, CI, internal-only changes).
 chat:
   auto_reply: true

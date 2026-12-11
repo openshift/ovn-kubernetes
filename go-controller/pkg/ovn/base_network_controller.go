@@ -334,6 +334,32 @@ func (oc *BaseUserDefinedNetworkController) FilterOutResource(objType reflect.Ty
 	}
 }
 
+// FilterOutDeleteResource keeps pod delete events that still have resources
+// owned by this controller, even if the live primary-NAD mapping is gone.
+func (oc *BaseUserDefinedNetworkController) FilterOutDeleteResource(objType reflect.Type, obj interface{}) bool {
+	filterOut := oc.FilterOutResource(objType, obj)
+	if objType != factory.PodType || !filterOut {
+		return filterOut
+	}
+
+	pod, ok := obj.(*corev1.Pod)
+	if !ok {
+		klog.Errorf("Failed to cast the provided object to a pod")
+		return false
+	}
+	expectedSwitchName, err := oc.getExpectedSwitchName(pod)
+	if err != nil {
+		klog.Errorf("Failed to determine the expected switch for pod %s/%s: %v", pod.Namespace, pod.Name, err)
+		return true
+	}
+	for _, portInfo := range oc.getPortInfoForUserDefinedNetwork(pod) {
+		if portInfo != nil && portInfo.logicalSwitch == expectedSwitchName {
+			return false
+		}
+	}
+	return true
+}
+
 // shouldFilterNamespace reports whether namespace's events should be filtered out because
 // it doesn't belong to this network. For primary networks, this asks the network manager
 // for the namespace's actual primary NAD rather than checking this controller's own NetInfo,
@@ -872,21 +898,6 @@ func (bnc *BaseNetworkController) syncNodeManagementPort(node *corev1.Node, swit
 	return mgmtPortIPs, nil
 }
 
-// addLocalPodToNamespaceLocked returns the ops needed to add the pod's IP to the namespace
-// address set and the port UUID (if applicable) to the namespace port group.
-// This function must be called with the nsInfo lock taken.
-func (bnc *BaseNetworkController) addLocalPodToNamespaceLocked(nsInfo *namespaceInfo, portUUID string) ([]ovsdb.Operation, error) {
-	var ops []ovsdb.Operation
-	var err error
-	if portUUID != "" && nsInfo.portGroupName != "" {
-		if ops, err = libovsdbops.AddPortsToPortGroupOps(bnc.nbClient, ops, nsInfo.portGroupName, portUUID); err != nil {
-			return nil, err
-		}
-	}
-
-	return ops, nil
-}
-
 func (bnc *BaseNetworkController) recordNodeErrorEvent(node *corev1.Node, nodeErr error) {
 	if bnc.IsUserDefinedNetwork() {
 		// TBD, noop for UDN for now
@@ -918,6 +929,10 @@ func (bnc *BaseNetworkController) recordPodErrorEvent(pod *corev1.Pod, podErr er
 
 func (bnc *BaseNetworkController) doesNetworkRequireIPAM() bool {
 	return util.DoesNetworkRequireIPAM(bnc.GetNetInfo())
+}
+
+func (bnc *BaseNetworkController) doesNetworkHaveDiscoverablePodIPs() bool {
+	return util.DoesNetworkHaveDiscoverablePodIPs(bnc.GetNetInfo())
 }
 
 func (bnc *BaseNetworkController) getPodNADKeys(pod *corev1.Pod) []string {

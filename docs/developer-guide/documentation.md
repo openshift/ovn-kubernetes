@@ -8,7 +8,7 @@ become hard to maintain such code.
 All OVN-Kubernetes docs are kept under the `docs/` folder in the main path.
 There are specific folders such as `features` and `developer-guide` where
 you can add your commit against. These simple `.md` files are referred from
-the navigation tile in `mkdocs.yaml` file which is what is used to
+the navigation tile in `mkdocs.yml` file which is what is used to
 build our [website](https://ovn-kubernetes.io/).
 
 As a developer and contributor to this project; it is recommended that you
@@ -17,7 +17,7 @@ where we mandate docs include:
 
 * **Enhancement Proposals**: If you are planning to do a new feature, then start
 with an enhancement proposal a.k.a OKEP so that maintainers and other reviewers
-can get an understanding of what your goals are. See [here](https://ovn-kubernetes.io/okeps/okep-4368-template/)
+can get an understanding of what your goals are. See [here](../okeps/okep-4368-template.md)
 for more details and open a commit adding it to our `docs/okeps` folder.
 
 * **Architecture and Topology docs**: Did you change the architecture or topology?
@@ -26,7 +26,7 @@ so that they remain relevant. Open a commit adding it to our `docs/design` folde
 
 * **Feature Docs**: If your enhancement proposal has merged; next step is to
 implement that feature. As part of the main implementation PR we mandate adding a
-feature documentation commit. See [here](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/docs/features/template.md)
+feature documentation commit. See [feature documentation template](../features/template.md)
 for how a feature documentation should be done. Open a commit adding it to our
 `docs/features` folder.
 
@@ -40,16 +40,30 @@ feel free to write it. If you are unsure where this should be placed; reach out 
 
 * **Blog Posts**: Are you an end-user of OVN-Kubernetes? Is there something you wish to share with
 the community about your awesome use cases and how you used our CNI to solve your problems? We
-welcome blog post contributions from all! See [here](https://ovn-kubernetes.io/blog/) for details.
-Open a commit adding it to our `docs/blog` folder.
+welcome blog post contributions from all! See [OVN-Kubernetes blog](https://ovn-kubernetes.io/blog/) for details.
+Open a commit adding your post to `docs/blog/posts/`. Each post must include
+YAML front matter with a `date` and `authors` list, for example:
+```yaml
+---
+date: 2026-03-12
+authors:
+  - githubhandle
+---
+```
+The author handle must have a matching entry in `docs/blog/.authors.yml` with
+your name, a short description, and a GitHub avatar URL. See existing entries
+for reference.
 
 * **Performance Enhancements**: We love performance enhancements! Did you write a cool patch
 to reduce the time it takes for iptables to sync up on startup? Think about writing a good blog post
-around this! Open a commit adding it to our `docs/blog` folder.
+around this! Open a commit adding it to our `docs/blog/posts/` folder.
 
 * **API Reference**: Did you introduce a new CRD? OR Did you add a watcher a new CRD? Include API
-Reference documentation changes to `docs/api-reference` folder. See [here](https://ovn-kubernetes.io/api-reference/introduction/)
-for more details.
+Reference documentation changes to `docs/api-reference` folder. 
+```bash
+make -C docs/ generate-api-reference
+```
+See [here](../api-reference/introduction.md) for more details.
 
 ## Website Guide
 
@@ -80,8 +94,9 @@ workflow so the two do not overwrite each other.
 
 The versioning workflow runs on pushes to `master` or any `release-*` branch when
 docs-related paths change (`docs/**`, `mkdocs.yml`, the workflow file,
-`hack/build-docs.sh`, or `requirements.txt`). By default each run rebuilds **all**
-versions so Latest/Stable/Legacy labels and the version dropdown stay consistent.
+`hack/build-docs.sh`, `hack/docs-site-404.html`, or `requirements.txt`). By default
+each run rebuilds **all** versions so Latest/Stable/Legacy labels and the version
+dropdown stay consistent.
 
 - The nav structure (`nav:` in `mkdocs.yml`) is **per-branch**. A new page added
   on `master` does not appear in older release versions (and will not break them).
@@ -107,6 +122,93 @@ versions so Latest/Stable/Legacy labels and the version dropdown stay consistent
 - Prefer `make -C docs build-docs` over ad-hoc `mike` commands so the same
   validations run locally and in CI.
 
+### Linking between docs pages (use relative paths)
+
+Mike publishes each docs version under its own URL prefix — for example
+`/master/...`, `/1.3/...`, or the `latest` alias. A page that used to live at
+`https://ovn-kubernetes.io/design/architecture/` is now served at
+`https://ovn-kubernetes.io/master/design/architecture/` (or under the release
+you selected in the version dropdown).
+
+**Do not** link to docs pages with unversioned absolute site URLs such as
+`https://ovn-kubernetes.io/design/architecture/` or
+`https://ovn-kubernetes.io/installation/...`. Those paths no longer exist at
+the site root after versioning, so they 404. The same problem affects any
+hard-coded `https://ovn-kubernetes.io/<page>/` link that omits the version
+segment.
+
+**Going forward, link with relative Markdown paths** so MkDocs resolves the
+target within the version currently being viewed:
+
+```markdown
+<!-- Good: stays inside the current mike version -->
+See the [Architecture](../design/architecture.md) page.
+
+<!-- Bad: 404s on the versioned site -->
+See the [Architecture](https://ovn-kubernetes.io/design/architecture/) page.
+```
+
+Relative links also keep working when someone switches the version dropdown
+(for example from Master to a `release-*` docs tree), because the browser stays
+under that version’s prefix.
+
+A bare homepage link to `https://ovn-kubernetes.io/` is fine (the root still
+redirects into the default version). External sites, GitHub URLs, and other
+non-docs destinations should keep using absolute URLs as usual.
+
+**Exception: root files symlinked into `docs/governance/`.** Files such as
+`CONTRIBUTING.md`, `GOVERNANCE.md`, and `MEETINGS.md` live at the repository
+root and are symlinked under `docs/governance/` for the website. A relative
+path that is correct from `docs/governance/` (for example
+`../installation/launching-ovn-kubernetes-on-kind.md`) breaks when the same
+file is viewed on GitHub at the repo root. For those shared files, use a
+versioned absolute docs URL instead, for example
+`https://ovn-kubernetes.io/master/installation/launching-ovn-kubernetes-on-kind/`,
+so the link works both on GitHub and on the published site.
+
+When you touch docs links in a PR, prefer relative paths under `docs/` and
+avoid introducing new unversioned `ovn-kubernetes.io/<page>/` URLs.
+
+Repo files outside `docs/` that must deep-link into the published site (for
+example `README.md`) should use a versioned absolute URL under `/master/…`,
+not an unversioned path.
+
+### Root `404.html` (pre-versioning deep links)
+
+GitHub Pages serves a site-root `404.html` when a URL is missing. Mike only
+publishes version directories (`master/`, `1.3/`, …) and does not install a root
+404, so old bookmarks such as `https://ovn-kubernetes.io/design/architecture/`
+would otherwise hit GitHub’s generic 404.
+
+`hack/build-docs.sh` copies `hack/docs-site-404.html` to `404.html` on the
+`gh-pages` branch after each deploy. That page redirects unversioned paths to
+the same path under `/master/…`. Paths that already include a version or alias
+(`master`, `latest`, or `N.N`) and are still missing go to that version’s home.
+If the request is already at a version root that does not exist (so a second
+redirect would loop on itself), the page falls back to `/master/` (or `/` when
+the prefix is already `master`).
+
+Do not hand-edit `404.html` on `gh-pages`; change `hack/docs-site-404.html` on
+`master` and let the versioning workflow republish it.
+
+**Redirect validation (`safeRedirect` helper):** All `location.replace()` calls
+in the 404 page go through a `safeRedirect()` function that enforces two
+invariants before redirecting:
+
+1. **Leading-slash normalization** — multiple leading slashes are collapsed to
+   one (`//…` → `/…`) so the browser never interprets the URL as a
+   protocol-relative redirect (e.g. `//evil.com`).
+2. **Origin check** — the URL is parsed with the `URL` API against the current
+   origin; if the resolved origin differs the redirect falls back to `/master/`.
+
+Every redirect target is an origin-relative path by construction, so these
+checks are defense-in-depth rather than a fix for an exploitable bug.
+
+Shell coverage for the install helper (local/remote `gh-pages`, unchanged vs
+changed template, `PUSH=false`/`true`, push failure) and for the clean-worktree
+preflight lives in `hack/test-install-gh-pages-404.sh`
+(`make -C docs test-install-gh-pages-404`).
+
 ### Manual rebuild (workflow_dispatch)
 
 Anyone with write access can trigger a rebuild from the **Actions** tab
@@ -118,7 +220,7 @@ comma-separated list of existing branches (for example `release-1.1` or
 
 | Event | Rebuilds docs site? |
 |-------|---------------------|
-| Push to `master` / `release-*` changing `docs/**`, `mkdocs.yml`, the versioning workflow, `hack/build-docs.sh`, or `requirements.txt` | Yes (all versions) |
+| Push to `master` / `release-*` changing `docs/**`, `mkdocs.yml`, the versioning workflow, `hack/build-docs.sh`, `hack/docs-site-404.html`, or `requirements.txt` | Yes (all versions) |
 | Creating a new `release-*` branch | Yes (`create` event; labels recompute) |
 | Manual **workflow_dispatch** | Yes (`all` or the branches you list) |
 | Go-only / non-docs commits on `master` or `release-*` | No (by design) |
@@ -149,6 +251,114 @@ Then verify the first merge deploy:
 
 If Pages is still set to **GitHub Actions**, the workflow can succeed while the
 public site does not update — fix the Source setting above.
+
+## Markdown extensions and plugins
+
+The docs site enables several MkDocs plugins and pymdownx Markdown extensions
+beyond basic Markdown. Use them to make documentation clearer and more
+interactive.
+
+### Tabbed content (`pymdownx.tabbed`)
+
+Show alternatives (e.g. `kubectl` vs `oc`, IPv4 vs IPv6) side-by-side:
+
+```markdown
+=== "kubectl"
+
+    ```bash
+    kubectl get pods -A
+    ```
+
+=== "oc"
+
+    ```bash
+    oc get pods -A
+    ```
+```
+
+### Task lists (`pymdownx.tasklist`)
+
+Render GitHub-style checklists:
+
+```markdown
+- [x] Create the CRD types
+- [x] Run `make codegen`
+- [ ] Add feature documentation
+```
+
+### Keyboard shortcuts (`pymdownx.keys`)
+
+Render keyboard keys with the `++` syntax:
+
+```markdown
+Press ++ctrl+c++ to copy, ++ctrl+v++ to paste.
+```
+
+### Magic links (`pymdownx.magiclink`)
+
+GitHub references are auto-linked. No Markdown link syntax needed:
+
+```markdown
+See #1234 for details.          <!-- links to issue/PR 1234 -->
+Fixed by @username in abc123.   <!-- links to user and commit -->
+```
+
+The config sets `user: ovn-kubernetes` and `repo: ovn-kubernetes` so
+bare `#1234` references resolve to this repository.
+
+### Text highlighting (`pymdownx.mark`)
+
+Highlight important text with double equals:
+
+```markdown
+This is ==highlighted text== in a sentence.
+```
+
+### Macros (`mkdocs-macros-plugin`) and Jinja2 escaping
+
+The macros plugin enables Jinja2 templating in Markdown. It processes
+**all** content, including fenced code blocks.
+
+{% raw %}
+**Escaping rule:** If your docs contain literal `{{ }}` syntax (Go templates,
+Helm charts, Docker inspect commands, etc.), you **must** escape it so the
+macros plugin does not try to evaluate it:
+
+```markdown
+<!-- Raw Go template (will break the build): -->
+The default output is `pkg/testing/mocks/{{.PackagePath}}/`
+
+<!-- Escaped (correct): -->
+The default output is `pkg/testing/mocks/{{ '{{' }}.PackagePath{{ '}}' }}/`
+```
+
+The `{{ '{{' }}` expression outputs a literal `{{` and `{{ '}}' }}` outputs
+a literal `}}`. This applies anywhere `{{ }}` appears in docs — inline code,
+fenced code blocks, or prose.
+{% endraw %}
+
+### Page revision dates (`git-revision-date-localized`)
+
+Each page automatically shows a "Last updated" date at the bottom, pulled
+from git history. No author action is needed. The plugin falls back to the
+build date when full git history is unavailable (e.g. CI shallow clones).
+
+### Redirects (`mkdocs-redirects`)
+
+When a page is moved or renamed, add an entry to the `redirect_maps` in
+`mkdocs.yml` so old URLs do not 404:
+
+```yaml
+plugins:
+  - redirects:
+      redirect_maps:
+        'old/path.md': 'new/path.md'
+```
+
+### HTML minification (`mkdocs-minify-plugin`)
+
+The built site HTML is automatically minified for faster page loads. No
+author action is needed.
 
 ## How to test your documentation changes?
 
@@ -251,6 +461,8 @@ Push the local `gh-pages` branch only if you intend to update the remote
 make -C docs build-docs PUSH=1
 ```
 
-`hack/build-docs.sh` refuses to run while checked out on `gh-pages`, and
-refuses to continue if `extra.css` is dirty on a `release-*` branch. There
+`hack/build-docs.sh` refuses to run while checked out on `gh-pages`, refuses
+to continue if `extra.css` is dirty on a `release-*` branch, and refuses to
+run at all when any tracked file has local modifications (mike and the root
+404 install use `git checkout -f`, which would discard those changes). There
 is no interactive override.

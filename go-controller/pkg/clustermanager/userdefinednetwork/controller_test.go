@@ -75,6 +75,7 @@ var _ = Describe("User Defined Network Controller", func() {
 		}
 		if f != nil {
 			f.Shutdown()
+			f = nil
 		}
 	})
 
@@ -87,9 +88,13 @@ var _ = Describe("User Defined Network Controller", func() {
 
 		networkManager, err := networkmanager.NewForCluster(&networkmanager.FakeControllerManager{}, f, cs, nil, id.NewTunnelKeyAllocator("TunnelKeys"))
 		Expect(err).NotTo(HaveOccurred())
+		var vtepInformer vtepinformer.VTEPInformer
+		if util.IsEVPNEnabled() {
+			vtepInformer = f.VTEPInformer()
+		}
 		return New(cs.NetworkAttchDefClient, f.NADInformer(),
 			cs.UserDefinedNetworkClient, f.UserDefinedNetworkInformer(), f.ClusterUserDefinedNetworkInformer(),
-			renderNADStub, networkManager.Interface(), f.PodCoreInformer(), f.NamespaceInformer(), f.VTEPInformer(), f.RouteAdvertisementsInformer(), nil,
+			renderNADStub, networkManager.Interface(), f.PodCoreInformer(), f.NamespaceInformer(), vtepInformer, f.RouteAdvertisementsInformer(), nil,
 		)
 	}
 
@@ -158,9 +163,62 @@ var _ = Describe("User Defined Network Controller", func() {
 		AfterEach(func() {
 			if c != nil {
 				c.Shutdown()
+				c = nil
 			}
 		})
 		Context("reconcile UDN CR", func() {
+			It("should preserve NAD-local annotations", func() {
+				udn := testSecondaryUDN()
+				nad := testNAD()
+				nad.Annotations = map[string]string{
+					"example.com/partition-name":    "local-partition",
+					ovntypes.OvnNetworkIDAnnotation: "6",
+				}
+				desiredNAD := testNAD()
+				desiredNAD.Annotations = map[string]string{"parent": "value"}
+				c = newTestController(renderNadStub(desiredNAD), udn, nad, testNamespace(udn.Namespace))
+				Expect(c.Run()).To(Succeed())
+
+				Eventually(func(g Gomega) {
+					actualNAD, err := cs.NetworkAttchDefClient.K8sCniCncfIoV1().
+						NetworkAttachmentDefinitions(udn.Namespace).Get(context.Background(), udn.Name, metav1.GetOptions{})
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(actualNAD.Annotations).To(Equal(map[string]string{
+						"parent":                        "value",
+						"example.com/partition-name":    "local-partition",
+						ovntypes.OvnNetworkIDAnnotation: "6",
+					}))
+				}, 2*time.Second).Should(Succeed())
+			})
+
+			It("should report annotation reconciliation failures", func() {
+				udn := testSecondaryUDN()
+				udn.Annotations = map[string]string{"example.com/team": "networking"}
+				nad, err := template.RenderNetAttachDefManifest(udn, udn.Namespace)
+				Expect(err).NotTo(HaveOccurred(), "render the existing NAD")
+				nad.Annotations = nil
+				c = newTestController(template.RenderNetAttachDefManifest, udn, nad, testNamespace(udn.Namespace))
+				cs.NetworkAttchDefClient.(*netv1fakeclientset.Clientset).PrependReactor("patch", "network-attachment-definitions",
+					func(action testing.Action) (bool, runtime.Object, error) {
+						if action.(testing.PatchAction).GetPatchType() == types.ApplyPatchType {
+							return true, nil, errors.New("apply error")
+						}
+						return false, nil, nil
+					})
+				Expect(c.Run()).To(Succeed(), "start the controller")
+
+				Eventually(func(g Gomega) {
+					actualUDN, err := cs.UserDefinedNetworkClient.K8sV1().UserDefinedNetworks(udn.Namespace).
+						Get(context.Background(), udn.Name, metav1.GetOptions{})
+					g.Expect(err).NotTo(HaveOccurred(), "get the UDN status")
+					g.Expect(actualUDN.Status.Conditions).To(ContainElement(And(
+						HaveField("Type", "NetworkCreated"),
+						HaveField("Status", metav1.ConditionFalse),
+						HaveField("Message", ContainSubstring("apply error")),
+					)), "report the annotation apply failure")
+				}, 2*time.Second).Should(Succeed())
+			})
+
 			It("should create NAD successfully", func() {
 				udn := testPrimaryUDN()
 				expectedNAD := testNAD()
@@ -484,6 +542,72 @@ var _ = Describe("User Defined Network Controller", func() {
 				Expect(err).To(HaveOccurred())
 				Expect(apierrors.IsNotFound(err)).To(BeTrue())
 			})
+
+			It("should publish the ID-derived VRF name of a primary UDN", func() {
+				udn := testPrimaryUDN()
+				udn.Spec.Layer3.Subnets = []udnv1.Layer3Subnet{{CIDR: "10.20.0.0/16"}}
+
+				c = newTestController(template.RenderNetAttachDefManifest, udn, testNamespace(udn.Namespace))
+				Expect(c.Run()).To(Succeed())
+
+				Eventually(func() []metav1.Condition {
+					var err error
+					udn, err = cs.UserDefinedNetworkClient.K8sV1().UserDefinedNetworks(udn.Namespace).Get(context.Background(), udn.Name, metav1.GetOptions{})
+					Expect(err).NotTo(HaveOccurred())
+					return normalizeConditions(udn.Status.Conditions)
+				}).Should(Equal([]metav1.Condition{{
+					Type:    "NetworkCreated",
+					Status:  "True",
+					Reason:  "NetworkAttachmentDefinitionCreated",
+					Message: "NetworkAttachmentDefinition has been created",
+				}}))
+				Expect(udn.Status.VRFName).To(BeNil(),
+					"the VRF name depends on the network ID and must not be published before the NAD is annotated with it")
+
+				By("annotating the NAD with the network ID")
+				Eventually(func() error {
+					nad, err := cs.NetworkAttchDefClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions(udn.Namespace).Get(context.Background(), udn.Name, metav1.GetOptions{})
+					if err != nil {
+						return err
+					}
+					if nad.Annotations == nil {
+						nad.Annotations = map[string]string{}
+					}
+					nad.Annotations[ovntypes.OvnNetworkIDAnnotation] = "9"
+					_, err = cs.NetworkAttchDefClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions(udn.Namespace).Update(context.Background(), nad, metav1.UpdateOptions{})
+					return err
+				}).Should(Succeed())
+
+				Eventually(func() string {
+					var err error
+					udn, err = cs.UserDefinedNetworkClient.K8sV1().UserDefinedNetworks(udn.Namespace).Get(context.Background(), udn.Name, metav1.GetOptions{})
+					Expect(err).NotTo(HaveOccurred())
+					return ptr.Deref(udn.Status.VRFName, "")
+				}).Should(Equal("mp9-udn-vrf"), "status should expose the ID-derived VRF name once the network ID is known")
+			})
+
+			It("should derive the published VRF name from the UDN sync outcome", func() {
+				udn := testPrimaryUDN()
+				udn.Status.VRFName = ptr.To("mp9-udn-vrf")
+				nadWithoutID := testNAD()
+				nadWithID := testNAD()
+				nadWithID.Annotations = map[string]string{ovntypes.OvnNetworkIDAnnotation: "8"}
+
+				Expect(udnVRFName(udn, nadWithID, nil, true)).To(Equal("mp8-udn-vrf"),
+					"the annotated network ID must drive the published name")
+				Expect(udnVRFName(udn, nadWithoutID, nil, true)).To(Equal("mp9-udn-vrf"),
+					"the published name must be preserved while the NAD is not annotated with the network ID yet")
+				Expect(udnVRFName(udn, nil, errors.New("sync failed"), true)).To(Equal("mp9-udn-vrf"),
+					"a failed sync must not clear the published name while the NAD remains")
+				Expect(udnVRFName(udn, nil, errors.New("sync failed"), false)).To(BeEmpty(),
+					"a sync that failed after the NAD was deleted must clear the name, since the released network ID may be reallocated")
+				Expect(udnVRFName(udn, nil, nil, false)).To(BeEmpty(),
+					"the name must clear once the NAD is gone, since the released network ID may be reallocated")
+
+				udn.Spec.Layer3.Role = udnv1.NetworkRoleSecondary
+				Expect(udnVRFName(udn, nadWithID, nil, true)).To(BeEmpty(),
+					"the VRF name is published only for primary networks")
+			})
 		})
 
 		Context("reconcile CUDN CR", func() {
@@ -552,6 +676,127 @@ var _ = Describe("User Defined Network Controller", func() {
 
 				_, err := cs.NetworkAttchDefClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions(nsName).Get(context.Background(), cudn.Name, metav1.GetOptions{})
 				Expect(apierrors.IsNotFound(err)).To(BeTrue(), "NAD must not be created when the Uplink feature is disabled")
+			})
+
+			It("should publish the VRF name of a primary CUDN whose name fits the device name length limit", func() {
+				nsName := "red"
+				cudn := testLayer3PrimaryClusterUDN("tenant-red", nsName)
+
+				c = newTestController(template.RenderNetAttachDefManifest, testNamespace(nsName), cudn)
+				Expect(c.Run()).To(Succeed())
+
+				Eventually(func() string {
+					var err error
+					cudn, err = cs.UserDefinedNetworkClient.K8sV1().ClusterUserDefinedNetworks().Get(context.Background(), cudn.Name, metav1.GetOptions{})
+					Expect(err).NotTo(HaveOccurred())
+					return ptr.Deref(cudn.Status.VRFName, "")
+				}).Should(Equal("tenant-red"), "status should expose the CUDN name as the VRF name")
+			})
+
+			It("should publish the ID-derived VRF name of a primary CUDN whose name exceeds the device name length limit", func() {
+				nsName := "red"
+				cudn := testLayer3PrimaryClusterUDN("tenant-with-a-very-long-name", nsName)
+
+				c = newTestController(template.RenderNetAttachDefManifest, testNamespace(nsName), cudn)
+				Expect(c.Run()).To(Succeed())
+
+				Eventually(func() []metav1.Condition {
+					var err error
+					cudn, err = cs.UserDefinedNetworkClient.K8sV1().ClusterUserDefinedNetworks().Get(context.Background(), cudn.Name, metav1.GetOptions{})
+					Expect(err).NotTo(HaveOccurred())
+					return normalizeConditions(filterTransportConditions(cudn.Status.Conditions))
+				}).Should(Equal([]metav1.Condition{{
+					Type:    "NetworkCreated",
+					Status:  "True",
+					Reason:  "NetworkAttachmentDefinitionCreated",
+					Message: "NetworkAttachmentDefinition has been created in following namespaces: [red]",
+				}}))
+				Expect(cudn.Status.VRFName).To(BeNil(),
+					"the VRF name depends on the network ID and must not be published before the NAD is annotated with it")
+
+				By("annotating the NAD with the network ID")
+				Eventually(func() error {
+					nad, err := cs.NetworkAttchDefClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions(nsName).Get(context.Background(), cudn.Name, metav1.GetOptions{})
+					if err != nil {
+						return err
+					}
+					if nad.Annotations == nil {
+						nad.Annotations = map[string]string{}
+					}
+					nad.Annotations[ovntypes.OvnNetworkIDAnnotation] = "7"
+					_, err = cs.NetworkAttchDefClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions(nsName).Update(context.Background(), nad, metav1.UpdateOptions{})
+					return err
+				}).Should(Succeed())
+
+				Eventually(func() string {
+					var err error
+					cudn, err = cs.UserDefinedNetworkClient.K8sV1().ClusterUserDefinedNetworks().Get(context.Background(), cudn.Name, metav1.GetOptions{})
+					Expect(err).NotTo(HaveOccurred())
+					return ptr.Deref(cudn.Status.VRFName, "")
+				}).Should(Equal("mp7-udn-vrf"), "status should expose the ID-derived VRF name once the network ID is known")
+			})
+
+			// The fake clientset applies status patches with merge semantics and
+			// never removes omitted fields, so the SSA-based clearing of
+			// status.vrfName cannot be observed end to end here; exercise the
+			// name-derivation branches directly instead.
+			It("should derive the published VRF name from the CUDN sync outcome", func() {
+				cudn := testLayer3PrimaryClusterUDN("tenant-with-a-very-long-name")
+				cudn.Status.VRFName = ptr.To("mp7-udn-vrf")
+				nadWithoutID := *testClusterUdnNAD(cudn.Name, "red")
+				nadWithID := nadWithoutID
+				nadWithID.Annotations = map[string]string{ovntypes.OvnNetworkIDAnnotation: "8"}
+				nadWithReservedID := nadWithoutID
+				nadWithReservedID.Annotations = map[string]string{ovntypes.OvnNetworkIDAnnotation: "0"}
+
+				Expect(clusterUDNVRFName(cudn, []netv1.NetworkAttachmentDefinition{nadWithID}, nil, true)).To(Equal("mp8-udn-vrf"),
+					"the annotated network ID must drive the published name")
+				Expect(clusterUDNVRFName(cudn, []netv1.NetworkAttachmentDefinition{nadWithoutID}, nil, true)).To(Equal("mp7-udn-vrf"),
+					"the published name must be preserved while the NADs are not annotated with the network ID yet")
+				Expect(clusterUDNVRFName(cudn, []netv1.NetworkAttachmentDefinition{nadWithReservedID}, nil, true)).To(Equal("mp7-udn-vrf"),
+					"an annotation carrying the reserved default-network ID must be treated as unknown, not published")
+				nadWithMalformedID := nadWithoutID
+				nadWithMalformedID.Annotations = map[string]string{ovntypes.OvnNetworkIDAnnotation: "not-a-number"}
+				Expect(clusterUDNVRFName(cudn, []netv1.NetworkAttachmentDefinition{nadWithMalformedID}, nil, true)).To(Equal("mp7-udn-vrf"),
+					"a malformed network-id annotation must be treated as unknown, not published")
+				nadWithOutOfRangeID := nadWithoutID
+				nadWithOutOfRangeID.Annotations = map[string]string{ovntypes.OvnNetworkIDAnnotation: fmt.Sprintf("%d", networkmanager.MaxNetworks)}
+				Expect(clusterUDNVRFName(cudn, []netv1.NetworkAttachmentDefinition{nadWithOutOfRangeID}, nil, true)).To(Equal("mp7-udn-vrf"),
+					"an annotation beyond the allocator's range must be treated as unknown, not published")
+				Expect(clusterUDNVRFName(cudn, nil, errors.New("sync failed"), true)).To(Equal("mp7-udn-vrf"),
+					"a failed sync must not clear the published name while NADs remain")
+				Expect(clusterUDNVRFName(cudn, nil, errors.New("sync failed"), false)).To(BeEmpty(),
+					"a sync that failed after deleting the last NAD must clear the name, since the released network ID may be reallocated")
+				Expect(clusterUDNVRFName(cudn, nil, nil, false)).To(BeEmpty(),
+					"the name must clear once a successful sync leaves no NADs, since the released network ID may be reallocated")
+
+				Expect(len(util.GetCUDNVRFName(cudn.Name, networkmanager.MaxNetworks-1))).To(BeNumerically("<=", ovntypes.MaxInterfaceNameLength),
+					"the highest allocatable network ID must derive a name within the device name length limit")
+
+				secondaryCUDN := testLayer2SecondaryClusterUDN("tenant-with-a-very-long-name")
+				Expect(clusterUDNVRFName(secondaryCUDN, []netv1.NetworkAttachmentDefinition{nadWithID}, nil, true)).To(BeEmpty(),
+					"the VRF name is published only for primary networks")
+			})
+
+			It("should not publish a VRF name for a secondary CUDN", func() {
+				nsName := "red"
+				cudn := testLayer2SecondaryClusterUDN("tenant-red", nsName)
+
+				c = newTestController(template.RenderNetAttachDefManifest, testNamespace(nsName), cudn)
+				Expect(c.Run()).To(Succeed())
+
+				Eventually(func() []metav1.Condition {
+					var err error
+					cudn, err = cs.UserDefinedNetworkClient.K8sV1().ClusterUserDefinedNetworks().Get(context.Background(), cudn.Name, metav1.GetOptions{})
+					Expect(err).NotTo(HaveOccurred())
+					return normalizeConditions(filterTransportConditions(cudn.Status.Conditions))
+				}).Should(Equal([]metav1.Condition{{
+					Type:    "NetworkCreated",
+					Status:  "True",
+					Reason:  "NetworkAttachmentDefinitionCreated",
+					Message: "NetworkAttachmentDefinition has been created in following namespaces: [red]",
+				}}))
+				Expect(cudn.Status.VRFName).To(BeNil(), "the VRF name is published only for Uplink-attached CUDNs")
 			})
 
 			It("should allocate VID for EVPN network NAD", func() {
@@ -1460,7 +1705,7 @@ var _ = Describe("User Defined Network Controller", func() {
 				Expect(apierrors.IsNotFound(err)).To(BeTrue(), "NAD should not be created when EVPN is disabled")
 			})
 
-			It("should update NAD annotations and preserve internal OVNK annotations on UDN update", func() {
+			It("should update CUDN annotations and preserve NAD-local annotations", func() {
 				testNamespaces := []string{"red", "blue"}
 				var objs []runtime.Object
 				for _, nsName := range testNamespaces {
@@ -1491,17 +1736,36 @@ var _ = Describe("User Defined Network Controller", func() {
 				c = newTestController(template.RenderNetAttachDefManifest, objs...)
 				Expect(c.Run()).To(Succeed())
 
+				By("adding distinct annotations to the CUDN-owned NADs")
+				for _, nsName := range testNamespaces {
+					nad, err := cs.NetworkAttchDefClient.K8sCniCncfIoV1().
+						NetworkAttachmentDefinitions(nsName).Get(context.Background(), cudn.Name, metav1.GetOptions{})
+					Expect(err).NotTo(HaveOccurred())
+					nad.Annotations["example.com/partition-name"] = nsName + "-partition"
+					nad.Annotations["foo2"] = "nad-local"
+					_, err = cs.NetworkAttchDefClient.K8sCniCncfIoV1().
+						NetworkAttachmentDefinitions(nsName).Update(context.Background(), nad, metav1.UpdateOptions{})
+					Expect(err).NotTo(HaveOccurred())
+					Eventually(func(g Gomega) {
+						cachedNAD, err := c.nadLister.NetworkAttachmentDefinitions(nsName).Get(cudn.Name)
+						g.Expect(err).NotTo(HaveOccurred())
+						g.Expect(cachedNAD.Annotations["example.com/partition-name"]).To(Equal(nsName + "-partition"))
+					}, 2*time.Second).Should(Succeed())
+				}
+
 				By("updating CUDN with a new annotation")
 				cudn, err := cs.UserDefinedNetworkClient.K8sV1().ClusterUserDefinedNetworks().Get(context.Background(), cudn.Name, metav1.GetOptions{})
 				Expect(err).NotTo(HaveOccurred())
 				updatedCUDN := cudn.DeepCopy()
-				updatedCUDN.Annotations = map[string]string{"foo2": "bar2"}
+				updatedCUDN.Annotations = map[string]string{"foo": "bar", "foo2": "bar2"}
 				_, err = cs.UserDefinedNetworkClient.K8sV1().ClusterUserDefinedNetworks().Update(context.Background(), updatedCUDN, metav1.UpdateOptions{})
 				Expect(err).NotTo(HaveOccurred())
 
 				for testNamespace, expectedNAD := range expectedNsNADs {
 					expectedNAD.Annotations = map[string]string{
+						"foo":                             "bar",
 						"foo2":                            "bar2",
+						"example.com/partition-name":      testNamespace + "-partition",
 						ovntypes.OvnNetworkNameAnnotation: networkName,
 						ovntypes.OvnNetworkIDAnnotation:   "6",
 					}
@@ -1511,8 +1775,7 @@ var _ = Describe("User Defined Network Controller", func() {
 							NetworkAttachmentDefinitions(testNamespace).
 							Get(context.Background(), cudn.Name, metav1.GetOptions{})
 						g.Expect(err).NotTo(HaveOccurred())
-						g.Expect(actualNAD).To(Equal(expectedNAD), "NAD should exist, have updated "+
-							"annotations, and preserve internal annotations")
+						g.Expect(actualNAD.Annotations).To(Equal(expectedNAD.Annotations), "NAD should have updated annotations and preserve local annotations")
 					}).Should(Succeed())
 				}
 			})

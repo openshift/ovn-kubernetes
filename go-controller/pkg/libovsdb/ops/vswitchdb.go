@@ -163,6 +163,39 @@ func GetPortBridge(ovsClient libovsdbclient.Client, portName string) (*vswitchd.
 	return nil, fmt.Errorf("no bridge contains port %q: %w", portName, libovsdbclient.ErrNotFound)
 }
 
+// FindPortsForPortOrInterface returns the Ports that carry name: the Port
+// named name, and any Port holding an Interface of that name under another
+// Port name (e.g. a bond member). Unlike GetPortBridge, it makes no
+// port-to-br judgment: callers decide what bridge membership of the returned
+// ports means.
+func FindPortsForPortOrInterface(ovsClient libovsdbclient.Client, name string) ([]*vswitchd.Port, error) {
+	interfaces, err := FindInterfacesWithPredicate(ovsClient, func(iface *vswitchd.Interface) bool {
+		return iface.Name == name
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to look up OVS interface %s: %w", name, err)
+	}
+	interfaceIDs := make(map[string]struct{}, len(interfaces))
+	for _, iface := range interfaces {
+		interfaceIDs[iface.UUID] = struct{}{}
+	}
+	ports, err := FindOVSPortsWithPredicate(ovsClient, func(port *vswitchd.Port) bool {
+		if port.Name == name {
+			return true
+		}
+		for _, interfaceID := range port.Interfaces {
+			if _, ok := interfaceIDs[interfaceID]; ok {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to look up OVS port for %s: %w", name, err)
+	}
+	return ports, nil
+}
+
 // CreateOrUpdateNicBridge creates (or reconfigures) an OVS bridge for an
 // uplink NIC. It sets fail-mode=standalone, the supplied hardware address,
 // and external_ids bridge-id/bridge-uplink on the bridge; attaches the
@@ -635,6 +668,63 @@ func DeletePortWithInterfaces(ovsClient libovsdbclient.Client, bridgeName, portN
 	return err
 }
 
+// DeleteMultiplePortsWithInterfaces deletes multiple OVS ports and their
+// interfaces from bridgeName in a single transaction. Only ports that exist and
+// are attached to that bridge are removed; anything else is skipped, so the
+// call is idempotent per port name.
+func DeleteMultiplePortsWithInterfaces(ovsClient libovsdbclient.Client, bridgeName string, portNames ...string) error {
+	if len(portNames) == 0 {
+		return nil
+	}
+
+	bridge, err := GetBridge(ovsClient, bridgeName)
+	if err != nil {
+		if errors.Is(err, libovsdbclient.ErrNotFound) {
+			return nil
+		}
+		return fmt.Errorf("failed to get bridge %s: %w", bridgeName, err)
+	}
+
+	onBridge := make(map[string]struct{}, len(bridge.Ports))
+	for _, portUUID := range bridge.Ports {
+		onBridge[portUUID] = struct{}{}
+	}
+
+	ports := make(map[string]struct{}, len(portNames))
+	var ops []ovsdb.Operation
+	for _, name := range portNames {
+		if _, dup := ports[name]; dup {
+			continue
+		}
+		ports[name] = struct{}{}
+
+		port, err := GetOVSPort(ovsClient, name)
+		if err != nil {
+			if errors.Is(err, libovsdbclient.ErrNotFound) {
+				continue
+			}
+			return fmt.Errorf("failed to get port %s: %w", name, err)
+		}
+		if _, ok := onBridge[port.UUID]; !ok {
+			klog.Warningf("OVS port %q exists but is not attached to bridge %q; leaving it untouched", name, bridgeName)
+			continue
+		}
+		ops, err = DeletePortWithInterfacesOps(ovsClient, ops, port, bridgeName)
+		if err != nil {
+			return fmt.Errorf("failed to build delete ops for port %s: %w", name, err)
+		}
+	}
+
+	if len(ops) == 0 {
+		return nil
+	}
+
+	if _, err := TransactAndCheck(ovsClient, ops); err != nil {
+		return fmt.Errorf("failed to delete ports from bridge %s: %w", bridgeName, err)
+	}
+	return nil
+}
+
 // DeletePortWithInterfacesOps returns operations to delete an OVS port and all its interfaces.
 // This handles both the Port and Interface objects, and detaches the port from the bridge.
 func DeletePortWithInterfacesOps(ovsClient libovsdbclient.Client, ops []ovsdb.Operation, port *vswitchd.Port, bridgeName string) ([]ovsdb.Operation, error) {
@@ -642,14 +732,10 @@ func DeletePortWithInterfacesOps(ovsClient libovsdbclient.Client, ops []ovsdb.Op
 
 	m := newModelClient(ovsClient)
 	if len(port.Interfaces) > 0 {
-		interfaceUUIDs := make(map[string]struct{}, len(port.Interfaces))
-		for _, ifaceUUID := range port.Interfaces {
-			interfaceUUIDs[ifaceUUID] = struct{}{}
-		}
-		interfaces, err := FindInterfacesWithPredicate(ovsClient, func(iface *vswitchd.Interface) bool {
-			_, ok := interfaceUUIDs[iface.UUID]
-			return ok
-		})
+		ctx, cancel := context.WithTimeout(context.Background(), types.OVSDBTimeout)
+		defer cancel()
+		interfaces := []*vswitchd.Interface{}
+		err := ovsClient.WhereCacheByUUIDs(func(*vswitchd.Interface) bool { return true }, port.Interfaces...).List(ctx, &interfaces)
 		if err != nil {
 			return nil, fmt.Errorf("failed to find interfaces for port %q: %w", port.Name, err)
 		}

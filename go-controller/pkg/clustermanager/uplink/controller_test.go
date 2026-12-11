@@ -747,6 +747,102 @@ func TestUplinkControllerReportsCUDNUplinkTerminating(t *testing.T) {
 	))
 }
 
+func TestUplinkControllerRequiresHostGatewayReadyInSplitDPUMode(t *testing.T) {
+	// A DPU-host-owned HostDataReady condition identifies a split-DPU
+	// UplinkState: host-side gateway programming is then reported separately
+	// through HostGatewayReady and is required for CUDN uplink readiness.
+	cases := []struct {
+		name            string
+		extraConditions []metav1.Condition
+		expectedStatus  metav1.ConditionStatus
+		expectedReason  string
+	}{
+		{
+			name: "not ready while HostGatewayReady is missing",
+			extraConditions: []metav1.Condition{{
+				Type:   uplinkv1alpha1.UplinkStateConditionHostDataReady,
+				Status: metav1.ConditionTrue,
+				Reason: uplinkv1alpha1.UplinkStateReasonHostDataDiscovered,
+			}},
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: reasonUplinksNotReady,
+		},
+		{
+			name: "not ready while no host-side CUDN has reported programming",
+			extraConditions: []metav1.Condition{
+				{
+					Type:   uplinkv1alpha1.UplinkStateConditionHostDataReady,
+					Status: metav1.ConditionTrue,
+					Reason: uplinkv1alpha1.UplinkStateReasonHostDataDiscovered,
+				},
+				{
+					Type:   uplinkv1alpha1.UplinkStateConditionHostGatewayReady,
+					Status: metav1.ConditionTrue,
+					Reason: uplinkv1alpha1.UplinkStateReasonNoActiveCUDNs,
+				},
+			},
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: reasonNoActiveCUDNs,
+		},
+		{
+			name: "not ready on host-side VRF attachment failure",
+			extraConditions: []metav1.Condition{
+				{
+					Type:   uplinkv1alpha1.UplinkStateConditionHostDataReady,
+					Status: metav1.ConditionTrue,
+					Reason: uplinkv1alpha1.UplinkStateReasonHostDataDiscovered,
+				},
+				{
+					Type:   uplinkv1alpha1.UplinkStateConditionHostGatewayReady,
+					Status: metav1.ConditionFalse,
+					Reason: uplinkv1alpha1.UplinkStateReasonVRFAttachmentFailed,
+				},
+			},
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: reasonUplinkVRFAttachmentFailed,
+		},
+		{
+			name: "ready once both sides report gateway programming",
+			extraConditions: []metav1.Condition{
+				{
+					Type:   uplinkv1alpha1.UplinkStateConditionHostDataReady,
+					Status: metav1.ConditionTrue,
+					Reason: uplinkv1alpha1.UplinkStateReasonHostDataDiscovered,
+				},
+				{
+					Type:   uplinkv1alpha1.UplinkStateConditionHostGatewayReady,
+					Status: metav1.ConditionTrue,
+					Reason: uplinkv1alpha1.UplinkStateReasonGatewayConfigured,
+				},
+			},
+			expectedStatus: metav1.ConditionTrue,
+			expectedReason: reasonUplinksReady,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			setSharedGatewayMode(t)
+			state := newResolvedUplinkState("br-blue", "node-a", "br-blue")
+			state.Status.Conditions = append(state.Status.Conditions, tc.extraConditions...)
+			controller, client := newTestController(t,
+				newNode("node-a", map[string]string{"role": "blue"}),
+				newUplink("br-blue", "role", "blue", "br-blue"),
+				state,
+				newCUDN("blue", "br-blue"),
+			)
+
+			g.Expect(controller.reconcileCUDN("blue")).To(gomega.Succeed())
+
+			cond := getCUDNCondition(g, client, "blue", conditionTypeUplinksReady)
+			g.Expect(cond).To(gomega.And(
+				gomega.HaveField("Status", tc.expectedStatus),
+				gomega.HaveField("Reason", tc.expectedReason),
+			))
+		})
+	}
+}
+
 func TestUplinkControllerPropagatesCUDNUplinkStateGatewayFailure(t *testing.T) {
 	g := gomega.NewWithT(t)
 	setSharedGatewayMode(t)
@@ -794,18 +890,15 @@ func TestUplinkControllerReportsCUDNGatewayProgrammingPending(t *testing.T) {
 	))
 }
 
-func TestUplinkControllerPropagatesCUDNGatewayConfigurationPending(t *testing.T) {
+func TestUplinkControllerWaitsForFirstCUDNGatewayResult(t *testing.T) {
 	g := gomega.NewWithT(t)
 	setSharedGatewayMode(t)
+	state := newResolvedUplinkState("br-blue", "node-a", "br-blue")
+	state.Status.Conditions[1].Reason = uplinkv1alpha1.UplinkStateReasonNoActiveCUDNs
 	controller, client := newTestController(t,
 		newNode("node-a", map[string]string{"role": "blue"}),
 		newUplink("br-blue", "role", "blue", "br-blue"),
-		newGatewayFailedUplinkState(
-			"br-blue",
-			"node-a",
-			"br-blue",
-			uplinkv1alpha1.UplinkStateReasonGatewayConfigurationPending,
-		),
+		state,
 		newCUDN("blue", "br-blue"),
 	)
 
@@ -814,8 +907,8 @@ func TestUplinkControllerPropagatesCUDNGatewayConfigurationPending(t *testing.T)
 	cond := getCUDNCondition(g, client, "blue", conditionTypeUplinksReady)
 	g.Expect(cond).To(gomega.And(
 		gomega.HaveField("Status", metav1.ConditionFalse),
-		gomega.HaveField("Reason", reasonGatewayConfigurationPending),
-		gomega.HaveField("Message", gomega.ContainSubstring("br-blue/node-a=GatewayConfigurationPending")),
+		gomega.HaveField("Reason", reasonNoActiveCUDNs),
+		gomega.HaveField("Message", gomega.ContainSubstring("br-blue/node-a=NoActiveCUDNs")),
 	))
 }
 

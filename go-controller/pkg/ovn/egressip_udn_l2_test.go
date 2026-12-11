@@ -20,6 +20,7 @@ import (
 	ovncnitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	egressipv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressip/v1"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/generator/udn"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
 	addressset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/address_set"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/controller/udnenabledsvc"
@@ -305,10 +306,9 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				iUDN, nUDN, _ := net.ParseCIDR(v4Pod1IPNode1Net1 + "/23")
 				nUDN.IP = iUDN
 				fakeOvn.controller.logicalPortCache.add(&egressPodUDNLocal, "", util.GetNADName(nad.Namespace, nad.Name), "", nil, []*net.IPNet{nUDN})
-				fakeOvn.controller.eIPC.nodeZoneState.Store(node1Name, true)
-				fakeOvn.controller.eIPC.nodeZoneState.Store(node2Name, false)
-				fakeOvn.controller.eIPC.zone = node1.Name
+				fakeOvn.controller.eIPC.nodeName = node1.Name
 				fakeOvn.controller.nodeName = node1.Name
+				gomega.Expect(fakeOvn.eIPController.SyncNodeCache()).To(gomega.Succeed())
 				err = fakeOvn.eIPController.ensureRouterPoliciesForNetwork(netInfo, &node1)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				err = fakeOvn.eIPController.ensureSwitchPoliciesForNode(netInfo, node1Name)
@@ -683,12 +683,11 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				iCDN, nCDN, _ := net.ParseCIDR(podV4IP + "/23")
 				nCDN.IP = iCDN
 				fakeOvn.controller.nodeName = node1.Name
-				fakeOvn.eIPController.zone = node1.Name
+				fakeOvn.eIPController.nodeName = node1.Name
 				fakeOvn.controller.logicalPortCache.add(&egressPodCDNLocal, "", ovntypes.DefaultNetworkName, "", nil, []*net.IPNet{nCDN})
 				secConInfo, ok := fakeOvn.userDefinedNetworkControllers[networkName1]
 				gomega.Expect(ok).To(gomega.BeTrue())
-				fakeOvn.controller.eIPC.nodeZoneState.Store(node1Name, true)
-				fakeOvn.controller.eIPC.nodeZoneState.Store(node2Name, false)
+				gomega.Expect(fakeOvn.eIPController.SyncNodeCache()).To(gomega.Succeed())
 				err = fakeOvn.networkManager.Start()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				defer fakeOvn.networkManager.Stop()
@@ -1214,8 +1213,8 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				nCDN.IP = iCDN
 				fakeOvn.controller.logicalPortCache.add(&egressPodCDNLocal, "", ovntypes.DefaultNetworkName, "", nil, []*net.IPNet{nCDN})
 				fakeOvn.controller.nodeName = node1.Name
-				fakeOvn.eIPController.zone = node1.Name
-				err = fakeOvn.eIPController.SyncLocalNodeZonesCache()
+				fakeOvn.eIPController.nodeName = node1.Name
+				err = fakeOvn.eIPController.SyncNodeCache()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				err = fakeOvn.networkManager.Start()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -1721,10 +1720,8 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				nCDN.IP = iCDN
 				fakeOvn.controller.logicalPortCache.add(&egressPodCDN, "", ovntypes.DefaultNetworkName, "", nil, []*net.IPNet{nCDN})
 				fakeOvn.controller.nodeName = node1Name
-				fakeOvn.controller.eIPC.zone = node1Name
-				fakeOvn.controller.eIPC.nodeZoneState.Store(node1Name, true)
-				fakeOvn.controller.eIPC.nodeZoneState.Store(node2Name, false)
-				err = fakeOvn.eIPController.SyncLocalNodeZonesCache()
+				fakeOvn.controller.eIPC.nodeName = node1Name
+				err = fakeOvn.eIPController.SyncNodeCache()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				err = fakeOvn.networkManager.Start()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -2099,9 +2096,8 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				nCDN.IP = iCDN
 				fakeOvn.controller.logicalPortCache.add(&egressPodCDN, "", ovntypes.DefaultNetworkName, "", nil, []*net.IPNet{nCDN})
 				fakeOvn.controller.nodeName = node1Name
-				fakeOvn.eIPController.zone = node1Name
-				fakeOvn.controller.eIPC.nodeZoneState.Store(node1Name, true)
-				fakeOvn.controller.eIPC.nodeZoneState.Store(node2Name, false)
+				fakeOvn.eIPController.nodeName = node1Name
+				gomega.Expect(fakeOvn.eIPController.SyncNodeCache()).To(gomega.Succeed())
 				// Add pod IPs to UDN cache
 				iUDN, nUDN, _ := net.ParseCIDR(v4Pod1IPNode1Net1 + "/23")
 				nUDN.IP = iUDN
@@ -2466,8 +2462,8 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				nCDN.IP = iCDN
 				fakeOvn.controller.logicalPortCache.add(&egressPodCDNLocal, "", ovntypes.DefaultNetworkName, "", nil, []*net.IPNet{nCDN})
 				fakeOvn.controller.nodeName = node1Name
-				fakeOvn.eIPController.zone = node1Name
-				err = fakeOvn.eIPController.SyncLocalNodeZonesCache()
+				fakeOvn.eIPController.nodeName = node1Name
+				err = fakeOvn.eIPController.SyncNodeCache()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				err = fakeOvn.networkManager.Start()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -2846,10 +2842,10 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				nCDN.IP = iCDN
 				fakeOvn.controller.logicalPortCache.add(&egressPodCDNLocal, "", ovntypes.DefaultNetworkName, "", nil, []*net.IPNet{nCDN})
 				fakeOvn.controller.nodeName = node1Name
-				fakeOvn.eIPController.zone = node1Name
+				fakeOvn.eIPController.nodeName = node1Name
 				secConInfo, ok := fakeOvn.userDefinedNetworkControllers[networkName1]
 				gomega.Expect(ok).To(gomega.BeTrue())
-				err = fakeOvn.eIPController.SyncLocalNodeZonesCache()
+				err = fakeOvn.eIPController.SyncNodeCache()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				err = fakeOvn.networkManager.Start()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -3174,3 +3170,48 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 		})
 	})
 })
+
+// While a primary Layer2 network migrates to the transit router topology, a
+// node that already publishes the transit router topology version is reached
+// through its gateway router transit IP, and a node that still runs the legacy
+// topology is reached through its gateway router join IP.
+var _ = ginkgo.DescribeTable("Layer2 EgressIP gateway next hop follows the remote node topology",
+	func(isIPv6, annotated bool, expectedNextHop string) {
+		gomega.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func() {
+			gomega.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+		})
+		config.IPv4Mode, config.IPv6Mode = true, true
+		config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		config.Layer2UsesTransitRouter = true
+		netInfo, err := util.NewNetInfo(&ovncnitypes.NetConf{
+			NetConf:       cnitypes.NetConf{Name: "network1"},
+			Role:          ovntypes.NetworkRolePrimary,
+			Topology:      ovntypes.Layer2Topology,
+			Subnets:       "10.128.0.0/16,fd10::/64",
+			JoinSubnet:    "100.65.0.0/16,fd98::/64",
+			TransitSubnet: "100.88.0.0/16,fd97::/64",
+		})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		node := getNodeObj("node1", map[string]string{util.OvnNodeID: "1"}, nil)
+		if annotated {
+			node.Annotations[util.Layer2TopologyVersion] = util.TransitRouterTopoVersion
+		}
+
+		joinIPs, err := udn.GetGWRouterIPs(&node, netInfo)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		joinIP, err := util.MatchFirstIPNetFamily(isIPv6, joinIPs)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		controller := &EgressIPController{}
+		nextHop, err := controller.getGatewayNextHop(netInfo, &node, isIPv6)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(nextHop.String()).To(gomega.Equal(expectedNextHop))
+		gomega.Expect(nextHop.Equal(joinIP.IP)).To(gomega.Equal(!annotated))
+	},
+	ginkgo.Entry("IPv4 legacy node uses the GR join IP", false, false, "100.65.0.1"),
+	ginkgo.Entry("IPv6 legacy node uses the GR join IP", true, false, "fd98::1"),
+	ginkgo.Entry("IPv4 migrated node uses the GR transit IP", false, true, "100.88.0.3"),
+	ginkgo.Entry("IPv6 migrated node uses the GR transit IP", true, true, "fd97::3"),
+)
