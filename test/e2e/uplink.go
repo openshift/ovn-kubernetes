@@ -22,6 +22,7 @@ import (
 	uplinkv1alpha1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1"
 	udnv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1"
 	ovntypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/allocators"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/feature"
@@ -30,6 +31,7 @@ import (
 	infraapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
@@ -110,6 +113,47 @@ type dpuHostAddrAnnotation struct {
 	IPv6 string `json:"ipv6"`
 }
 
+var _ = ginkgo.Describe("UplinkState API validation", feature.Uplink, func() {
+	f := wrappedTestFramework("uplink-validation")
+	f.SkipNamespaceCreation = true
+
+	ginkgo.It("accepts up to 256 default gateways across both IP families", func(ctx ginkgo.SpecContext) {
+		for _, count := range []int{0, 256, 257} {
+			ginkgo.By(fmt.Sprintf("validating %d default gateways with the API server", count))
+			gateways := make([]string, 0, count)
+			for i := 0; i < count; i++ {
+				if i%2 == 0 {
+					gateways = append(gateways, fmt.Sprintf("192.0.2.%d", i/2+1))
+				} else {
+					gateways = append(gateways, fmt.Sprintf("2001:db8::%x", i/2+1))
+				}
+			}
+			state := &unstructured.Unstructured{Object: map[string]interface{}{
+				"apiVersion": "k8s.ovn.org/v1alpha1",
+				"kind":       "UplinkState",
+				"metadata":   map[string]interface{}{"generateName": "uplink-validation-"},
+				"spec":       map[string]interface{}{"uplinkName": "validation", "nodeName": "validation"},
+			}}
+			gomega.Expect(unstructured.SetNestedStringSlice(state.Object, gateways, "status", "defaultGateways")).To(gomega.Succeed())
+			// Dry-run exercises the real CRD schema without publishing synthetic
+			// discovery data for the node controllers to consume.
+			created, err := f.DynamicClient.Resource(uplinkStateGVR).Create(ctx, state,
+				metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+			if count > 256 {
+				gomega.Expect(apierrors.IsInvalid(err)).To(gomega.BeTrue(), "expected a CRD validation error: %v", err)
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("status.defaultGateways"))
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("256"))
+				continue
+			}
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			actual, found, err := unstructured.NestedStringSlice(created.Object, "status", "defaultGateways")
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(found).To(gomega.BeTrue())
+			gomega.Expect(actual).To(gomega.Equal(gateways))
+		}
+	})
+})
+
 var _ = ginkgo.Describe("Network Segmentation Uplink default-VRF egress", feature.NetworkSegmentation, feature.Uplink, func() {
 	f := wrappedTestFramework("uplink-default")
 	f.SkipNamespaceCreation = true
@@ -130,10 +174,10 @@ var _ = ginkgo.Describe("Network Segmentation Uplink default-VRF egress", featur
 		testSuffix = framework.RandomSuffix()
 	})
 
-	ginkgo.It("maps multiple CUDNs to the same Uplink bridge", func() {
-		nodes, err := f.ClientSet.CoreV1().Nodes().List(context.Background(), metav1.ListOptions{})
+	ginkgo.It("maps multiple CUDNs to the same Uplink bridge", func(ctx ginkgo.SpecContext) {
+		nodes, err := f.ClientSet.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		schedulableNodes, err := e2enode.GetBoundedReadySchedulableNodes(context.Background(), f.ClientSet, 2)
+		schedulableNodes, err := e2enode.GetBoundedReadySchedulableNodes(ctx, f.ClientSet, 2)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(schedulableNodes.Items).NotTo(gomega.BeEmpty())
 
@@ -148,7 +192,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink default-VRF egress", featur
 		)
 
 		bridgeName := uplinkBridgeName("updef" + testSuffix)
-		gomega.Expect(configureUplinkBridge(f, ictx, bridgeName, nodeIfaces)).To(gomega.Succeed())
+		gomega.Expect(configureUplinkBridge(ctx, f, ictx, bridgeName, nodeIfaces)).To(gomega.Succeed())
 		gomega.Expect(configureUplinkBridgeDefaultRoutes(
 			ictx,
 			bridgeName,
@@ -156,9 +200,9 @@ var _ = ginkgo.Describe("Network Segmentation Uplink default-VRF egress", featur
 		)).To(gomega.Succeed())
 
 		uplinkName := "uplink" + testSuffix
-		createUplink(f, ictx, uplinkName, nodes.Items, nodeIfaces, bridgeName)
-		waitForUplinkStatesResolved(f, uplinkName, bridgeName, nodes.Items)
-		waitForUplinkStatesDefaultGateways(f, uplinkName, nodes.Items, ipFamilySet)
+		createUplink(ctx, f, ictx, uplinkName, nodes.Items, nodeIfaces, bridgeName)
+		waitForUplinkStatesResolved(ctx, f, uplinkName, bridgeName, nodes.Items)
+		waitForUplinkStatesDefaultGateways(ctx, f, uplinkName, nodes.Items, ipFamilySet)
 
 		serverName := "upsrv" + testSuffix
 		server, err := ictx.CreateExternalContainer(infraapi.ExternalContainer{
@@ -170,13 +214,14 @@ var _ = ginkgo.Describe("Network Segmentation Uplink default-VRF egress", featur
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		for i, networkName := range []string{"updefa" + testSuffix, "updefb" + testSuffix} {
-			namespace := setupUplinkLayer3CUDN(f, ictx, ipFamilySet, networkName, uplinkName)
+			namespace := setupUplinkLayer3CUDN(ctx, f, ictx, ipFamilySet, networkName, uplinkName)
 
 			ginkgo.By("verifying the derived VRF name is published on the CUDN status")
 			gomega.Expect(waitForCUDNVRFName(f, networkName)).To(gomega.Equal(networkName),
 				"expected the CUDN name to be used as the VRF name since it fits the device name length limit")
 
 			pod := createUplinkNetexecPod(
+				ctx,
 				f,
 				namespace.Name,
 				"client-"+networkName,
@@ -195,7 +240,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink default-VRF egress", featur
 			// the VRF device is checked on the node running the network's pod:
 			// with Dynamic UDN allocation the network is only rendered there
 			ginkgo.By("verifying the published VRF name matches a VRF device on the node running the network's pod")
-			gomega.Eventually(func() error {
+			gomega.Eventually(ctx, func() error {
 				return nodeVRFDeviceExists(pod.Spec.NodeName, networkName)
 			}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(gomega.Succeed(),
 				"expected VRF device %s on node %s", networkName, pod.Spec.NodeName)
@@ -203,45 +248,270 @@ var _ = ginkgo.Describe("Network Segmentation Uplink default-VRF egress", featur
 
 		ginkgo.By("creating a CUDN whose name exceeds the VRF device name length limit")
 		longNetworkName := "updef-with-a-long-name" + testSuffix
-		longNamespace := setupUplinkLayer3CUDN(f, ictx, ipFamilySet, longNetworkName, uplinkName)
+		longNamespace := setupUplinkLayer3CUDN(ctx, f, ictx, ipFamilySet, longNetworkName, uplinkName)
 
 		ginkgo.By("verifying the ID-derived VRF name is published on the CUDN status")
 		vrfName := waitForCUDNVRFName(f, longNetworkName)
-		networkID := getNADNetworkID(f, longNamespace.Name, longNetworkName)
+		networkID := getNADNetworkID(ctx, f, longNamespace.Name, longNetworkName)
 		gomega.Expect(vrfName).To(gomega.Equal(
 			fmt.Sprintf("%s%s%s", ovntypes.UDNVRFDevicePrefix, networkID, ovntypes.UDNVRFDeviceSuffix)),
 			"expected the ID-derived VRF name since the CUDN name exceeds the device name length limit")
 
 		ginkgo.By("verifying the ID-derived VRF name matches a VRF device on the node running the network's pod")
 		longNamePod := createUplinkNetexecPod(
+			ctx,
 			f,
 			longNamespace.Name,
 			"client-"+longNetworkName,
 			schedulableNodes.Items[0].Name,
 		)
-		gomega.Eventually(func() error {
+		gomega.Eventually(ctx, func() error {
 			return nodeVRFDeviceExists(longNamePod.Spec.NodeName, vrfName)
 		}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(gomega.Succeed(),
 			"expected VRF device %s on node %s", vrfName, longNamePod.Spec.NodeName)
 	})
 
-	ginkgo.It("recreates an UplinkState deleted out of band", func() {
-		env := provisionUplinkWithActiveCUDN(f, ictx, ipFamilySet, testSuffix, "updel")
+	ginkgo.It("publishes the heaviest next hops of the lowest-metric default routes", func(ctx ginkgo.SpecContext) {
+		nodes, err := f.ClientSet.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		uplinkAlloc, err := allocators.AllocateBGP(f, ictx)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		_, nodeIfaces := setupUplinkNetwork(ictx, nodes.Items, ipFamilySet,
+			"upnet"+testSuffix, []string{uplinkAlloc.BGPPeerSubnet, uplinkAlloc.BGPPeerSubnet6})
+		bridgeName := uplinkBridgeName("upecmp" + testSuffix)
+		gomega.Expect(configureUplinkBridge(ctx, f, ictx, bridgeName, nodeIfaces)).To(gomega.Succeed())
+
+		gateways := map[utilnet.IPFamily][]string{
+			utilnet.IPv4: {"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"},
+			utilnet.IPv6: {"2001:db8::1", "2001:db8::2", "2001:db8::3", "2001:db8::4"},
+		}
+		// Per family: the preferred (metric 50000) route carries a heavy and a
+		// light next hop, the backup (metric 50001) route two more. Only the
+		// heavy next hop of the preferred route must be published.
+		var expectedGateways []string
+		for family := range ipFamilySet {
+			expectedGateways = append(expectedGateways, gateways[family][0])
+		}
+		ginkgo.By("installing unequal-weight and higher-metric default routes on the Uplink bridge")
+		for _, node := range nodes.Items {
+			for family := range ipFamilySet {
+				ipCmd := "ip"
+				if family == utilnet.IPv6 {
+					ipCmd = "ip -6"
+				}
+				nextHops := gateways[family]
+				// These routes test discovery only; deleting the test bridge removes them.
+				_, err := execNodeCommand(node.Name,
+					"%s route replace default metric 50000 nexthop via %s dev %s weight 4 onlink nexthop via %s dev %s weight 1 onlink",
+					ipCmd, nextHops[0], bridgeName, nextHops[1], bridgeName)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				_, err = execNodeCommand(node.Name,
+					"%s route replace default metric 50001 nexthop via %s dev %s weight 4 onlink nexthop via %s dev %s weight 1 onlink",
+					ipCmd, nextHops[2], bridgeName, nextHops[3], bridgeName)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			}
+		}
+
+		ginkgo.By("publishing only the heaviest next hops of the lowest-metric defaults")
+		uplinkName := "uplink" + testSuffix
+		createUplink(ctx, f, ictx, uplinkName, nodes.Items, nodeIfaces, bridgeName)
+		waitForUplinkStatesResolved(ctx, f, uplinkName, bridgeName, nodes.Items)
+		for _, node := range nodes.Items {
+			state, err := getUplinkState(ctx, f, uplinkName, node.Name)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			actual, _, err := unstructured.NestedStringSlice(state.Object, "status", "defaultGateways")
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(actual).To(gomega.ConsistOf(expectedGateways))
+		}
+	})
+
+	ginkgo.It("runs a CUDN without Uplink default gateways and adds its default routes when they appear", func(ctx ginkgo.SpecContext) {
+		nodes, err := f.ClientSet.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		schedulableNodes, err := e2enode.GetBoundedReadySchedulableNodes(ctx, f.ClientSet, 2)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(len(schedulableNodes.Items)).To(gomega.BeNumerically(">=", 2),
+			"the east-west check needs pods on two different nodes")
+
+		uplinkAlloc, err := allocators.AllocateBGP(f, ictx)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		uplinkNetwork, nodeIfaces := setupUplinkNetwork(
+			ictx,
+			nodes.Items,
+			ipFamilySet,
+			"upnet"+testSuffix,
+			[]string{uplinkAlloc.BGPPeerSubnet, uplinkAlloc.BGPPeerSubnet6},
+		)
+
+		// Provision the Uplink bridge WITHOUT its default routes: discovery
+		// must still resolve the Uplink and publish no default gateways.
+		bridgeName := uplinkBridgeName("upgw" + testSuffix)
+		gomega.Expect(configureUplinkBridge(ctx, f, ictx, bridgeName, nodeIfaces)).To(gomega.Succeed())
+
+		uplinkName := "uplink" + testSuffix
+		createUplink(ctx, f, ictx, uplinkName, nodes.Items, nodeIfaces, bridgeName)
+		waitForUplinkStatesResolved(ctx, f, uplinkName, bridgeName, nodes.Items)
+		waitForUplinkStatesNoDefaultGateways(ctx, f, uplinkName, nodes.Items)
+
+		serverName := "upsrv" + testSuffix
+		server, err := ictx.CreateExternalContainer(infraapi.ExternalContainer{
+			Name:    serverName,
+			Image:   images.AgnHost(),
+			CmdArgs: []string{"netexec"},
+			Network: uplinkNetwork,
+		})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		networkName := "upgw" + testSuffix
+		bgpAlloc, err := allocators.AllocateBGP(f, ictx)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		networkSpec := uplinkLayer3NetworkSpec(ipFamilySet, bgpAlloc.UDNSubnet, bgpAlloc.UDNSubnet6)
+		namespace, err := createUplinkNamespace(
+			ctx,
+			f,
+			ictx,
+			"uplink-default",
+			networkName,
+		)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(createUplinkCUDN(
+			ctx,
+			f,
+			ictx,
+			namespace,
+			networkName,
+			networkSpec,
+			nil,
+			uplinkName,
+		)).To(gomega.Succeed())
+
+		// The network must come up and carry east-west traffic even without
+		// the default gateways: only the default route is missing.
+		clientPod := createUplinkNetexecPod(
+			ctx,
+			f,
+			namespace.Name,
+			"client-"+networkName,
+			schedulableNodes.Items[0].Name,
+		)
+		serverPod := createUplinkNetexecPod(
+			ctx,
+			f,
+			namespace.Name,
+			"server-"+networkName,
+			schedulableNodes.Items[1].Name,
+		)
+		for _, family := range ipFamilySet.UnsortedList() {
+			serverPodIP, err := getPodAnnotationIPsForAttachmentByIPFamily(
+				f.ClientSet,
+				namespace.Name,
+				serverPod.Name,
+				namespacedName(namespace.Name, networkName),
+				family,
+			)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(serverPodIP).NotTo(gomega.BeEmpty())
+			uplinkPodToHostnameAndExpect(clientPod, serverPodIP, serverPod.Name)
+		}
+
+		// A default gateway is not required: an uplink without one is valid
+		// (BGP-imported routes can drive external reachability), so no
+		// condition degrades. Its absence is visible only as the empty
+		// status.defaultGateways field.
+		for _, pod := range []*corev1.Pod{clientPod, serverPod} {
+			waitForUplinkStateGatewayCondition(
+				ctx,
+				f,
+				uplinkName,
+				pod.Spec.NodeName,
+				metav1.ConditionTrue,
+				uplinkv1alpha1.UplinkStateReasonGatewayConfigured,
+			)
+		}
+		waitForCUDNUplinksReady(ctx, f, networkName)
+
+		// The gateways the restored default routes will carry, per node and
+		// family; the gateway router and the managed host VRF default route
+		// must not exist before the restore and must appear after it.
+		vrfName := waitForCUDNVRFName(f, networkName)
+		type nodeGateway struct {
+			node, cidr, gateway string
+		}
+		var nodeGateways []nodeGateway
+		for _, pod := range []*corev1.Pod{clientPod, serverPod} {
+			iface := nodeIfaces[pod.Spec.NodeName]
+			for _, family := range ipFamilySet.UnsortedList() {
+				gateway, ip, prefix := iface.IPv4Gateway, iface.IPv4, iface.IPv4Prefix
+				if family == utilnet.IPv6 {
+					gateway, ip, prefix = iface.IPv6Gateway, iface.IPv6, iface.IPv6Prefix
+				}
+				gateway, err = interfaceGateway(gateway, ip, prefix)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(gateway).NotTo(gomega.BeEmpty(),
+					"expected a %s gateway for node %s", family, pod.Spec.NodeName)
+				nodeGateways = append(nodeGateways, nodeGateway{pod.Spec.NodeName, defaultRouteCIDR(family), gateway})
+			}
+		}
+		for _, ng := range nodeGateways {
+			gomega.Expect(cudnGRHasRoute(f.ClientSet, networkName, ng.node, ng.cidr, ng.gateway)).To(gomega.BeFalse(),
+				"expected no default route via %s on the gateway router of CUDN %s for node %s before the restore",
+				ng.gateway, networkName, ng.node)
+			gomega.Expect(uplinkRouteShownIn(ng.node, "vrf "+vrfName, ng.cidr, ng.gateway)).NotTo(gomega.Succeed(),
+				"expected no default route via %s in host VRF %s on node %s before the restore",
+				ng.gateway, vrfName, ng.node)
+		}
+
+		// Restore the default routes: discovery re-polls and publishes the
+		// gateways, and each network is reprogrammed from the changed
+		// UplinkState with its default routes.
+		gomega.Expect(configureUplinkBridgeDefaultRoutes(
+			ictx,
+			bridgeName,
+			nodeIfaces,
+		)).To(gomega.Succeed())
+		waitForUplinkStatesDefaultGateways(ctx, f, uplinkName, nodes.Items, ipFamilySet)
+		for _, ng := range nodeGateways {
+			ng := ng
+			gomega.Eventually(ctx, func() (bool, error) {
+				return cudnGRHasRoute(f.ClientSet, networkName, ng.node, ng.cidr, ng.gateway)
+			}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(gomega.BeTrue(),
+				"expected the gateway router of CUDN %s for node %s to acquire a default route via %s",
+				networkName, ng.node, ng.gateway)
+			gomega.Eventually(ctx, func() error {
+				return uplinkRouteShownIn(ng.node, "vrf "+vrfName, ng.cidr, ng.gateway)
+			}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(gomega.Succeed(),
+				"expected the managed default route via %s in host VRF %s on node %s",
+				ng.gateway, vrfName, ng.node)
+		}
+
+		for _, family := range ipFamilySet.UnsortedList() {
+			serverIP := getFirstIPStringOfFamily(family, []string{server.IPv4, server.IPv6})
+			gomega.Expect(serverIP).NotTo(gomega.BeEmpty())
+			nodeIface, ok := nodeIfaces[clientPod.Spec.NodeName]
+			gomega.Expect(ok).To(gomega.BeTrue(), "expected Uplink interface for node %s", clientPod.Spec.NodeName)
+			expectedSourceIP := getFirstIPStringOfFamily(family, []string{nodeIface.IPv4, nodeIface.IPv6})
+			gomega.Expect(expectedSourceIP).NotTo(gomega.BeEmpty())
+			uplinkPodToClientIPAndExpect(clientPod, serverIP, expectedSourceIP)
+		}
+	})
+
+	ginkgo.It("recreates an UplinkState deleted out of band", func(ctx ginkgo.SpecContext) {
+		env := provisionUplinkWithActiveCUDN(ctx, f, ictx, ipFamilySet, testSuffix, "updel")
 		node, uplinkName, bridgeName, networkName := env.node, env.uplinkName, env.bridgeName, env.networkName
 
 		ginkgo.By("deleting the UplinkState out of band")
-		state, err := getUplinkState(f, uplinkName, node.Name)
+		state, err := getUplinkState(ctx, f, uplinkName, node.Name)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		deletedUID := state.GetUID()
 		gomega.Expect(f.DynamicClient.Resource(uplinkStateGVR).Delete(
-			context.Background(),
+			ctx,
 			state.GetName(),
 			metav1.DeleteOptions{},
 		)).To(gomega.Succeed())
 
 		ginkgo.By("waiting for a new UplinkState without restarting ovnkube-node")
-		gomega.Eventually(func() error {
-			state, err := getUplinkState(f, uplinkName, node.Name)
+		gomega.Eventually(ctx, func() error {
+			state, err := getUplinkState(ctx, f, uplinkName, node.Name)
 			if err != nil {
 				return err
 			}
@@ -258,29 +528,29 @@ var _ = ginkgo.Describe("Network Segmentation Uplink default-VRF egress", featur
 		)
 
 		ginkgo.By("waiting for the recreated UplinkState to recover discovery and gateway readiness")
-		waitForUplinkStatesResolved(f, uplinkName, bridgeName, []corev1.Node{node})
+		waitForUplinkStatesResolved(ctx, f, uplinkName, bridgeName, []corev1.Node{node})
 		waitForUplinkStateGatewayCondition(
+			ctx,
 			f,
 			uplinkName,
 			node.Name,
 			metav1.ConditionTrue,
 			uplinkv1alpha1.UplinkStateReasonGatewayConfigured,
 		)
-		waitForCUDNUplinksReady(f, networkName)
+		waitForCUDNUplinksReady(ctx, f, networkName)
 	})
 
-	// GatewayReady is restored from the node's gateway cache only after an
-	// out-of-band deletion, where the programmed gateway is untouched. An
-	// intentional deselection ends that gateway lifecycle: the UplinkState
-	// recreated on reselection must not inherit the previous lifecycle's
-	// readiness, which nothing has re-verified.
-	ginkgo.It("does not restore gateway readiness on an UplinkState recreated after deselection", func() {
-		env := provisionUplinkWithActiveCUDN(f, ictx, ipFamilySet, testSuffix, "updesel")
+	// An out-of-band deletion requeues the UDN, which can preserve unchanged
+	// dataplane while reporting against the new UplinkState. Intentional
+	// deselection withdraws that dataplane. In both cases, a recreated object
+	// must receive a newly evaluated condition rather than inherit the old one.
+	ginkgo.It("does not restore gateway readiness on an UplinkState recreated after deselection", func(ctx ginkgo.SpecContext) {
+		env := provisionUplinkWithActiveCUDN(ctx, f, ictx, ipFamilySet, testSuffix, "updesel")
 		node, uplinkName, bridgeName := env.node, env.uplinkName, env.bridgeName
 		hostname, ok := node.Labels[corev1.LabelHostname]
 		gomega.Expect(ok).To(gomega.BeTrue(), "expected node %s to have label %q", node.Name, corev1.LabelHostname)
 
-		state, err := getUplinkState(f, uplinkName, node.Name)
+		state, err := getUplinkState(ctx, f, uplinkName, node.Name)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		deselectedUID := state.GetUID()
 		gatewayReady, err := uplinkStateCondition(state, uplinkv1alpha1.UplinkStateConditionGatewayReady)
@@ -289,9 +559,9 @@ var _ = ginkgo.Describe("Network Segmentation Uplink default-VRF egress", featur
 
 		ginkgo.By("deselecting the node from the Uplink")
 		deselectedHostname := "deselected-" + testSuffix
-		setUplinkNodeConfigHostname(f, uplinkName, hostname, deselectedHostname)
-		gomega.Eventually(func() error {
-			_, err := getUplinkState(f, uplinkName, node.Name)
+		setUplinkNodeConfigHostname(ctx, f, uplinkName, hostname, deselectedHostname)
+		gomega.Eventually(ctx, func() error {
+			_, err := getUplinkState(ctx, f, uplinkName, node.Name)
 			if errors.Is(err, errUplinkStateNotFound) {
 				return nil
 			}
@@ -307,9 +577,9 @@ var _ = ginkgo.Describe("Network Segmentation Uplink default-VRF egress", featur
 		)
 
 		ginkgo.By("reselecting the node and waiting for a new UplinkState to resolve")
-		setUplinkNodeConfigHostname(f, uplinkName, deselectedHostname, hostname)
-		gomega.Eventually(func() error {
-			state, err := getUplinkState(f, uplinkName, node.Name)
+		setUplinkNodeConfigHostname(ctx, f, uplinkName, deselectedHostname, hostname)
+		gomega.Eventually(ctx, func() error {
+			state, err := getUplinkState(ctx, f, uplinkName, node.Name)
 			if err != nil {
 				return err
 			}
@@ -324,11 +594,11 @@ var _ = ginkgo.Describe("Network Segmentation Uplink default-VRF egress", featur
 			uplinkName,
 			node.Name,
 		)
-		waitForUplinkStatesResolved(f, uplinkName, bridgeName, []corev1.Node{node})
+		waitForUplinkStatesResolved(ctx, f, uplinkName, bridgeName, []corev1.Node{node})
 
 		ginkgo.By("verifying the recreated UplinkState does not inherit the previous GatewayReady")
-		gomega.Consistently(func() error {
-			state, err := getUplinkState(f, uplinkName, node.Name)
+		gomega.Consistently(ctx, func() error {
+			state, err := getUplinkState(ctx, f, uplinkName, node.Name)
 			if err != nil {
 				return err
 			}
@@ -341,10 +611,8 @@ var _ = ginkgo.Describe("Network Segmentation Uplink default-VRF egress", featur
 					condition.Status != metav1.ConditionTrue {
 					continue
 				}
-				// A GatewayReady=True earned by gateway reconciliation in the
-				// new lifecycle transitions after the deselection. A condition
-				// restored from the previous lifecycle's cache keeps its old
-				// transition time.
+				// Any GatewayReady=True evaluated for the recreated object
+				// transitions after the deselection.
 				if !condition.LastTransitionTime.After(previousTransition.Time) {
 					return fmt.Errorf(
 						"UplinkState %s carries GatewayReady=True from before the deselection (transitioned %s)",
@@ -359,19 +627,134 @@ var _ = ginkgo.Describe("Network Segmentation Uplink default-VRF egress", featur
 			"expected the recreated UplinkState not to inherit gateway readiness from the previous lifecycle",
 		)
 	})
+
+	ginkgo.It("reprograms an active CUDN when the selected Uplink configuration changes", func(ctx ginkgo.SpecContext) {
+		env := provisionUplinkWithActiveCUDN(ctx, f, ictx, ipFamilySet, testSuffix, "upchange")
+		node, uplinkName, networkName := env.node, env.uplinkName, env.networkName
+		hostname, ok := node.Labels[corev1.LabelHostname]
+		gomega.Expect(ok).To(gomega.BeTrue(), "expected node %s to have label %q", node.Name, corev1.LabelHostname)
+
+		state, err := getUplinkState(ctx, f, uplinkName, node.Name)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(),
+			"expected to get UplinkState for Uplink %s on node %s", uplinkName, node.Name)
+		initialUID := state.GetUID()
+		expectSingleUplinkLocalnetPort(ctx, f, node.Name, networkName, env.bridgeName)
+
+		ginkgo.By("verifying egress through the initial Uplink bridge")
+		initialServer, err := ictx.CreateExternalContainer(infraapi.ExternalContainer{
+			Name:    "upchangesrva" + testSuffix,
+			Image:   images.AgnHost(),
+			CmdArgs: []string{"netexec"},
+			Network: env.uplinkNetwork,
+		})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(),
+			"expected to create the initial Uplink egress test server")
+		initialNodeIface, ok := env.nodeIfaces[node.Name]
+		gomega.Expect(ok).To(gomega.BeTrue(), "expected initial Uplink interface for node %s", node.Name)
+		for _, family := range ipFamilySet.UnsortedList() {
+			serverIP := getFirstIPStringOfFamily(family, []string{initialServer.IPv4, initialServer.IPv6})
+			gomega.Expect(serverIP).NotTo(gomega.BeEmpty(),
+				"expected initial Uplink server address for IP family %s", family)
+			expectedSourceIP := getFirstIPStringOfFamily(family, []string{initialNodeIface.IPv4, initialNodeIface.IPv6})
+			gomega.Expect(expectedSourceIP).NotTo(gomega.BeEmpty(),
+				"expected initial Uplink source address for IP family %s", family)
+			uplinkPodToClientIPAndExpect(env.pod, serverIP, expectedSourceIP)
+		}
+
+		ginkgo.By("provisioning a replacement Uplink bridge and underlay")
+		replacementAlloc, err := allocators.AllocateBGP(f, ictx)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(),
+			"expected to allocate the replacement Uplink underlay")
+		replacementNetwork, replacementIfaces := setupUplinkNetwork(
+			ictx,
+			[]corev1.Node{node},
+			ipFamilySet,
+			"upchangenet"+testSuffix,
+			[]string{replacementAlloc.BGPPeerSubnet, replacementAlloc.BGPPeerSubnet6},
+		)
+		replacementBridge := uplinkBridgeName("upchangerepl" + testSuffix)
+		gomega.Expect(configureUplinkBridge(ctx, f, ictx, replacementBridge, replacementIfaces)).To(
+			gomega.Succeed(), "expected to configure replacement Uplink bridge %s", replacementBridge)
+		gomega.Expect(configureUplinkBridgeDefaultRoutes(
+			ictx,
+			replacementBridge,
+			replacementIfaces,
+		)).To(gomega.Succeed(), "expected to configure default routes on replacement Uplink bridge %s",
+			replacementBridge)
+		replacementServer, err := ictx.CreateExternalContainer(infraapi.ExternalContainer{
+			Name:    "upchangesrvb" + testSuffix,
+			Image:   images.AgnHost(),
+			CmdArgs: []string{"netexec"},
+			Network: replacementNetwork,
+		})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(),
+			"expected to create the replacement Uplink egress test server")
+
+		ginkgo.By("changing the selected nodeConfig without deselecting the node")
+		setUplinkNodeConfigHostInterfaceName(ctx, f, uplinkName, hostname, replacementBridge)
+		waitForUplinkStatesResolved(ctx, f, uplinkName, replacementBridge, []corev1.Node{node})
+		expectSingleUplinkLocalnetPort(ctx, f, node.Name, networkName, replacementBridge)
+
+		ginkgo.By("verifying egress uses the replacement Uplink interface")
+		replacementNodeIface, ok := replacementIfaces[node.Name]
+		gomega.Expect(ok).To(gomega.BeTrue(), "expected replacement Uplink interface for node %s", node.Name)
+		for _, family := range ipFamilySet.UnsortedList() {
+			serverIP := getFirstIPStringOfFamily(family, []string{replacementServer.IPv4, replacementServer.IPv6})
+			gomega.Expect(serverIP).NotTo(gomega.BeEmpty(),
+				"expected replacement Uplink server address for IP family %s", family)
+			expectedSourceIP := getFirstIPStringOfFamily(family, []string{replacementNodeIface.IPv4, replacementNodeIface.IPv6})
+			gomega.Expect(expectedSourceIP).NotTo(gomega.BeEmpty(),
+				"expected replacement Uplink source address for IP family %s", family)
+			uplinkPodToClientIPAndExpect(env.pod, serverIP, expectedSourceIP)
+		}
+
+		ginkgo.By("verifying gateway readiness remains published after reprogramming")
+		gomega.Eventually(ctx, func() error {
+			state, err := getUplinkState(ctx, f, uplinkName, node.Name)
+			if err != nil {
+				return err
+			}
+			if state.GetUID() != initialUID {
+				return fmt.Errorf("UplinkState %s was unexpectedly recreated", state.GetName())
+			}
+			gatewayReady, err := uplinkStateCondition(state, uplinkv1alpha1.UplinkStateConditionGatewayReady)
+			if err != nil {
+				return err
+			}
+			if gatewayReady.Status != metav1.ConditionTrue ||
+				gatewayReady.Reason != uplinkv1alpha1.UplinkStateReasonGatewayConfigured {
+				return fmt.Errorf("UplinkState %s GatewayReady is %s/%s, expected %s/%s",
+					state.GetName(),
+					gatewayReady.Status,
+					gatewayReady.Reason,
+					metav1.ConditionTrue,
+					uplinkv1alpha1.UplinkStateReasonGatewayConfigured,
+				)
+			}
+			return nil
+		}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(
+			gomega.Succeed(),
+			"expected gateway readiness to remain published after replacement Uplink programming",
+		)
+		waitForCUDNUplinksReady(ctx, f, networkName)
+	})
 })
 
 // uplinkRecoveryEnv is the provisioning shared by the UplinkState recovery
 // tests: one Uplink resolved on every node, and one CUDN activated on a single
 // schedulable node with gateway readiness published for it.
 type uplinkRecoveryEnv struct {
-	node        corev1.Node
-	uplinkName  string
-	bridgeName  string
-	networkName string
+	node          corev1.Node
+	uplinkName    string
+	bridgeName    string
+	networkName   string
+	uplinkNetwork infraapi.Network
+	nodeIfaces    map[string]infraapi.NetworkInterface
+	pod           *corev1.Pod
 }
 
 func provisionUplinkWithActiveCUDN(
+	ctx context.Context,
 	f *framework.Framework,
 	ictx infraapi.Context,
 	ipFamilySet sets.Set[utilnet.IPFamily],
@@ -380,16 +763,16 @@ func provisionUplinkWithActiveCUDN(
 ) uplinkRecoveryEnv {
 	ginkgo.GinkgoHelper()
 
-	nodes, err := f.ClientSet.CoreV1().Nodes().List(context.Background(), metav1.ListOptions{})
+	nodes, err := f.ClientSet.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	schedulableNodes, err := e2enode.GetBoundedReadySchedulableNodes(context.Background(), f.ClientSet, 1)
+	schedulableNodes, err := e2enode.GetBoundedReadySchedulableNodes(ctx, f.ClientSet, 1)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	gomega.Expect(schedulableNodes.Items).NotTo(gomega.BeEmpty())
 	node := schedulableNodes.Items[0]
 
 	uplinkAlloc, err := allocators.AllocateBGP(f, ictx)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	_, nodeIfaces := setupUplinkNetwork(
+	uplinkNetwork, nodeIfaces := setupUplinkNetwork(
 		ictx,
 		nodes.Items,
 		ipFamilySet,
@@ -398,7 +781,7 @@ func provisionUplinkWithActiveCUDN(
 	)
 
 	bridgeName := uplinkBridgeName(prefix + testSuffix)
-	gomega.Expect(configureUplinkBridge(f, ictx, bridgeName, nodeIfaces)).To(gomega.Succeed())
+	gomega.Expect(configureUplinkBridge(ctx, f, ictx, bridgeName, nodeIfaces)).To(gomega.Succeed())
 	gomega.Expect(configureUplinkBridgeDefaultRoutes(
 		ictx,
 		bridgeName,
@@ -406,29 +789,194 @@ func provisionUplinkWithActiveCUDN(
 	)).To(gomega.Succeed())
 
 	uplinkName := prefix + testSuffix
-	createUplink(f, ictx, uplinkName, nodes.Items, nodeIfaces, bridgeName)
-	waitForUplinkStatesResolved(f, uplinkName, bridgeName, nodes.Items)
+	createUplink(ctx, f, ictx, uplinkName, nodes.Items, nodeIfaces, bridgeName)
+	waitForUplinkStatesResolved(ctx, f, uplinkName, bridgeName, nodes.Items)
 
 	ginkgo.By("activating a CUDN on the Uplink so GatewayReady is published")
 	networkName := prefix + "net" + testSuffix
-	namespace := setupUplinkLayer3CUDN(f, ictx, ipFamilySet, networkName, uplinkName)
-	createUplinkNetexecPod(f, namespace.Name, "client-"+networkName, node.Name)
+	namespace := setupUplinkLayer3CUDN(ctx, f, ictx, ipFamilySet, networkName, uplinkName)
+	pod := createUplinkNetexecPod(ctx, f, namespace.Name, "client-"+networkName, node.Name)
 	waitForUplinkStateGatewayCondition(
+		ctx,
 		f,
 		uplinkName,
 		node.Name,
 		metav1.ConditionTrue,
 		uplinkv1alpha1.UplinkStateReasonGatewayConfigured,
 	)
-	waitForCUDNUplinksReady(f, networkName)
+	waitForCUDNUplinksReady(ctx, f, networkName)
 
 	return uplinkRecoveryEnv{
-		node:        node,
-		uplinkName:  uplinkName,
-		bridgeName:  bridgeName,
-		networkName: networkName,
+		node:          node,
+		uplinkName:    uplinkName,
+		bridgeName:    bridgeName,
+		networkName:   networkName,
+		uplinkNetwork: uplinkNetwork,
+		nodeIfaces:    nodeIfaces,
+		pod:           pod,
 	}
 }
+
+var _ = ginkgo.Describe("Network Segmentation Uplink DPU VF lifecycle", feature.NetworkSegmentation, feature.Uplink, func() {
+	f := wrappedTestFramework("uplink-dpu-vf")
+	f.SkipNamespaceCreation = true
+
+	var ictx infraapi.Context
+	var ipFamilySet sets.Set[utilnet.IPFamily]
+	var testSuffix string
+
+	ginkgo.BeforeEach(func() {
+		if !isDPUUplinkE2E() {
+			e2eskipper.Skipf("test requires the simulated DPU Uplink environment")
+		}
+		if IsGatewayModeLocal(f.ClientSet) {
+			e2eskipper.Skipf("Uplink CUDN gateway plumbing is only supported in shared gateway mode")
+		}
+		ipFamilySet = sets.New(getSupportedIPFamiliesSlice(f.ClientSet)...)
+		ictx = infraprovider.Get().NewTestContext()
+		testSuffix = framework.RandomSuffix()
+	})
+
+	// Simulated VFs are veths: an attachment netdevice that is not returned to
+	// the host before the pod namespace is destroyed is lost together with its
+	// DPU-side representor peer, permanently breaking any future pod assigned
+	// the same VF. Assert the CNI DEL contract directly: after pod deletion,
+	// every VF netdevice recorded in the pod's DPU connection-details (the
+	// default network's and the primary UDN's) is present again on the host.
+	ginkgo.It("returns simulated VF netdevices to the host when the pod is deleted", func(ctx ginkgo.SpecContext) {
+		schedulableNodes, err := e2enode.GetReadySchedulableNodes(ctx, f.ClientSet)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		nodes := filterNodesByLabel(schedulableNodes.Items, uplinkDPUHostNodeLabel)
+		gomega.Expect(nodes).NotTo(gomega.BeEmpty(), "test requires a DPU host node")
+		nodes = nodes[:1]
+		node := nodes[0]
+
+		nodeIfaces := collectDPUHostUplinkInterfaces(nodes)
+		bridgeName := os.Getenv(uplinkDPUExpectedBridgeEnv)
+		gomega.Expect(bridgeName).NotTo(gomega.BeEmpty(), "expected the DPU Uplink bridge name")
+
+		uplinkName := "upvf" + testSuffix
+		createUplink(ctx, f, ictx, uplinkName, nodes, nodeIfaces, "")
+		waitForUplinkStatesResolved(ctx, f, uplinkName, bridgeName, nodes)
+
+		networkName := "upvfnet" + testSuffix
+		bgpAlloc, err := allocators.AllocateBGP(f, ictx)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		namespace, err := createUplinkNamespace(ctx, f, ictx, "uplink-dpu-vf", networkName)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(createUplinkCUDN(
+			ctx,
+			f,
+			ictx,
+			namespace,
+			networkName,
+			uplinkLayer3NetworkSpec(ipFamilySet, bgpAlloc.UDNSubnet, bgpAlloc.UDNSubnet6),
+			nil,
+			uplinkName,
+		)).To(gomega.Succeed())
+
+		pod := createUplinkNetexecPod(ctx, f, namespace.Name, "client-"+networkName, node.Name)
+
+		pod, err = f.ClientSet.CoreV1().Pods(namespace.Name).Get(ctx, pod.Name, metav1.GetOptions{})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		connDetails := pod.Annotations["k8s.ovn.org/dpu.connection-details"]
+		gomega.Expect(connDetails).NotTo(gomega.BeEmpty(), "expected the DPU connection-details annotation on the pod")
+		var attachments map[string]struct {
+			VfNetdevName string `json:"vfNetdevName"`
+		}
+		gomega.Expect(json.Unmarshal([]byte(connDetails), &attachments)).To(gomega.Succeed())
+		gomega.Expect(attachments).To(gomega.HaveLen(2),
+			"expected connection details for the default network and the primary UDN, got: %s", connDetails)
+		netdevs := make([]string, 0, len(attachments))
+		for nadKey, attachment := range attachments {
+			gomega.Expect(attachment.VfNetdevName).NotTo(gomega.BeEmpty(),
+				"expected a VF netdevice name for NAD %s", nadKey)
+			netdevs = append(netdevs, attachment.VfNetdevName)
+		}
+
+		ginkgo.By(fmt.Sprintf("deleting the pod and expecting VF netdevices %v to return to node %s", netdevs, node.Name))
+		gomega.Expect(e2epod.DeletePodWithWait(ctx, f.ClientSet, pod)).To(gomega.Succeed())
+
+		for _, netdev := range netdevs {
+			gomega.Eventually(ctx, func() error {
+				_, err := infraprovider.Get().ExecK8NodeCommand(node.Name, []string{"ip", "link", "show", "dev", netdev})
+				return err
+			}).WithTimeout(uplinkShortTimeout).WithPolling(uplinkPoll).Should(gomega.Succeed(),
+				"expected simulated VF netdevice %s to be returned to the host on node %s", netdev, node.Name)
+		}
+	})
+
+	// The first ovnkube-node start renames the management port VF to the
+	// canonical management port name, so a restart must resolve the device
+	// through its link alias: with name-based resolution only (simulated
+	// devices), the restarted ovnkube crashloops and the pod never becomes
+	// Ready again. No CI lane restarts ovnkube on a DPU host otherwise, which
+	// is how that regression previously went unnoticed.
+	ginkgo.It("recovers the management port device after an ovnkube-node restart", ginkgo.Serial, func(ctx ginkgo.SpecContext) {
+		schedulableNodes, err := e2enode.GetReadySchedulableNodes(ctx, f.ClientSet)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		nodes := filterNodesByLabel(schedulableNodes.Items, uplinkDPUHostNodeLabel)
+		gomega.Expect(nodes).NotTo(gomega.BeEmpty(), "test requires a DPU host node")
+		node := nodes[0]
+
+		// A primary UDN active on the node gives the restarted ovnkube a
+		// second management port to re-resolve besides the default network's;
+		// its netdevice was also renamed by the first instance, and a failure
+		// here takes the node controller down for all networks.
+		networkName := "updnrst" + testSuffix
+		bgpAlloc, err := allocators.AllocateBGP(f, ictx)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		namespace, err := createUplinkNamespace(ctx, f, ictx, "uplink-dpu-restart", networkName)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(createUplinkPrimaryUDN(
+			ctx,
+			f,
+			namespace.Name,
+			networkName,
+			uplinkLayer3NetworkSpec(ipFamilySet, bgpAlloc.UDNSubnet, bgpAlloc.UDNSubnet6),
+		)).To(gomega.Succeed())
+		udnPod := createUplinkNetexecPod(ctx, f, namespace.Name, "client-"+networkName, node.Name)
+
+		ovnNamespace := deploymentconfig.Get().OVNKubernetesNamespace()
+		listOnNode := metav1.ListOptions{
+			LabelSelector: "app=ovnkube-node-dpu-host",
+			FieldSelector: "spec.nodeName=" + node.Name,
+		}
+		pods, err := f.ClientSet.CoreV1().Pods(ovnNamespace).List(ctx, listOnNode)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(pods.Items).To(gomega.HaveLen(1), "expected one ovnkube-node-dpu-host pod on node %s", node.Name)
+		oldPod := pods.Items[0]
+
+		ginkgo.By(fmt.Sprintf("restarting ovnkube-node pod %s on node %s", oldPod.Name, node.Name))
+		gomega.Expect(e2epod.DeletePodWithWait(ctx, f.ClientSet, &oldPod)).To(gomega.Succeed())
+
+		gomega.Eventually(ctx, func() error {
+			pods, err := f.ClientSet.CoreV1().Pods(ovnNamespace).List(ctx, listOnNode)
+			if err != nil {
+				return err
+			}
+			if len(pods.Items) != 1 {
+				return fmt.Errorf("expected one ovnkube-node-dpu-host pod on node %s, got %d", node.Name, len(pods.Items))
+			}
+			pod := pods.Items[0]
+			if pod.UID == oldPod.UID {
+				return fmt.Errorf("pod %s not recreated yet", pod.Name)
+			}
+			for _, condition := range pod.Status.Conditions {
+				if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
+					return nil
+				}
+			}
+			return fmt.Errorf("pod %s (restarts: %d) is not ready", pod.Name, podTotalRestarts(&pod))
+		}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(gomega.Succeed(),
+			"expected the restarted ovnkube-node pod on node %s to become ready", node.Name)
+
+		udnPod, err = f.ClientSet.CoreV1().Pods(namespace.Name).Get(ctx, udnPod.Name, metav1.GetOptions{})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(udnPod.Status.Phase).To(gomega.Equal(corev1.PodRunning),
+			"expected the UDN pod to survive the ovnkube-node restart")
+	})
+})
 
 var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feature.NetworkSegmentation, feature.RouteAdvertisements, feature.Uplink, func() {
 	f := wrappedTestFramework("uplink-bgp")
@@ -449,14 +997,14 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 
 	// The NetworkManager addressing shape is not exercised here: on full-mode
 	// clusters the route-preservation table covers both addressing shapes.
-	ginkgo.It("uses the Uplink interface as the targetVRF auto BGP peering path", func() {
+	ginkgo.It("uses the Uplink interface as the targetVRF auto BGP peering path", func(ctx ginkgo.SpecContext) {
 		if isDPUUplinkE2E() {
 			e2eskipper.Skipf("full-mode Uplink bridge provisioning; the split DPU mode variant covers DPU")
 		}
-		nodes, err := f.ClientSet.CoreV1().Nodes().List(context.Background(), metav1.ListOptions{})
+		nodes, err := f.ClientSet.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-		schedulableNodes, err := e2enode.GetBoundedReadySchedulableNodes(context.Background(), f.ClientSet, 2)
+		schedulableNodes, err := e2enode.GetBoundedReadySchedulableNodes(ctx, f.ClientSet, 2)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(schedulableNodes.Items).NotTo(gomega.BeEmpty())
 
@@ -484,13 +1032,14 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 		nodeIfaces := collectNodeNetworkInterfaces(nodes.Items, peerNetwork)
 
 		bridgeName := uplinkBridgeName("upvrf" + testSuffix)
-		gomega.Expect(configureUplinkBridge(f, ictx, bridgeName, nodeIfaces)).To(gomega.Succeed())
+		gomega.Expect(configureUplinkBridge(ctx, f, ictx, bridgeName, nodeIfaces)).To(gomega.Succeed())
 
-		createUplink(f, ictx, networkName, nodes.Items, nodeIfaces, bridgeName)
-		waitForUplinkStatesResolved(f, networkName, bridgeName, nodes.Items)
+		createUplink(ctx, f, ictx, networkName, nodes.Items, nodeIfaces, bridgeName)
+		waitForUplinkStatesResolved(ctx, f, networkName, bridgeName, nodes.Items)
 
 		networkSpec := uplinkLayer3NetworkSpec(ipFamilySet, bgpAlloc.UDNSubnet, bgpAlloc.UDNSubnet6)
 		namespace, err := createUplinkAdvertisedCUDN(
+			ctx,
 			f,
 			ictx,
 			networkName,
@@ -503,6 +1052,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 		var pods []*corev1.Pod
 		for _, node := range schedulableNodes.Items {
 			pods = append(pods, createUplinkNetexecPod(
+				ctx,
 				f,
 				namespace.Name,
 				"client-"+networkName+"-"+node.Name,
@@ -529,7 +1079,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 			frrIP := getFirstIPStringOfFamily(family, []string{frrIface.IPv4, frrIface.IPv6})
 			gomega.Expect(frrIP).NotTo(gomega.BeEmpty())
 			for _, node := range schedulableNodes.Items {
-				gomega.Eventually(func() (bool, error) {
+				gomega.Eventually(ctx, func() (bool, error) {
 					return hasRouteInCUDNVRF(node, networkName, serverCIDR, bgpNextHopsForPeer(family, frrIface)...)
 				}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(
 					gomega.BeTrue(),
@@ -569,6 +1119,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(schedulableNodes.Items).NotTo(gomega.BeEmpty())
 		runDPUUplinkVRFLiteRouteAdvertisements(
+			ctx,
 			f,
 			ictx,
 			schedulableNodes.Items,
@@ -622,7 +1173,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 		nodeIfaces := collectNodeNetworkInterfaces(nodes.Items, peerNetwork)
 
 		bridgeName := uplinkBridgeName("uppre" + testSuffix)
-		gomega.Expect(configureUplinkBridge(f, ictx, bridgeName, nodeIfaces)).To(gomega.Succeed())
+		gomega.Expect(configureUplinkBridge(ctx, f, ictx, bridgeName, nodeIfaces)).To(gomega.Succeed())
 
 		nodeNames := make([]string, 0, len(nodeIfaces))
 		for nodeName := range nodeIfaces {
@@ -655,13 +1206,6 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 			frrIP = getFirstIPStringOfFamily(family, []string{frrIface.IPv4, frrIface.IPv6})
 			gomega.Expect(frrIP).NotTo(gomega.BeEmpty())
 			return cidr, ip, frrIP
-		}
-
-		defaultCIDRFor := func(family utilnet.IPFamily) string {
-			if family == utilnet.IPv6 {
-				return "::/0"
-			}
-			return "0.0.0.0/0"
 		}
 
 		prefixCIDRFor := func(iface infraapi.NetworkInterface, family utilnet.IPFamily) string {
@@ -703,25 +1247,27 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 				ictx,
 				bridgeName,
 				nodeNames,
-				defaultCIDRFor(family),
+				defaultRouteCIDR(family),
 				frrIP,
 				false,
+				"",
 			)).To(gomega.Succeed())
 		}
 
 		ginkgo.By("creating the Uplink and waiting for gateway discovery")
 		uplinkName := networkName
-		createUplink(f, ictx, uplinkName, nodes.Items, nodeIfaces, bridgeName)
-		waitForUplinkStatesResolved(f, uplinkName, bridgeName, nodes.Items)
+		createUplink(ctx, f, ictx, uplinkName, nodes.Items, nodeIfaces, bridgeName)
+		waitForUplinkStatesResolved(ctx, f, uplinkName, bridgeName, nodes.Items)
 		// gateway discovery consumed the pre-existing default route
-		waitForUplinkStatesDefaultGateways(f, uplinkName, nodes.Items, ipFamilySet)
+		waitForUplinkStatesDefaultGateways(ctx, f, uplinkName, nodes.Items, ipFamilySet)
 
 		ginkgo.By("creating the advertised CUDN backed by the Uplink")
 		networkLabels := map[string]string{"advertise": networkName}
 		networkSpec := uplinkLayer3NetworkSpec(ipFamilySet, bgpAlloc.UDNSubnet, bgpAlloc.UDNSubnet6)
-		namespace, err := createUplinkNamespace(f, ictx, "uplink-bgp", networkName)
+		namespace, err := createUplinkNamespace(ctx, f, ictx, "uplink-bgp", networkName)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(createUplinkCUDN(
+			ctx,
 			f,
 			ictx,
 			namespace,
@@ -734,6 +1280,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 			ginkgo.By("activating the dynamic CUDN on the nodes under test")
 			for i, node := range schedulableNodes.Items {
 				createUplinkNetexecPod(
+					ctx,
 					f,
 					namespace.Name,
 					fmt.Sprintf("activate-%s-%d", networkName, i),
@@ -758,8 +1305,8 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 			_, _, frrIP := preservedFor(family)
 			for _, node := range schedulableNodes.Items {
 				node := node
-				gomega.Eventually(func() error {
-					return uplinkRouteShownIn(node.Name, "vrf "+networkName, defaultCIDRFor(family), frrIP)
+				gomega.Eventually(ctx, func() error {
+					return uplinkRouteShownIn(node.Name, "vrf "+networkName, defaultRouteCIDR(family), frrIP)
 				}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(
 					gomega.Succeed(),
 					"expected preserved default route via %s in CUDN VRF %s on node %s",
@@ -779,7 +1326,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 			for _, node := range schedulableNodes.Items {
 				node := node
 				prefixCIDR := prefixCIDRFor(nodeIfaces[node.Name], family)
-				gomega.Eventually(func() error {
+				gomega.Eventually(ctx, func() error {
 					return uplinkKernelRouteShownIn(node.Name, "vrf "+networkName, prefixCIDR)
 				}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(
 					gomega.Succeed(),
@@ -799,7 +1346,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 			_, preservedIP, _ := preservedFor(family)
 			for _, node := range schedulableNodes.Items {
 				node := node
-				gomega.Eventually(func() error {
+				gomega.Eventually(ctx, func() error {
 					return uplinkHostVRFTCPProbe(node.Name, networkName, preservedIP, netexecPort)
 				}).WithTimeout(uplinkShortTimeout).WithPolling(uplinkPoll).Should(
 					gomega.Succeed(),
@@ -815,11 +1362,11 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 		// The migrated route is not owned by any ovnkube manager: make sure
 		// periodic reconciliation does not clean it up. The window spans at
 		// least one full VRF manager reconcile period.
-		gomega.Consistently(func() error {
+		gomega.Consistently(ctx, func() error {
 			for _, family := range ipFamilySet.UnsortedList() {
 				_, _, frrIP := preservedFor(family)
 				for _, node := range schedulableNodes.Items {
-					if err := uplinkRouteShownIn(node.Name, "vrf "+networkName, defaultCIDRFor(family), frrIP); err != nil {
+					if err := uplinkRouteShownIn(node.Name, "vrf "+networkName, defaultRouteCIDR(family), frrIP); err != nil {
 						return err
 					}
 				}
@@ -830,6 +1377,12 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 			"expected preserved default route to remain in CUDN VRF %s",
 			networkName,
 		)
+
+		ginkgo.By("verifying discovery still publishes the default gateways from the VRF routing table")
+		// Rediscovery after enslavement reads the interface's routes from
+		// the CUDN VRF's routing table, where the preserved default routes
+		// now live: the published default gateways must not be dropped.
+		waitForUplinkStatesDefaultGateways(ctx, f, uplinkName, schedulableNodes.Items, ipFamilySet)
 
 		ginkgo.By("deleting the RouteAdvertisements and waiting for the routes to return to the main table")
 		// Deleting the RouteAdvertisements moves the network back to the
@@ -846,8 +1399,8 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 			_, _, frrIP := preservedFor(family)
 			for _, node := range schedulableNodes.Items {
 				node := node
-				gomega.Eventually(func() error {
-					return uplinkRouteShownIn(node.Name, "", defaultCIDRFor(family), frrIP)
+				gomega.Eventually(ctx, func() error {
+					return uplinkRouteShownIn(node.Name, "", defaultRouteCIDR(family), frrIP)
 				}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(
 					gomega.Succeed(),
 					"expected preserved default route via %s back in the main table on node %s",
@@ -855,7 +1408,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 					node.Name,
 				)
 				prefixCIDR := prefixCIDRFor(nodeIfaces[node.Name], family)
-				gomega.Eventually(func() error {
+				gomega.Eventually(ctx, func() error {
 					return uplinkKernelRouteShownIn(node.Name, "", prefixCIDR)
 				}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(
 					gomega.Succeed(),
@@ -869,6 +1422,172 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 		ginkgo.Entry("with kernel-owned interface addressing", false),
 		ginkgo.Entry("with NetworkManager-style interface addressing", true),
 	)
+
+	ginkgo.It("discovers a default gateway that appears in the CUDN VRF after enslavement", func(ctx ginkgo.SpecContext) {
+		if isDPUUplinkE2E() {
+			e2eskipper.Skipf("full-mode Uplink bridge provisioning; the split DPU mode variant covers DPU")
+		}
+		nodes, err := f.ClientSet.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		schedulableNodes, err := e2enode.GetBoundedReadySchedulableNodes(ctx, f.ClientSet, 2)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(schedulableNodes.Items).NotTo(gomega.BeEmpty())
+
+		bgpAlloc, err := allocators.AllocateBGP(f, ictx)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		networkName := "uplate" + testSuffix
+		serverName := networkName + "-srv"
+		peerCIDRs := []string{bgpAlloc.BGPPeerSubnet, bgpAlloc.BGPPeerSubnet6}
+		serverCIDRs := []string{bgpAlloc.IPVRFSubnet, bgpAlloc.IPVRFSubnet6}
+		gomega.Expect(runBGPNetworkAndServer(
+			f,
+			ictx,
+			ipFamilySet,
+			networkName,
+			serverName,
+			serverName,
+			peerCIDRs,
+			serverCIDRs,
+		)).To(gomega.Succeed())
+
+		peerNetwork, err := infraprovider.Get().GetNetwork(networkName)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		nodeIfaces := collectNodeNetworkInterfaces(nodes.Items, peerNetwork)
+
+		ginkgo.By("provisioning the Uplink bridge without default routes and creating the Uplink")
+		bridgeName := uplinkBridgeName("uplate" + testSuffix)
+		gomega.Expect(configureUplinkBridge(ctx, f, ictx, bridgeName, nodeIfaces)).To(gomega.Succeed())
+		uplinkName := networkName
+		createUplink(ctx, f, ictx, uplinkName, nodes.Items, nodeIfaces, bridgeName)
+		waitForUplinkStatesResolved(ctx, f, uplinkName, bridgeName, nodes.Items)
+		waitForUplinkStatesNoDefaultGateways(ctx, f, uplinkName, nodes.Items)
+
+		ginkgo.By("creating the advertised CUDN backed by the Uplink")
+		networkLabels := map[string]string{"advertise": networkName}
+		networkSpec := uplinkLayer3NetworkSpec(ipFamilySet, bgpAlloc.UDNSubnet, bgpAlloc.UDNSubnet6)
+		namespace, err := createUplinkNamespace(ctx, f, ictx, "uplink-bgp", networkName)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(createUplinkCUDN(
+			ctx,
+			f,
+			ictx,
+			namespace,
+			networkName,
+			networkSpec,
+			networkLabels,
+			uplinkName,
+		)).To(gomega.Succeed())
+		if isDynamicUDNEnabled() {
+			ginkgo.By("activating the dynamic CUDN on the nodes under test")
+			for i, node := range schedulableNodes.Items {
+				createUplinkNetexecPod(
+					ctx,
+					f,
+					namespace.Name,
+					fmt.Sprintf("activate-%s-%d", networkName, i),
+					node.Name,
+				)
+			}
+		}
+
+		gomega.Expect(createRouteAdvertisements(
+			f,
+			ictx,
+			networkName,
+			"auto",
+			networkLabels,
+			map[string]string{"network": networkName},
+		)).To(gomega.Succeed())
+
+		ginkgo.By("waiting for the Uplink bridge to be enslaved to the CUDN VRF")
+		for _, node := range schedulableNodes.Items {
+			node := node
+			gomega.Eventually(ctx, func() error {
+				_, err := execNodeCommand(node.Name,
+					"ip -o link show dev %s | grep -q 'master %s'", bridgeName, networkName)
+				return err
+			}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(
+				gomega.Succeed(),
+				"expected Uplink bridge %s enslaved to VRF %s on node %s",
+				bridgeName,
+				networkName,
+				node.Name,
+			)
+		}
+
+		nodeNames := make([]string, 0, len(schedulableNodes.Items))
+		for _, node := range schedulableNodes.Items {
+			nodeNames = append(nodeNames, node.Name)
+		}
+
+		waitForUplinkStatesNoDefaultGateways(ctx, f, uplinkName, schedulableNodes.Items)
+		// A change of the published default gateways must not rebuild the
+		// gateway: the CUDN VRF keeps its interface index and the Uplink
+		// bridge stays enslaved to it.
+		vrfLinkIndexes := map[string]string{}
+		for _, node := range schedulableNodes.Items {
+			vrfLinkIndexes[node.Name] = uplinkLinkIndex(node.Name, networkName)
+		}
+		ginkgo.By("adding default routes explicitly to the CUDN VRF routing table")
+		frr := infraapi.ExternalContainer{Name: networkName + "-frr"}
+		frrIface, err := infraprovider.Get().GetExternalContainerNetworkInterface(frr, peerNetwork)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		for _, family := range ipFamilySet.UnsortedList() {
+			frrIP := getFirstIPStringOfFamily(family, []string{frrIface.IPv4, frrIface.IPv6})
+			gomega.Expect(frrIP).NotTo(gomega.BeEmpty())
+			hasDefaultRoute := func(nodeName string) (bool, error) {
+				return cudnGRHasRoute(f.ClientSet, networkName, nodeName, defaultRouteCIDR(family), frrIP)
+			}
+			for _, node := range schedulableNodes.Items {
+				gomega.Expect(hasDefaultRoute(node.Name)).To(gomega.BeFalse(),
+					"expected no default route via %s on the gateway router of CUDN %s for node %s before discovery",
+					frrIP, networkName, node.Name)
+			}
+			gomega.Expect(configureUplinkStaticRoute(
+				ictx,
+				bridgeName,
+				nodeNames,
+				defaultRouteCIDR(family),
+				frrIP,
+				false,
+				networkName,
+			)).To(gomega.Succeed())
+			for _, node := range schedulableNodes.Items {
+				gomega.Expect(uplinkRouteShownIn(node.Name, "vrf "+networkName, defaultRouteCIDR(family), frrIP)).
+					To(gomega.Succeed(),
+						"expected the added default route via %s in CUDN VRF %s on node %s",
+						frrIP, networkName, node.Name)
+				gomega.Eventually(ctx, func() (bool, error) { return hasDefaultRoute(node.Name) }).
+					WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(gomega.BeTrue(),
+					"expected CUDN %s gateway router on node %s to acquire default route via %s",
+					networkName, node.Name, frrIP)
+			}
+		}
+
+		ginkgo.By("waiting for discovery to publish the default gateways from the VRF routing table")
+		waitForUplinkStatesDefaultGateways(ctx, f, uplinkName, schedulableNodes.Items, ipFamilySet)
+		for _, node := range schedulableNodes.Items {
+			waitForUplinkStateGatewayCondition(
+				ctx,
+				f,
+				uplinkName,
+				node.Name,
+				metav1.ConditionTrue,
+				uplinkv1alpha1.UplinkStateReasonGatewayConfigured,
+			)
+		}
+		ginkgo.By("checking that the gateway change did not rebuild the CUDN VRF")
+		for _, node := range schedulableNodes.Items {
+			gomega.Expect(uplinkLinkIndex(node.Name, networkName)).To(gomega.Equal(vrfLinkIndexes[node.Name]),
+				"expected CUDN VRF %s on node %s to keep its interface index across the default gateway change",
+				networkName, node.Name)
+			_, err := execNodeCommand(node.Name,
+				"ip -o link show dev %s | grep -q 'master %s'", bridgeName, networkName)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(),
+				"expected Uplink bridge %s to stay enslaved to VRF %s on node %s across the default gateway change",
+				bridgeName, networkName, node.Name)
+		}
+	})
 })
 
 var _ = ginkgo.Describe("Uplink route advertisements with Dynamic UDN allocation", feature.RouteAdvertisementsDynamicUDN, feature.Uplink, func() {
@@ -888,12 +1607,12 @@ var _ = ginkgo.Describe("Uplink route advertisements with Dynamic UDN allocation
 		testSuffix = framework.RandomSuffix()
 	})
 
-	ginkgo.It("allows node-disjoint Dynamic CUDNs to share a targetVRF auto Uplink and rejects overlap", func() {
+	ginkgo.It("allows node-disjoint Dynamic CUDNs to share a targetVRF auto Uplink and rejects overlap", func(ctx ginkgo.SpecContext) {
 		if !isDynamicUDNEnabled() {
 			e2eskipper.Skipf("test requires Dynamic UDN allocation")
 		}
 
-		schedulableNodes, err := e2enode.GetReadySchedulableNodes(context.Background(), f.ClientSet)
+		schedulableNodes, err := e2enode.GetReadySchedulableNodes(ctx, f.ClientSet)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		availableNodes := schedulableNodes.Items
 		if isDPUUplinkE2E() {
@@ -936,7 +1655,7 @@ var _ = ginkgo.Describe("Uplink route advertisements with Dynamic UDN allocation
 			)
 			bridgeName = uplinkBridgeName("updyn" + testSuffix)
 			hostInterfaceName = bridgeName
-			gomega.Expect(configureUplinkBridge(f, ictx, bridgeName, nodeIfaces)).To(gomega.Succeed())
+			gomega.Expect(configureUplinkBridge(ctx, f, ictx, bridgeName, nodeIfaces)).To(gomega.Succeed())
 			for _, node := range nodes {
 				iface := nodeIfaces[node.Name]
 				ipv4Gateway, err := interfaceGateway(iface.IPv4Gateway, iface.IPv4, iface.IPv4Prefix)
@@ -951,8 +1670,8 @@ var _ = ginkgo.Describe("Uplink route advertisements with Dynamic UDN allocation
 		}
 
 		uplinkName := "updyn" + testSuffix
-		createUplink(f, ictx, uplinkName, nodes, nodeIfaces, hostInterfaceName)
-		waitForUplinkStatesResolved(f, uplinkName, bridgeName, nodes)
+		createUplink(ctx, f, ictx, uplinkName, nodes, nodeIfaces, hostInterfaceName)
+		waitForUplinkStatesResolved(ctx, f, uplinkName, bridgeName, nodes)
 
 		type networkOnNode struct {
 			name      string
@@ -976,10 +1695,11 @@ var _ = ginkgo.Describe("Uplink route advertisements with Dynamic UDN allocation
 			bgpAlloc, err := allocators.AllocateBGP(f, ictx)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			networkLabels := map[string]string{"advertise": network.name}
-			namespace, err := createUplinkNamespace(f, ictx, "uplink-bgp", network.name)
+			namespace, err := createUplinkNamespace(ctx, f, ictx, "uplink-bgp", network.name)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			network.namespace = namespace.Name
 			gomega.Expect(createUplinkCUDN(
+				ctx,
 				f,
 				ictx,
 				namespace,
@@ -989,8 +1709,9 @@ var _ = ginkgo.Describe("Uplink route advertisements with Dynamic UDN allocation
 				uplinkName,
 			)).To(gomega.Succeed())
 
-			createUplinkNetexecPod(f, namespace.Name, "client-"+network.name, network.node.Name)
+			createUplinkNetexecPod(ctx, f, namespace.Name, "client-"+network.name, network.node.Name)
 			gomega.Expect(createNodeScopedUplinkFRRConfiguration(
+				ctx,
 				f,
 				ictx,
 				network.name,
@@ -1010,7 +1731,7 @@ var _ = ginkgo.Describe("Uplink route advertisements with Dynamic UDN allocation
 
 		ginkgo.By("verifying both node-disjoint Dynamic CUDNs use the shared Uplink without conflict")
 		for _, network := range networks {
-			gomega.Eventually(func() (string, error) {
+			gomega.Eventually(ctx, func() (string, error) {
 				return getUplinkBridgeVRF(network.node.Name, bridgeName)
 			}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(
 				gomega.Equal(network.name),
@@ -1019,7 +1740,7 @@ var _ = ginkgo.Describe("Uplink route advertisements with Dynamic UDN allocation
 				network.node.Name,
 				network.name,
 			)
-			waitForCUDNUplinksReady(f, network.name)
+			waitForCUDNUplinksReady(ctx, f, network.name)
 		}
 
 		owner := networks[0]
@@ -1031,12 +1752,14 @@ var _ = ginkgo.Describe("Uplink route advertisements with Dynamic UDN allocation
 			owner.name,
 		))
 		createUplinkNetexecPod(
+			ctx,
 			f,
 			conflicting.namespace,
 			"client-"+conflicting.name+"-overlap",
 			owner.node.Name,
 		)
 		gomega.Expect(createNodeScopedUplinkFRRConfiguration(
+			ctx,
 			f,
 			ictx,
 			conflicting.name+"-overlap",
@@ -1046,6 +1769,7 @@ var _ = ginkgo.Describe("Uplink route advertisements with Dynamic UDN allocation
 		)).To(gomega.Succeed())
 
 		waitForUplinkStateGatewayCondition(
+			ctx,
 			f,
 			uplinkName,
 			owner.node.Name,
@@ -1053,12 +1777,13 @@ var _ = ginkgo.Describe("Uplink route advertisements with Dynamic UDN allocation
 			"UplinkConfigurationConflict",
 		)
 		waitForCUDNUplinksCondition(
+			ctx,
 			f,
 			conflicting.name,
 			metav1.ConditionFalse,
 			"UplinkConfigurationConflict",
 		)
-		gomega.Eventually(func() (string, error) {
+		gomega.Eventually(ctx, func() (string, error) {
 			return getUplinkBridgeVRF(owner.node.Name, bridgeName)
 		}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(
 			gomega.Equal(owner.name),
@@ -1088,14 +1813,14 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 		testSuffix = framework.RandomSuffix()
 	})
 
-	ginkgo.It("uses the default VRF as the BGP peering path", func() {
+	ginkgo.It("uses the default VRF as the BGP peering path", func(ctx ginkgo.SpecContext) {
 		if isDPUUplinkE2E() {
 			e2eskipper.Skipf("default-VRF Uplink route advertisements use regular KIND bridge provisioning")
 		}
 
-		nodes, err := f.ClientSet.CoreV1().Nodes().List(context.Background(), metav1.ListOptions{})
+		nodes, err := f.ClientSet.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		schedulableNodes, err := e2enode.GetBoundedReadySchedulableNodes(context.Background(), f.ClientSet, 2)
+		schedulableNodes, err := e2enode.GetBoundedReadySchedulableNodes(ctx, f.ClientSet, 2)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(schedulableNodes.Items).NotTo(gomega.BeEmpty())
 
@@ -1124,13 +1849,14 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 		nodeIfaces := collectNodeNetworkInterfaces(nodes.Items, peerNetwork)
 
 		bridgeName := uplinkBridgeName("updefra" + testSuffix)
-		gomega.Expect(configureUplinkBridge(f, ictx, bridgeName, nodeIfaces)).To(gomega.Succeed())
+		gomega.Expect(configureUplinkBridge(ctx, f, ictx, bridgeName, nodeIfaces)).To(gomega.Succeed())
 
-		createUplink(f, ictx, networkName, nodes.Items, nodeIfaces, bridgeName)
-		waitForUplinkStatesResolved(f, networkName, bridgeName, nodes.Items)
+		createUplink(ctx, f, ictx, networkName, nodes.Items, nodeIfaces, bridgeName)
+		waitForUplinkStatesResolved(ctx, f, networkName, bridgeName, nodes.Items)
 
 		networkSpec := uplinkLayer3NetworkSpec(ipFamilySet, bgpAlloc.UDNSubnet, bgpAlloc.UDNSubnet6)
 		namespace, err := createUplinkAdvertisedCUDN(
+			ctx,
 			f,
 			ictx,
 			networkName,
@@ -1141,6 +1867,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		pod := createUplinkNetexecPod(
+			ctx,
 			f,
 			namespace.Name,
 			"client-"+networkName,
@@ -1182,7 +1909,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 			frrIP := getFirstIPStringOfFamily(family, []string{frrIface.IPv4, frrIface.IPv6})
 			gomega.Expect(frrIP).NotTo(gomega.BeEmpty())
 			for _, node := range schedulableNodes.Items {
-				gomega.Eventually(func() (bool, error) {
+				gomega.Eventually(ctx, func() (bool, error) {
 					return hasRouteInDefaultVRF(node, serverCIDR, bgpNextHopsForPeer(family, frrIface)...)
 				}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(
 					gomega.BeTrue(),
@@ -1193,7 +1920,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 				)
 			}
 			for _, node := range cudnNodes {
-				gomega.Eventually(func() (bool, error) {
+				gomega.Eventually(ctx, func() (bool, error) {
 					return hasRouteInCUDNVRF(node, networkName, serverCIDR, bgpNextHopsForPeer(family, frrIface)...)
 				}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(
 					gomega.BeTrue(),
@@ -1219,6 +1946,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 			gomega.Expect(podIP).NotTo(gomega.BeEmpty())
 			uplinkPodToClientIPAndExpect(pod, serverIP, podIP)
 			uplinkExternalToPodAndExpect(
+				ctx,
 				infraapi.ExternalContainer{Name: serverName},
 				podIP,
 				pod.Name,
@@ -1226,12 +1954,13 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 		}
 
 		servicePod := createUplinkServicePod(
+			ctx,
 			f,
 			namespace.Name,
 			"server-"+networkName,
 			schedulableNodes.Items[0].Name,
 		)
-		service := createUplinkNodePortService(f, namespace.Name, servicePod.Labels)
+		service := createUplinkNodePortService(ctx, f, namespace.Name, servicePod.Labels)
 		primaryNetwork, err := infraprovider.Get().PrimaryNetwork()
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		primaryIface, err := infraprovider.Get().GetK8NodeNetworkInterface(
@@ -1253,6 +1982,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		defaultNamespace, err := createUplinkPlainNamespace(
+			ctx,
 			f,
 			ictx,
 			"uplink-bgp",
@@ -1260,12 +1990,14 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 		)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		defaultServicePod := createUplinkServicePod(
+			ctx,
 			f,
 			defaultNamespace.Name,
 			"default-server-"+networkName,
 			schedulableNodes.Items[0].Name,
 		)
 		defaultService := createUplinkNodePortService(
+			ctx,
 			f,
 			defaultNamespace.Name,
 			defaultServicePod.Labels,
@@ -1275,6 +2007,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 			nodeIP := getFirstIPStringOfFamily(family, []string{primaryIface.IPv4, primaryIface.IPv6})
 			if nodeIP != "" {
 				uplinkExternalToNodePortAndExpect(
+					ctx,
 					primaryClient,
 					nodeIP,
 					service.Spec.Ports[0].NodePort,
@@ -1287,6 +2020,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 			nodeIP = getFirstIPStringOfFamily(family, []string{uplinkNodeIface.IPv4, uplinkNodeIface.IPv6})
 			if nodeIP != "" {
 				uplinkExternalToNodePortAndExpect(
+					ctx,
 					peerClient,
 					nodeIP,
 					service.Spec.Ports[0].NodePort,
@@ -1299,6 +2033,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink route advertisements", feat
 			nodeIP = getFirstIPStringOfFamily(family, []string{defaultUplinkNodeIface.IPv4, defaultUplinkNodeIface.IPv6})
 			if nodeIP != "" {
 				uplinkExternalToNodePortAndExpect(
+					ctx,
 					peerClient,
 					nodeIP,
 					defaultService.Spec.Ports[0].NodePort,
@@ -1329,8 +2064,8 @@ var _ = ginkgo.Describe("Network Segmentation Uplink split DPU status conditions
 		testSuffix = framework.RandomSuffix()
 	})
 
-	ginkgo.It("keeps one writer per condition and recovers a missing host interface", func() {
-		schedulableNodes, err := e2enode.GetReadySchedulableNodes(context.Background(), f.ClientSet)
+	ginkgo.It("keeps one writer per condition and recovers a missing host interface", func(ctx ginkgo.SpecContext) {
+		schedulableNodes, err := e2enode.GetReadySchedulableNodes(ctx, f.ClientSet)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		dpuHostNodes := filterNodesByLabel(schedulableNodes.Items, uplinkDPUHostNodeLabel)
 		gomega.Expect(dpuHostNodes).NotTo(gomega.BeEmpty(), "expected at least one ready schedulable DPU host node")
@@ -1338,12 +2073,12 @@ var _ = ginkgo.Describe("Network Segmentation Uplink split DPU status conditions
 
 		ginkgo.By("resolving an Uplink on the provisioned host interface")
 		uplinkName := "upcond" + testSuffix
-		createUplink(f, ictx, uplinkName, dpuHostNodes, nodeIfaces, "")
-		waitForUplinkStatesResolved(f, uplinkName, os.Getenv(uplinkDPUExpectedBridgeEnv), dpuHostNodes)
+		createUplink(ctx, f, ictx, uplinkName, dpuHostNodes, nodeIfaces, "")
+		waitForUplinkStatesResolved(ctx, f, uplinkName, os.Getenv(uplinkDPUExpectedBridgeEnv), dpuHostNodes)
 
 		ginkgo.By("verifying the DPU-host reported its discovery on HostDataReady")
 		for _, node := range dpuHostNodes {
-			state, err := getUplinkState(f, uplinkName, node.Name)
+			state, err := getUplinkState(ctx, f, uplinkName, node.Name)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			gomega.Expect(checkUplinkStateCondition(state,
 				uplinkv1alpha1.UplinkStateConditionHostDataReady,
@@ -1356,10 +2091,10 @@ var _ = ginkgo.Describe("Network Segmentation Uplink split DPU status conditions
 		node := dpuHostNodes[0]
 		missingIface := "upe" + testSuffix
 		missingUplink := "upmiss" + testSuffix
-		createUplink(f, ictx, missingUplink, []corev1.Node{node}, nodeIfaces, missingIface)
+		createUplink(ctx, f, ictx, missingUplink, []corev1.Node{node}, nodeIfaces, missingIface)
 
-		gomega.Eventually(func() error {
-			state, err := getUplinkState(f, missingUplink, node.Name)
+		gomega.Eventually(ctx, func() error {
+			state, err := getUplinkState(ctx, f, missingUplink, node.Name)
 			if err != nil {
 				return err
 			}
@@ -1383,7 +2118,7 @@ var _ = ginkgo.Describe("Network Segmentation Uplink split DPU status conditions
 		// too: assert both conditions stay stable, including the transition
 		// timestamps, which a competing writer would churn.
 		snapshotConditions := func() (map[string]metav1.Condition, error) {
-			state, err := getUplinkState(f, missingUplink, node.Name)
+			state, err := getUplinkState(ctx, f, missingUplink, node.Name)
 			if err != nil {
 				return nil, err
 			}
@@ -1402,14 +2137,15 @@ var _ = ginkgo.Describe("Network Segmentation Uplink split DPU status conditions
 		}
 		conditions, err := snapshotConditions()
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		gomega.Consistently(snapshotConditions).WithTimeout(uplinkConditionStableWindow).WithPolling(uplinkPoll).Should(
+		gomega.Consistently(ctx, snapshotConditions).WithTimeout(uplinkConditionStableWindow).WithPolling(uplinkPoll).Should(
 			gomega.Equal(conditions),
 			"expected stable conditions while unresolved: reason, message and lastTransitionTime unchanged",
 		)
 
 		ginkgo.By("creating the host interface and waiting for host discovery to recover")
 		ictx.AddCleanUpFn(func() error {
-			return runNodeCommand(node.Name, "ip link del %s || true", missingIface)
+			_, err := execNodeCommand(node.Name, "ip link del %s || true", missingIface)
+			return err
 		})
 		createIface := fmt.Sprintf(
 			"ip link add %[1]s type dummy && ip addr add 192.0.2.1/24 dev %[1]s", missingIface)
@@ -1417,10 +2153,10 @@ var _ = ginkgo.Describe("Network Segmentation Uplink split DPU status conditions
 			createIface += fmt.Sprintf(" && ip addr add 2001:db8:e2e::1/64 dev %s", missingIface)
 		}
 		createIface += fmt.Sprintf(" && ip link set %s up", missingIface)
-		gomega.Expect(runNodeCommand(node.Name, "%s", createIface)).To(gomega.Succeed())
+		gomega.Expect(execNodeCommand(node.Name, "%s", createIface)).Error().To(gomega.Succeed())
 
-		gomega.Eventually(func() error {
-			state, err := getUplinkState(f, missingUplink, node.Name)
+		gomega.Eventually(ctx, func() error {
+			state, err := getUplinkState(ctx, f, missingUplink, node.Name)
 			if err != nil {
 				return err
 			}
@@ -1457,12 +2193,12 @@ var _ = ginkgo.Describe("Network Segmentation Uplink split DPU status conditions
 		// macAddress would keep feeding the DPU's bridge matching. Link
 		// deletion generates no Kubernetes events and a successful side does
 		// not retry, so force a reconcile with a node label change.
-		gomega.Expect(runNodeCommand(node.Name, "ip link del %s", missingIface)).To(gomega.Succeed())
+		gomega.Expect(execNodeCommand(node.Name, "ip link del %s", missingIface)).Error().To(gomega.Succeed())
 		pokeLabel := "e2e.k8s.ovn.org/uplink-poke"
 		e2enode.AddOrUpdateLabelOnNode(f.ClientSet, node.Name, pokeLabel, testSuffix)
 		ginkgo.DeferCleanup(e2enode.RemoveLabelOffNode, f.ClientSet, node.Name, pokeLabel)
-		gomega.Eventually(func() error {
-			state, err := getUplinkState(f, missingUplink, node.Name)
+		gomega.Eventually(ctx, func() error {
+			state, err := getUplinkState(ctx, f, missingUplink, node.Name)
 			if err != nil {
 				return err
 			}
@@ -1490,8 +2226,8 @@ var _ = ginkgo.Describe("Network Segmentation Uplink split DPU status conditions
 		)
 	})
 
-	ginkgo.It("recreates an UplinkState deleted out of band", func() {
-		schedulableNodes, err := e2enode.GetReadySchedulableNodes(context.Background(), f.ClientSet)
+	ginkgo.It("recreates an UplinkState deleted out of band", func(ctx ginkgo.SpecContext) {
+		schedulableNodes, err := e2enode.GetReadySchedulableNodes(ctx, f.ClientSet)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		dpuHostNodes := filterNodesByLabel(schedulableNodes.Items, uplinkDPUHostNodeLabel)
 		gomega.Expect(dpuHostNodes).NotTo(gomega.BeEmpty(), "expected at least one ready schedulable DPU host node")
@@ -1500,22 +2236,22 @@ var _ = ginkgo.Describe("Network Segmentation Uplink split DPU status conditions
 
 		ginkgo.By("resolving an Uplink on the provisioned host interface")
 		uplinkName := "updel" + testSuffix
-		createUplink(f, ictx, uplinkName, []corev1.Node{node}, nodeIfaces, "")
-		waitForUplinkStatesResolved(f, uplinkName, os.Getenv(uplinkDPUExpectedBridgeEnv), []corev1.Node{node})
+		createUplink(ctx, f, ictx, uplinkName, []corev1.Node{node}, nodeIfaces, "")
+		waitForUplinkStatesResolved(ctx, f, uplinkName, os.Getenv(uplinkDPUExpectedBridgeEnv), []corev1.Node{node})
 
 		ginkgo.By("deleting the UplinkState out of band")
-		state, err := getUplinkState(f, uplinkName, node.Name)
+		state, err := getUplinkState(ctx, f, uplinkName, node.Name)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		deletedUID := state.GetUID()
 		gomega.Expect(f.DynamicClient.Resource(uplinkStateGVR).Delete(
-			context.Background(),
+			ctx,
 			state.GetName(),
 			metav1.DeleteOptions{},
 		)).To(gomega.Succeed())
 
 		ginkgo.By("waiting for both DPU sides to republish their status on a recreated UplinkState")
-		gomega.Eventually(func() error {
-			state, err := getUplinkState(f, uplinkName, node.Name)
+		gomega.Eventually(ctx, func() error {
+			state, err := getUplinkState(ctx, f, uplinkName, node.Name)
 			if err != nil {
 				return err
 			}
@@ -1546,13 +2282,13 @@ var _ = ginkgo.Describe("Network Segmentation Uplink split DPU status conditions
 		)
 		// Full status recovery: the resolved bridge and the host IPs were
 		// republished on the recreated object, not just the conditions.
-		waitForUplinkStatesResolved(f, uplinkName, os.Getenv(uplinkDPUExpectedBridgeEnv), []corev1.Node{node})
+		waitForUplinkStatesResolved(ctx, f, uplinkName, os.Getenv(uplinkDPUExpectedBridgeEnv), []corev1.Node{node})
 	})
 
-	ginkgo.It("resolves the bridge by host function and falls back to host MAC", func() {
-		ctx, cancel := context.WithTimeout(context.Background(), uplinkShortTimeout)
+	ginkgo.It("resolves the bridge by host function and falls back to host MAC", func(ctx ginkgo.SpecContext) {
+		nodesCtx, cancel := context.WithTimeout(ctx, uplinkShortTimeout)
 		defer cancel()
-		schedulableNodes, err := e2enode.GetReadySchedulableNodes(ctx, f.ClientSet)
+		schedulableNodes, err := e2enode.GetReadySchedulableNodes(nodesCtx, f.ClientSet)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		dpuHostNodes := filterNodesByLabel(schedulableNodes.Items, uplinkDPUHostNodeLabel)
 		gomega.Expect(dpuHostNodes).NotTo(gomega.BeEmpty(), "expected at least one ready schedulable DPU host node")
@@ -1561,12 +2297,12 @@ var _ = ginkgo.Describe("Network Segmentation Uplink split DPU status conditions
 
 		ginkgo.By("resolving an Uplink through published host function")
 		deviceUplink := "updd" + testSuffix
-		createUplink(f, ictx, deviceUplink, dpuHostNodes, nodeIfaces, "")
-		waitForUplinkStatesResolved(f, deviceUplink, expectedBridge, dpuHostNodes)
+		createUplink(ctx, f, ictx, deviceUplink, dpuHostNodes, nodeIfaces, "")
+		waitForUplinkStatesResolved(ctx, f, deviceUplink, expectedBridge, dpuHostNodes)
 		for _, node := range dpuHostNodes {
 			node := node
-			gomega.Eventually(func() error {
-				state, err := getUplinkState(f, deviceUplink, node.Name)
+			gomega.Eventually(ctx, func() error {
+				state, err := getUplinkState(ctx, f, deviceUplink, node.Name)
 				if err != nil {
 					return err
 				}
@@ -1599,7 +2335,8 @@ var _ = ginkgo.Describe("Network Segmentation Uplink split DPU status conditions
 
 		macIface := "upm" + testSuffix
 		ictx.AddCleanUpFn(func() error {
-			return runNodeCommand(node.Name, "ip link del %s || true", macIface)
+			_, err := execNodeCommand(node.Name, "ip link del %s || true", macIface)
+			return err
 		})
 		createIface := fmt.Sprintf(
 			"ip link add %[1]s address %[2]s type dummy && ip addr add 192.0.2.10/24 dev %[1]s",
@@ -1608,12 +2345,12 @@ var _ = ginkgo.Describe("Network Segmentation Uplink split DPU status conditions
 			createIface += fmt.Sprintf(" && ip addr add 2001:db8:e2e::10/64 dev %s", macIface)
 		}
 		createIface += fmt.Sprintf(" && ip link set %s up", macIface)
-		gomega.Expect(runNodeCommand(node.Name, "%s", createIface)).To(gomega.Succeed())
+		gomega.Expect(execNodeCommand(node.Name, "%s", createIface)).Error().To(gomega.Succeed())
 
 		macUplink := "upmac" + testSuffix
-		createUplink(f, ictx, macUplink, []corev1.Node{node}, nodeIfaces, macIface)
-		waitForUplinkStatesResolved(f, macUplink, expectedBridge, []corev1.Node{node})
-		state, err := getUplinkState(f, macUplink, node.Name)
+		createUplink(ctx, f, ictx, macUplink, []corev1.Node{node}, nodeIfaces, macIface)
+		waitForUplinkStatesResolved(ctx, f, macUplink, expectedBridge, []corev1.Node{node})
+		state, err := getUplinkState(ctx, f, macUplink, node.Name)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		_, hasHostFunction, err := unstructured.NestedMap(state.Object, "status", "hostFunction")
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -1621,7 +2358,372 @@ var _ = ginkgo.Describe("Network Segmentation Uplink split DPU status conditions
 			"a non SR-IOV host interface must resolve by MAC, without host function")
 		gomega.Expect(checkUplinkStateResolvedVia(state, "host MAC")).To(gomega.Succeed())
 	})
+
+	ginkgo.It("runs a CUDN without Uplink default gateways and publishes them when they appear", func(ctx ginkgo.SpecContext) {
+		schedulableNodes, err := e2enode.GetReadySchedulableNodes(ctx, f.ClientSet)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		dpuHostNodes := filterNodesByLabel(schedulableNodes.Items, uplinkDPUHostNodeLabel)
+		gomega.Expect(dpuHostNodes).NotTo(gomega.BeEmpty(), "expected at least one ready schedulable DPU host node")
+		nodeIfaces := collectDPUHostUplinkInterfaces(dpuHostNodes)
+
+		ginkgo.By("ensuring the host interfaces carry no default routes")
+		// The DPU simulator provisions the host interfaces with addresses
+		// but no default routes; the removal only normalizes environments
+		// that do provision them.
+		for _, node := range dpuHostNodes {
+			gomega.Expect(removeNodeInterfaceDefaultRoutes(ictx, node.Name, nodeIfaces[node.Name].InfName)).
+				To(gomega.Succeed())
+		}
+
+		ginkgo.By("resolving an Uplink that discovers no default gateways")
+		uplinkName := "upgw" + testSuffix
+		createUplink(ctx, f, ictx, uplinkName, dpuHostNodes, nodeIfaces, "")
+		waitForUplinkStatesResolved(ctx, f, uplinkName, os.Getenv(uplinkDPUExpectedBridgeEnv), dpuHostNodes)
+		waitForUplinkStatesNoDefaultGateways(ctx, f, uplinkName, dpuHostNodes)
+
+		ginkgo.By("running a CUDN on the Uplink with no degraded condition")
+		// A default gateway is not required: no condition degrades, and its
+		// absence is visible only as the empty status.defaultGateways field.
+		networkName := "upgw" + testSuffix
+		bgpAlloc, err := allocators.AllocateBGP(f, ictx)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		networkSpec := uplinkLayer3NetworkSpec(ipFamilySet, bgpAlloc.UDNSubnet, bgpAlloc.UDNSubnet6)
+		namespace, err := createUplinkNamespace(ctx, f, ictx, "uplink-conditions", networkName)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(createUplinkCUDN(
+			ctx,
+			f,
+			ictx,
+			namespace,
+			networkName,
+			networkSpec,
+			nil,
+			uplinkName,
+		)).To(gomega.Succeed())
+		// The network is rendered, and its gateway router created, only on
+		// the node running a pod attached to it.
+		podNode := dpuHostNodes[0]
+		createUplinkNetexecPod(ctx, f, namespace.Name, "client-"+networkName, podNode.Name)
+		waitForUplinkStateGatewayCondition(ctx, f, uplinkName, podNode.Name,
+			metav1.ConditionTrue, uplinkv1alpha1.UplinkStateReasonGatewayConfigured)
+		waitForUplinkStateConditionOfType(ctx, f, uplinkName, podNode.Name,
+			uplinkv1alpha1.UplinkStateConditionHostGatewayReady,
+			metav1.ConditionTrue, uplinkv1alpha1.UplinkStateReasonGatewayConfigured)
+		waitForCUDNUplinksReady(ctx, f, networkName)
+
+		ginkgo.By("adding default routes and waiting for the gateways to be published and programmed")
+		for _, node := range dpuHostNodes {
+			node := node
+			gateways, err := addNodeInterfaceDefaultRoutes(ictx, node.Name, nodeIfaces[node.Name].InfName)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(gateways).NotTo(gomega.BeEmpty(),
+				"expected the host interface of node %s to carry addresses to derive default gateways from", node.Name)
+			waitForUplinkStatesDefaultGateways(ctx, f, uplinkName, []corev1.Node{node}, sets.KeySet(gateways))
+			if node.Name != podNode.Name {
+				continue
+			}
+			for family, gateway := range gateways {
+				gomega.Eventually(ctx, func() (bool, error) {
+					return dpuCUDNGatewayRouterHasDefaultRoute(node.Name, networkName, defaultRouteCIDR(family), gateway)
+				}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(gomega.BeTrue(),
+					"expected the gateway router of CUDN %s for node %s to acquire a default route via %s",
+					networkName, node.Name, gateway)
+			}
+		}
+	})
+
+	ginkgo.It("discovers a default gateway that appears in the host-side CUDN VRF after enslavement", func(ctx ginkgo.SpecContext) {
+		if !ipFamilySet.Has(utilnet.IPv4) {
+			e2eskipper.Skipf("DPU Uplink e2e requires IPv4 on the DPU simulator gateway network")
+		}
+		schedulableNodes, err := e2enode.GetReadySchedulableNodes(ctx, f.ClientSet)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		dpuHostNodes := filterNodesByLabel(schedulableNodes.Items, uplinkDPUHostNodeLabel)
+		gomega.Expect(dpuHostNodes).NotTo(gomega.BeEmpty(), "expected at least one ready schedulable DPU host node")
+		nodeIfaces := collectDPUHostUplinkInterfaces(dpuHostNodes)
+
+		ginkgo.By("ensuring the host interfaces carry no default routes")
+		for _, node := range dpuHostNodes {
+			gomega.Expect(removeNodeInterfaceDefaultRoutes(ictx, node.Name, nodeIfaces[node.Name].InfName)).
+				To(gomega.Succeed())
+		}
+
+		ginkgo.By("resolving an Uplink that discovers no default gateways")
+		uplinkName := "uplate" + testSuffix
+		createUplink(ctx, f, ictx, uplinkName, dpuHostNodes, nodeIfaces, "")
+		waitForUplinkStatesResolved(ctx, f, uplinkName, os.Getenv(uplinkDPUExpectedBridgeEnv), dpuHostNodes)
+		waitForUplinkStatesNoDefaultGateways(ctx, f, uplinkName, dpuHostNodes)
+
+		ginkgo.By("running a targetVRF auto advertised CUDN on the Uplink on every DPU host node")
+		// Only networks advertised to a non-default VRF enslave the host
+		// interface into the host-side CUDN VRF, hence the advertisement. A
+		// pod per node renders the network there.
+		networkName := uplinkName
+		dpuGatewayNetwork, err := infraprovider.Get().GetNetwork(os.Getenv(uplinkDPUGatewayNetworkEnv))
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		frrIface, err := infraprovider.Get().GetExternalContainerNetworkInterface(
+			infraapi.ExternalContainer{Name: routerContainerName},
+			dpuGatewayNetwork,
+		)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(frrIface.IPv4).NotTo(gomega.BeEmpty())
+		applyUplinkFRRK8sConfiguration(
+			ictx,
+			networkName,
+			[]string{frrIface.IPv4},
+			[]string{envOrDefault(uplinkBGPServerIPv4CIDREnv, uplinkDefaultBGPServerIPv4CIDR)},
+		)
+		bgpAlloc, err := allocators.AllocateBGP(f, ictx)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		networkSpec := uplinkLayer3NetworkSpec(ipFamilySet, bgpAlloc.UDNSubnet, bgpAlloc.UDNSubnet6)
+		namespace, err := createUplinkAdvertisedCUDN(
+			ctx,
+			f,
+			ictx,
+			networkName,
+			networkSpec,
+			uplinkName,
+			"auto",
+		)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		for i, node := range dpuHostNodes {
+			createUplinkNetexecPod(ctx, f, namespace.Name, fmt.Sprintf("client-%s-%d", networkName, i), node.Name)
+		}
+		waitForCUDNUplinksReady(ctx, f, networkName)
+
+		ginkgo.By("waiting for the host interfaces to be enslaved to the CUDN VRF")
+		vrfName := waitForCUDNVRFName(f, networkName)
+		for _, node := range dpuHostNodes {
+			node := node
+			gomega.Eventually(ctx, func() (string, error) {
+				return getNodeInterfaceVRF(node.Name, nodeIfaces[node.Name].InfName)
+			}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(
+				gomega.Equal(vrfName),
+				"expected host interface %s on node %s to be enslaved to VRF %s",
+				nodeIfaces[node.Name].InfName,
+				node.Name,
+				vrfName,
+			)
+		}
+		waitForUplinkStatesNoDefaultGateways(ctx, f, uplinkName, dpuHostNodes)
+
+		ginkgo.By("adding default routes explicitly to the host-side CUDN VRF routing table")
+		// The enslaved interface keeps its routes in the VRF table, so the
+		// late default gateway must be discovered there and reach the OVN
+		// gateway router that the DPU programs for the host node.
+		for _, node := range dpuHostNodes {
+			node := node
+			gateways, err := nodeInterfaceDefaultGateways(node.Name, nodeIfaces[node.Name].InfName)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(gateways).NotTo(gomega.BeEmpty(),
+				"expected the host interface of node %s to carry addresses to derive default gateways from", node.Name)
+			for family, gateway := range gateways {
+				cidr := defaultRouteCIDR(family)
+				gomega.Expect(dpuCUDNGatewayRouterHasDefaultRoute(node.Name, networkName, cidr, gateway)).To(gomega.BeFalse(),
+					"expected no default route via %s on the gateway router of CUDN %s for node %s before discovery",
+					gateway, networkName, node.Name)
+				gomega.Expect(configureUplinkStaticRoute(
+					ictx,
+					nodeIfaces[node.Name].InfName,
+					[]string{node.Name},
+					cidr,
+					gateway,
+					false,
+					vrfName,
+				)).To(gomega.Succeed())
+				gomega.Expect(uplinkRouteShownIn(node.Name, "vrf "+vrfName, cidr, gateway)).To(gomega.Succeed(),
+					"expected the added default route via %s in host-side CUDN VRF %s on node %s",
+					gateway, vrfName, node.Name)
+			}
+
+			waitForUplinkStatesDefaultGateways(ctx, f, uplinkName, []corev1.Node{node}, sets.KeySet(gateways))
+			for family, gateway := range gateways {
+				gomega.Eventually(ctx, func() (bool, error) {
+					return dpuCUDNGatewayRouterHasDefaultRoute(node.Name, networkName, defaultRouteCIDR(family), gateway)
+				}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(gomega.BeTrue(),
+					"expected the gateway router of CUDN %s for node %s to acquire a default route via %s",
+					networkName, node.Name, gateway)
+			}
+			waitForUplinkStateGatewayCondition(ctx, f, uplinkName, node.Name,
+				metav1.ConditionTrue, uplinkv1alpha1.UplinkStateReasonGatewayConfigured)
+		}
+	})
 })
+
+// removeNodeInterfaceDefaultRoutes removes the default routes of the node
+// interface, if any, registering a cleanup that restores them.
+func removeNodeInterfaceDefaultRoutes(ictx infraapi.Context, nodeName, ifName string) error {
+	// Registered before the first removal so that a later failure still
+	// restores the routes already removed.
+	var restoreCommands []string
+	ictx.AddCleanUpFn(func() error {
+		var errs []error
+		for _, restoreCommand := range restoreCommands {
+			if _, err := execNodeCommand(nodeName, "%s", restoreCommand); err != nil {
+				errs = append(errs, fmt.Errorf("failed to restore default route on %s/%s: %w", nodeName, ifName, err))
+			}
+		}
+		return errors.Join(errs...)
+	})
+	for _, ipCmd := range []string{"ip", "ip -6"} {
+		out, err := execNodeCommand(nodeName, "%s route show default dev %s", ipCmd, ifName)
+		if err != nil {
+			return fmt.Errorf("failed to list default routes on %s/%s: %w", nodeName, ifName, err)
+		}
+		for _, route := range strings.Split(strings.TrimSpace(out), "\n") {
+			route = strings.TrimSpace(route)
+			if route == "" {
+				continue
+			}
+			restoreCommands = append(restoreCommands,
+				fmt.Sprintf("%s route replace %s dev %s", ipCmd, route, ifName))
+			if _, err := execNodeCommand(nodeName, "%s route del %s dev %s", ipCmd, route, ifName); err != nil {
+				return fmt.Errorf("failed to remove default route %q on %s/%s: %w",
+					route, nodeName, ifName, err)
+			}
+		}
+	}
+	return nil
+}
+
+// uplinkMasqueradeCIDRs are the OVN-Kubernetes masquerade subnets. ovnkube
+// adds a host masquerade address from them to the Uplink gateway interface,
+// which must not be mistaken for the interface's uplink subnet.
+var uplinkMasqueradeCIDRs = []string{"169.254.0.0/17", "fd69::/112"}
+
+// nodeInterfaceDefaultGateways derives a default gateway per IP family the
+// node interface has a global address for, skipping the ovnkube masquerade
+// addresses: the first usable IP of the address's subnet, or the next one
+// when the interface holds the first usable IP itself. firstUsableIP does
+// not apply here: it rejects the self-IP case that this helper supports.
+func nodeInterfaceDefaultGateways(nodeName, ifName string) (map[utilnet.IPFamily]string, error) {
+	masqueradeNets := make([]*net.IPNet, 0, len(uplinkMasqueradeCIDRs))
+	for _, cidr := range uplinkMasqueradeCIDRs {
+		_, ipNet, err := net.ParseCIDR(cidr)
+		if err != nil {
+			return nil, err
+		}
+		masqueradeNets = append(masqueradeNets, ipNet)
+	}
+	isMasquerade := func(ip net.IP) bool {
+		for _, ipNet := range masqueradeNets {
+			if ipNet.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	out, err := execNodeCommand(nodeName, "ip -j addr show dev %s", ifName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list addresses of %s/%s: %w", nodeName, ifName, err)
+	}
+	links, err := parseIPAddrJSON(out)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse addresses of %s/%s: %w", nodeName, ifName, err)
+	}
+
+	gateways := map[utilnet.IPFamily]string{}
+	for _, link := range links {
+		for _, addr := range link.AddrInfo {
+			family := utilnet.IPv4
+			if addr.Family == "inet6" {
+				family = utilnet.IPv6
+			}
+			if _, found := gateways[family]; addr.Scope != "global" || found {
+				continue
+			}
+			ip, ipNet, err := net.ParseCIDR(fmt.Sprintf("%s/%d", addr.Local, addr.PrefixLen))
+			if err != nil {
+				return nil, fmt.Errorf("failed to parse %s/%d on %s/%s: %w",
+					addr.Local, addr.PrefixLen, nodeName, ifName, err)
+			}
+			if isMasquerade(ip) {
+				continue
+			}
+			if ipv4 := ip.To4(); ipv4 != nil {
+				ip = ipv4
+				ipNet.IP = ipNet.IP.To4()
+			}
+			gatewayIP := append(net.IP(nil), ipNet.IP...)
+			incrementUplinkIP(gatewayIP)
+			if gatewayIP.Equal(ip) {
+				incrementUplinkIP(gatewayIP)
+			}
+			if !ipNet.Contains(gatewayIP) {
+				return nil, fmt.Errorf("failed to derive a gateway from %s/%d on %s/%s",
+					addr.Local, addr.PrefixLen, nodeName, ifName)
+			}
+			gateways[family] = gatewayIP.String()
+		}
+	}
+	return gateways, nil
+}
+
+// addNodeInterfaceDefaultRoutes installs a default route on the node
+// interface for each IP family it has a global address for, using the
+// gateways derived by nodeInterfaceDefaultGateways, and returns them by
+// family. A cleanup removing the routes is registered.
+func addNodeInterfaceDefaultRoutes(
+	ictx infraapi.Context,
+	nodeName, ifName string,
+) (map[utilnet.IPFamily]string, error) {
+	gateways, err := nodeInterfaceDefaultGateways(nodeName, ifName)
+	if err != nil {
+		return nil, err
+	}
+
+	// Registered before the first addition so that a later failure still
+	// removes the routes already added.
+	var deleteCommands []string
+	ictx.AddCleanUpFn(func() error {
+		var errs []error
+		for _, deleteCommand := range deleteCommands {
+			if _, err := execNodeCommand(nodeName, "%s", deleteCommand); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	})
+	for family, gateway := range gateways {
+		ipCmd := "ip"
+		if family == utilnet.IPv6 {
+			ipCmd = "ip -6"
+		}
+		if _, err := execNodeCommand(nodeName,
+			"%s route replace default via %s dev %s metric 50000", ipCmd, gateway, ifName); err != nil {
+			return nil, fmt.Errorf("failed to add default route via %s on %s/%s: %w",
+				gateway, nodeName, ifName, err)
+		}
+		deleteCommands = append(deleteCommands,
+			fmt.Sprintf("%s route del default via %s dev %s metric 50000 2>/dev/null || true",
+				ipCmd, gateway, ifName))
+	}
+	return gateways, nil
+}
+
+// defaultRouteCIDR returns the default route destination of the IP family.
+func defaultRouteCIDR(family utilnet.IPFamily) string {
+	if family == utilnet.IPv6 {
+		return "::/0"
+	}
+	return "0.0.0.0/0"
+}
+
+// cudnGRHasRoute reports whether the OVN gateway router of the CUDN on the
+// node has a static route to cidr via nextHop.
+func cudnGRHasRoute(k8sClient kubernetes.Interface, cudnName, nodeName, cidr, nextHop string) (bool, error) {
+	routes, err := cudnGRRoutesForNode(k8sClient, cudnName, nodeName)
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(routes, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == cidr && fields[1] == nextHop {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 
 func uplinkStateCondition(state *unstructured.Unstructured, conditionType string) (*metav1.Condition, error) {
 	conditions, err := getConditions(state)
@@ -1688,7 +2790,7 @@ func checkUplinkStateHostFunction(state *unstructured.Unstructured, hostInterfac
 		return err
 	}
 	if !vfFound {
-		return fmt.Errorf("UplinkState %s host function for VF %s have no vfID",
+		return fmt.Errorf("UplinkState %s host function for host interface %s has no vfID",
 			state.GetName(), hostInterfaceName)
 	}
 	if pfID != expectedPF || vfID != expectedVF {
@@ -1717,6 +2819,7 @@ func checkUplinkStateCondition(
 }
 
 func runDPUUplinkVRFLiteRouteAdvertisements(
+	ctx context.Context,
 	f *framework.Framework,
 	ictx infraapi.Context,
 	schedulableNodes []corev1.Node,
@@ -1765,11 +2868,12 @@ func runDPUUplinkVRFLiteRouteAdvertisements(
 			uplinkPreservedIPv4CIDR,
 			preservedGateway,
 			true,
+			"",
 		)).To(gomega.Succeed())
 	}
 
-	createUplink(f, ictx, networkName, dpuHostNodes, nodeIfaces, "")
-	waitForUplinkStatesResolved(f, networkName, os.Getenv(uplinkDPUExpectedBridgeEnv), dpuHostNodes)
+	createUplink(ctx, f, ictx, networkName, dpuHostNodes, nodeIfaces, "")
+	waitForUplinkStatesResolved(ctx, f, networkName, os.Getenv(uplinkDPUExpectedBridgeEnv), dpuHostNodes)
 
 	serverCIDRs := []string{
 		envOrDefault(uplinkBGPServerIPv4CIDREnv, uplinkDefaultBGPServerIPv4CIDR),
@@ -1792,6 +2896,7 @@ func runDPUUplinkVRFLiteRouteAdvertisements(
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	networkSpec := uplinkLayer3NetworkSpec(ipFamilySet, bgpAlloc.UDNSubnet, bgpAlloc.UDNSubnet6)
 	namespace, err := createUplinkAdvertisedCUDN(
+		ctx,
 		f,
 		ictx,
 		networkName,
@@ -1804,6 +2909,7 @@ func runDPUUplinkVRFLiteRouteAdvertisements(
 	var pods []*corev1.Pod
 	for _, node := range dpuHostNodes {
 		pods = append(pods, createUplinkNetexecPod(
+			ctx,
 			f,
 			namespace.Name,
 			"client-"+networkName+"-"+node.Name,
@@ -1815,13 +2921,13 @@ func runDPUUplinkVRFLiteRouteAdvertisements(
 	// programming on its own condition, and cluster manager aggregates both
 	// into the CUDN's UplinksReady.
 	for _, node := range dpuHostNodes {
-		waitForUplinkStateGatewayCondition(f, networkName, node.Name,
+		waitForUplinkStateGatewayCondition(ctx, f, networkName, node.Name,
 			metav1.ConditionTrue, uplinkv1alpha1.UplinkStateReasonGatewayConfigured)
-		waitForUplinkStateConditionOfType(f, networkName, node.Name,
+		waitForUplinkStateConditionOfType(ctx, f, networkName, node.Name,
 			uplinkv1alpha1.UplinkStateConditionHostGatewayReady,
 			metav1.ConditionTrue, uplinkv1alpha1.UplinkStateReasonGatewayConfigured)
 	}
-	waitForCUDNUplinksReady(f, networkName)
+	waitForCUDNUplinksReady(ctx, f, networkName)
 
 	// The published VRF name is the value FRRConfiguration authors put in the
 	// routers 'vrf' field; it must match the VRF the DPU-side bridge is
@@ -1832,7 +2938,7 @@ func runDPUUplinkVRFLiteRouteAdvertisements(
 	vrfName := waitForCUDNVRFName(f, networkName)
 	dpuBridgeName := os.Getenv(uplinkDPUExpectedBridgeEnv)
 	for _, node := range dpuHostNodes {
-		gomega.Eventually(func() (string, error) {
+		gomega.Eventually(ctx, func() (string, error) {
 			return getUplinkBridgeVRF(node.Name, dpuBridgeName)
 		}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(
 			gomega.Equal(vrfName),
@@ -1847,7 +2953,7 @@ func runDPUUplinkVRFLiteRouteAdvertisements(
 	// enslavement.
 	for _, node := range dpuHostNodes {
 		node := node
-		gomega.Eventually(func() error {
+		gomega.Eventually(ctx, func() error {
 			return uplinkRouteShownIn(node.Name, "vrf "+vrfName, uplinkPreservedIPv4CIDR, preservedGateway)
 		}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(
 			gomega.Succeed(),
@@ -1867,7 +2973,7 @@ func runDPUUplinkVRFLiteRouteAdvertisements(
 		for _, node := range dpuHostNodes {
 			node := node
 			prefixCIDR := nodeInterfacePrefixCIDR(node.Name, nodeIfaces[node.Name].InfName, family)
-			gomega.Eventually(func() error {
+			gomega.Eventually(ctx, func() error {
 				return uplinkKernelRouteShownIn(node.Name, "vrf "+vrfName, prefixCIDR)
 			}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(
 				gomega.Succeed(),
@@ -1883,7 +2989,7 @@ func runDPUUplinkVRFLiteRouteAdvertisements(
 	serverNetwork, err := infraprovider.Get().GetNetwork(bgpExternalNetworkName)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	serverIface, err := infraprovider.Get().GetExternalContainerNetworkInterface(
-		infraapi.ExternalContainer{Name: serverContainerName},
+		infraapi.ExternalContainer{Name: bgpExternalServerContainerName},
 		serverNetwork,
 	)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -1891,7 +2997,7 @@ func runDPUUplinkVRFLiteRouteAdvertisements(
 	serverCIDR := getFirstCIDRStringOfFamily(utilnet.IPv4, serverCIDRs)
 	gomega.Expect(serverCIDR).NotTo(gomega.BeEmpty())
 	for _, node := range dpuHostNodes {
-		gomega.Eventually(func() (bool, error) {
+		gomega.Eventually(ctx, func() (bool, error) {
 			return hasRouteInDPUCUDNVRF(node, vrfName, serverCIDR, frrIface.IPv4)
 		}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(
 			gomega.BeTrue(),
@@ -2064,6 +3170,7 @@ func findNodeInterfaceByCIDR(nodeName, cidr string) string {
 }
 
 func configureUplinkBridge(
+	ctx context.Context,
 	f *framework.Framework,
 	ictx infraapi.Context,
 	bridgeName string,
@@ -2071,13 +3178,14 @@ func configureUplinkBridge(
 ) error {
 	ginkgo.GinkgoHelper()
 
-	ovsPods, err := uplinkOVSPodsByNode(f)
+	ovsPods, err := uplinkOVSPodsByNode(ctx, f)
 	if err != nil {
 		return err
 	}
+	// Cleanups run after the spec context is done.
 	cleanupUplinkBridge := func() error {
 		var errs []error
-		ovsPods, err := uplinkOVSPodsByNode(f)
+		ovsPods, err := uplinkOVSPodsByNode(context.Background(), f)
 		if err != nil {
 			return err
 		}
@@ -2088,7 +3196,7 @@ func configureUplinkBridge(
 				continue
 			}
 			if iface, ok := nodeIfaces[nodeName]; ok {
-				if err := runNodeCommand(
+				if _, err := execNodeCommand(
 					nodeName,
 					"if ip link show dev %[1]s >/dev/null 2>&1 && "+
 						"ip link show dev %[2]s >/dev/null 2>&1; then "+
@@ -2144,7 +3252,7 @@ func configureUplinkBridge(
 		); err != nil {
 			return cleanupOnError(err)
 		}
-		if err := runNodeCommand(
+		if _, err := execNodeCommand(
 			nodeName,
 			"ip link set dev %[1]s up; "+
 				"for addr in $(ip -o -4 addr show dev %[2]s scope global | awk '{print $4}'); do "+
@@ -2182,7 +3290,7 @@ func configureUplinkBridgeDefaultRoutes(
 			)
 		}
 		if ipv4Gateway != "" {
-			if err := runNodeCommand(
+			if _, err := execNodeCommand(
 				nodeName,
 				"ip route replace default via %s dev %s metric 50000",
 				ipv4Gateway,
@@ -2190,7 +3298,7 @@ func configureUplinkBridgeDefaultRoutes(
 			); err != nil {
 				return err
 			}
-			if err := runNodeCommand(
+			if _, err := execNodeCommand(
 				nodeName,
 				"ip route show default via %s dev %s metric 50000 | grep -q .",
 				ipv4Gateway,
@@ -2216,7 +3324,7 @@ func configureUplinkBridgeDefaultRoutes(
 			)
 		}
 		if ipv6Gateway != "" {
-			if err := runNodeCommand(
+			if _, err := execNodeCommand(
 				nodeName,
 				"ip -6 route replace default via %s dev %s metric 50000",
 				ipv6Gateway,
@@ -2224,7 +3332,7 @@ func configureUplinkBridgeDefaultRoutes(
 			); err != nil {
 				return err
 			}
-			if err := runNodeCommand(
+			if _, err := execNodeCommand(
 				nodeName,
 				"ip -6 route show default via %s dev %s metric 50000 | grep -q .",
 				ipv6Gateway,
@@ -2252,7 +3360,7 @@ func configureUplinkBridgeDefaultRoutes(
 				errs = append(errs, err)
 			}
 			if ipv4Gateway != "" {
-				if err := runNodeCommand(
+				if _, err := execNodeCommand(
 					nodeName,
 					"ip route del default via %s dev %s metric 50000 2>/dev/null || true",
 					ipv4Gateway,
@@ -2270,7 +3378,7 @@ func configureUplinkBridgeDefaultRoutes(
 				errs = append(errs, err)
 			}
 			if ipv6Gateway != "" {
-				if err := runNodeCommand(
+				if _, err := execNodeCommand(
 					nodeName,
 					"ip -6 route del default via %s dev %s metric 50000 2>/dev/null || true",
 					ipv6Gateway,
@@ -2287,9 +3395,9 @@ func configureUplinkBridgeDefaultRoutes(
 
 // configureUplinkStaticRoute installs a static route on the Uplink interface
 // of the given nodes, mimicking routing state installed by another agent
-// (e.g. a DHCP client) on the Uplink interface before OVN-Kubernetes enslaves
-// it into a CUDN VRF. With onlink the route is accepted regardless of the
-// interface's addressing.
+// (e.g. a DHCP client). An empty vrfName selects the main table; otherwise
+// the route is installed in that VRF. With onlink the route is accepted
+// regardless of the interface's addressing.
 func configureUplinkStaticRoute(
 	ictx infraapi.Context,
 	devName string,
@@ -2297,6 +3405,7 @@ func configureUplinkStaticRoute(
 	cidr string,
 	via string,
 	onlink bool,
+	vrfName string,
 ) error {
 	ginkgo.GinkgoHelper()
 
@@ -2308,40 +3417,44 @@ func configureUplinkStaticRoute(
 	if onlink {
 		onlinkFlag = "onlink "
 	}
-	for _, nodeName := range nodeNames {
-		// metric 50000 only matters when cidr is a default route: it keeps
-		// the installed route from taking priority over the node's own
-		// default route on its management interface, which would cut the
-		// node off. For more specific prefixes it is inherited harmlessly.
-		if err := execNodeCommand(
-			nodeName,
-			"ip %sroute replace %s via %s dev %s %smetric 50000",
-			family,
-			cidr,
-			via,
-			devName,
-			onlinkFlag,
-		); err != nil {
-			return err
-		}
+	tableSelector := "table main"
+	if vrfName != "" {
+		tableSelector = "vrf " + vrfName
 	}
 	ictx.AddCleanUpFn(func() error {
 		var errs []error
 		for _, nodeName := range nodeNames {
 			// The route may sit in the main table or may already be gone with
 			// the bridge or the VRF, so deletion is best effort.
-			if err := execNodeCommand(
+			if _, err := execNodeCommand(
 				nodeName,
-				"ip %sroute del %s via %s 2>/dev/null || true",
+				"ip %sroute del %s via %s dev %s %s metric 50000 2>/dev/null || true",
 				family,
 				cidr,
 				via,
+				devName,
+				tableSelector,
 			); err != nil {
 				errs = append(errs, err)
 			}
 		}
 		return errors.Join(errs...)
 	})
+	for _, nodeName := range nodeNames {
+		// Keep test default routes below the node's management default route.
+		if _, err := execNodeCommand(
+			nodeName,
+			"ip %sroute replace %s via %s dev %s %s%s metric 50000",
+			family,
+			cidr,
+			via,
+			devName,
+			onlinkFlag,
+			tableSelector,
+		); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -2358,7 +3471,7 @@ func configureUplinkNMStyleAddressing(ictx infraapi.Context, devByNode map[strin
 	// ones. The OVN-Kubernetes masquerade addresses (169.254.0.0/17,
 	// fd69::/112) and their routes are excluded: ovnkube owns them.
 	reshape := func(nodeName, devName, flag, addrFilter, replayTolerance string) error {
-		return execNodeCommand(nodeName, `
+		_, err := execNodeCommand(nodeName, `
 set -e
 dev=%[1]s
 # Snapshot the routes the address changes below purge; masquerade routes
@@ -2389,6 +3502,7 @@ done`,
 			addrFilter,
 			replayTolerance,
 		)
+		return err
 	}
 	// Registered before touching any node so a partial reshape still gets
 	// undone; replay is best-effort, ovnkube may be tearing down concurrently.
@@ -2425,21 +3539,12 @@ func nodeInterfacePrefixCIDR(nodeName, devName string, family utilnet.IPFamily) 
 	if family == utilnet.IPv6 {
 		familyFlag = "-6"
 	}
-	// Replicates the relevant fields of the json output of "ip -j addr show".
-	type addrInfo struct {
-		Local     string `json:"local"`
-		PrefixLen int    `json:"prefixlen"`
-	}
-	type ipAddrJSON struct {
-		AddrInfo []addrInfo `json:"addr_info"`
-	}
-
 	out, err := infraprovider.Get().ExecK8NodeCommand(nodeName, []string{
 		"ip", "-j", familyFlag, "addr", "show", "dev", devName, "scope", "global",
 	})
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	var parsed []ipAddrJSON
-	gomega.Expect(json.Unmarshal([]byte(out), &parsed)).To(gomega.Succeed(),
+	parsed, err := parseIPAddrJSON(out)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred(),
 		"failed to parse ip -j output for %s on node %s", devName, nodeName)
 	gomega.Expect(parsed).NotTo(gomega.BeEmpty())
 	gomega.Expect(parsed[0].AddrInfo).NotTo(gomega.BeEmpty(),
@@ -2463,7 +3568,7 @@ func uplinkRouteMatchShownIn(nodeName, tableSelector, routeSelector, matchSelect
 	if utilnet.IsIPv6CIDRString(routeSelector) {
 		family = "-6 "
 	}
-	return execNodeCommand(
+	_, err := execNodeCommand(
 		nodeName,
 		"ip %sroute show %s %s %s | grep -q .",
 		family,
@@ -2471,6 +3576,7 @@ func uplinkRouteMatchShownIn(nodeName, tableSelector, routeSelector, matchSelect
 		routeSelector,
 		matchSelector,
 	)
+	return err
 }
 
 // uplinkHostVRFTCPProbe returns nil when a TCP connection from the node's
@@ -2480,13 +3586,14 @@ func uplinkRouteMatchShownIn(nodeName, tableSelector, routeSelector, matchSelect
 // through the OVN gateway router instead, which derives its routes from
 // UplinkState and route import rather than from this table.
 func uplinkHostVRFTCPProbe(nodeName, vrfName, ip string, port int) error {
-	return execNodeCommand(
+	_, err := execNodeCommand(
 		nodeName,
 		"timeout 3 ip vrf exec %s bash -c 'exec 3<>/dev/tcp/%s/%d'",
 		vrfName,
 		ip,
 		port,
 	)
+	return err
 }
 
 func interfaceGateway(gateway, ip, prefix string) (string, error) {
@@ -2524,9 +3631,55 @@ func incrementUplinkIP(ip net.IP) {
 	}
 }
 
-func uplinkOVSPodsByNode(f *framework.Framework) (map[string]corev1.Pod, error) {
+// expectSingleUplinkLocalnetPort asserts that the CUDN's external switch on
+// nodeName carries exactly one localnet port and OVS exactly one br-int patch
+// port for the network, both belonging to bridgeName. Both names embed the
+// bridge, so a bridge change must replace them: ovn-controller forwards
+// through a single localnet port per datapath, and a leftover from the
+// previous bridge keeps egress on a patch port that the replacement bridge's
+// flows do not handle.
+func expectSingleUplinkLocalnetPort(ctx context.Context, f *framework.Framework, nodeName, cudnName, bridgeName string) {
+	ginkgo.GinkgoHelper()
+
+	ovsPods, err := uplinkOVSPodsByNode(ctx, f)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "expected to list ovnkube-node pods")
+	ovsPod, ok := ovsPods[nodeName]
+	gomega.Expect(ok).To(gomega.BeTrue(), "expected an ovnkube-node pod on node %s", nodeName)
+
+	networkName := ovntypes.CUDNPrefix + cudnName
+	scopedNode := util.GetUserDefinedNetworkPrefix(networkName) + nodeName
+	expectedLocalnet := util.GetExtPortName(bridgeName, scopedNode)
+	expectedPatch := util.GetPatchPortName(bridgeName, scopedNode)
+
+	gomega.Eventually(ctx, func() error {
+		out, err := e2epodoutput.RunHostCmd(ovsPod.Namespace, ovsPod.Name, fmt.Sprintf(
+			"ovn-nbctl --timeout=15 --bare --columns=name find logical_switch_port type=localnet options:network_name=%s",
+			networkName))
+		if err != nil {
+			return err
+		}
+		if got := strings.Fields(out); len(got) != 1 || got[0] != expectedLocalnet {
+			return fmt.Errorf("network %s on node %s has localnet ports %v, expected exactly [%s]",
+				networkName, nodeName, got, expectedLocalnet)
+		}
+		out, err = e2epodoutput.RunHostCmd(ovsPod.Namespace, ovsPod.Name, fmt.Sprintf(
+			"ovs-vsctl --timeout=15 --bare --columns=name find interface type=patch | grep -F -- '_%s%s' || true",
+			scopedNode, ovntypes.PatchPortSuffix))
+		if err != nil {
+			return err
+		}
+		if got := strings.Fields(out); len(got) != 1 || got[0] != expectedPatch {
+			return fmt.Errorf("network %s on node %s has br-int patch ports %v, expected exactly [%s]",
+				networkName, nodeName, got, expectedPatch)
+		}
+		return nil
+	}).WithTimeout(uplinkShortTimeout).WithPolling(uplinkPoll).Should(gomega.Succeed(),
+		"expected a single localnet port and patch port for network %s on bridge %s", networkName, bridgeName)
+}
+
+func uplinkOVSPodsByNode(ctx context.Context, f *framework.Framework) (map[string]corev1.Pod, error) {
 	pods, err := f.ClientSet.CoreV1().Pods(deploymentconfig.Get().OVNKubernetesNamespace()).List(
-		context.Background(),
+		ctx,
 		metav1.ListOptions{LabelSelector: "app=ovnkube-node"},
 	)
 	if err != nil {
@@ -2552,21 +3705,23 @@ func runOVSCommand(pod corev1.Pod, format string, args ...any) error {
 	return err
 }
 
-func runNodeCommand(nodeName, format string, args ...any) error {
+// execNodeCommand runs a shell command on the node through the
+// provider-agnostic node exec API, returning the command output.
+// uplinkLinkIndex returns the interface index of a link on the node.
+func uplinkLinkIndex(nodeName, linkName string) string {
 	ginkgo.GinkgoHelper()
-	cmd := fmt.Sprintf(format, args...)
-	_, err := ForContainer(nodeName).Exec("sh", "-c", cmd)
-	return err
+	out, err := execNodeCommand(nodeName, "cat /sys/class/net/%s/ifindex", linkName)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "expected link %s on node %s", linkName, nodeName)
+	return strings.TrimSpace(out)
 }
 
-// execNodeCommand runs a shell command on the node through the
-// provider-agnostic node exec API.
-func execNodeCommand(nodeName, format string, args ...any) error {
-	_, err := infraprovider.Get().ExecK8NodeCommand(nodeName, []string{"sh", "-c", fmt.Sprintf(format, args...)})
-	return err
+func execNodeCommand(nodeName, format string, args ...any) (string, error) {
+	ginkgo.GinkgoHelper()
+	return infraprovider.Get().ExecK8NodeCommand(nodeName, []string{"sh", "-c", fmt.Sprintf(format, args...)})
 }
 
 func createUplink(
+	ctx context.Context,
 	f *framework.Framework,
 	ictx infraapi.Context,
 	name string,
@@ -2598,7 +3753,7 @@ func createUplink(
 	}
 
 	_, err := f.DynamicClient.Resource(uplinkGVR).Create(
-		context.Background(),
+		ctx,
 		&unstructured.Unstructured{
 			Object: map[string]interface{}{
 				"apiVersion": "k8s.ovn.org/v1alpha1",
@@ -2614,18 +3769,19 @@ func createUplink(
 		metav1.CreateOptions{},
 	)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	// Cleanups run after the spec context is done.
 	ictx.AddCleanUpFn(func() error {
 		return f.DynamicClient.Resource(uplinkGVR).Delete(context.Background(), name, metav1.DeleteOptions{})
 	})
 }
 
-func waitForUplinkStatesResolved(f *framework.Framework, uplinkName string, bridgeName string, nodes []corev1.Node) {
+func waitForUplinkStatesResolved(ctx context.Context, f *framework.Framework, uplinkName string, bridgeName string, nodes []corev1.Node) {
 	ginkgo.GinkgoHelper()
 
 	for _, node := range nodes {
 		node := node
-		gomega.Eventually(func() error {
-			state, err := getUplinkState(f, uplinkName, node.Name)
+		gomega.Eventually(ctx, func() error {
+			state, err := getUplinkState(ctx, f, uplinkName, node.Name)
 			if err != nil {
 				return err
 			}
@@ -2675,6 +3831,7 @@ func waitForUplinkStatesResolved(f *framework.Framework, uplinkName string, brid
 }
 
 func waitForUplinkStatesDefaultGateways(
+	ctx context.Context,
 	f *framework.Framework,
 	uplinkName string,
 	nodes []corev1.Node,
@@ -2684,8 +3841,8 @@ func waitForUplinkStatesDefaultGateways(
 
 	for _, node := range nodes {
 		node := node
-		gomega.Eventually(func() error {
-			state, err := getUplinkState(f, uplinkName, node.Name)
+		gomega.Eventually(ctx, func() error {
+			state, err := getUplinkState(ctx, f, uplinkName, node.Name)
 			if err != nil {
 				return err
 			}
@@ -2733,13 +3890,56 @@ func waitForUplinkStatesDefaultGateways(
 	}
 }
 
-func getUplinkState(f *framework.Framework, uplinkName string, nodeName string) (*unstructured.Unstructured, error) {
+// waitForUplinkStatesNoDefaultGateways verifies that the UplinkStates keep
+// publishing no default gateways: the host interfaces have no default route,
+// and discovery must report that truthfully rather than invent one.
+func waitForUplinkStatesNoDefaultGateways(
+	ctx context.Context,
+	f *framework.Framework,
+	uplinkName string,
+	nodes []corev1.Node,
+) {
+	ginkgo.GinkgoHelper()
+
+	for _, node := range nodes {
+		node := node
+		gomega.Consistently(ctx, func() error {
+			state, err := getUplinkState(ctx, f, uplinkName, node.Name)
+			if err != nil {
+				return err
+			}
+			defaultGateways, _, err := unstructured.NestedStringSlice(
+				state.Object,
+				"status",
+				"defaultGateways",
+			)
+			if err != nil {
+				return err
+			}
+			if len(defaultGateways) > 0 {
+				return fmt.Errorf(
+					"UplinkState %s unexpectedly published default gateways %v",
+					state.GetName(),
+					defaultGateways,
+				)
+			}
+			return nil
+		}).WithTimeout(uplinkConditionStableWindow).WithPolling(uplinkPoll).Should(
+			gomega.Succeed(),
+			"expected UplinkState for uplink %q on node %q to publish no default gateways",
+			uplinkName,
+			node.Name,
+		)
+	}
+}
+
+func getUplinkState(ctx context.Context, f *framework.Framework, uplinkName string, nodeName string) (*unstructured.Unstructured, error) {
 	fieldSelector := fields.AndSelectors(
 		fields.OneTermEqualSelector("spec.uplinkName", uplinkName),
 		fields.OneTermEqualSelector("spec.nodeName", nodeName),
 	).String()
 	stateList, err := f.DynamicClient.Resource(uplinkStateGVR).List(
-		context.Background(),
+		ctx,
 		metav1.ListOptions{FieldSelector: fieldSelector},
 	)
 	if err != nil {
@@ -2755,47 +3955,15 @@ func getUplinkState(f *framework.Framework, uplinkName string, nodeName string) 
 // setUplinkNodeConfigHostname rewrites the hostname selector of the Uplink
 // nodeConfig currently selecting fromHostname, selecting (or deselecting) the
 // matching node without touching the other nodeConfigs.
-func setUplinkNodeConfigHostname(f *framework.Framework, uplinkName, fromHostname, toHostname string) {
+func setUplinkNodeConfigHostname(ctx context.Context, f *framework.Framework, uplinkName, fromHostname, toHostname string) {
 	ginkgo.GinkgoHelper()
 
-	gomega.Eventually(func() error {
-		uplink, err := f.DynamicClient.Resource(uplinkGVR).Get(context.Background(), uplinkName, metav1.GetOptions{})
-		if err != nil {
-			return err
-		}
-		nodeConfigs, _, err := unstructured.NestedSlice(uplink.Object, "spec", "nodeConfigs")
-		if err != nil {
-			return err
-		}
-		found := false
-		for i := range nodeConfigs {
-			nodeConfig, ok := nodeConfigs[i].(map[string]interface{})
-			if !ok {
-				continue
-			}
-			hostname, _, err := unstructured.NestedString(nodeConfig, "nodeSelector", "matchLabels", corev1.LabelHostname)
-			if err != nil {
-				return err
-			}
-			if hostname != fromHostname {
-				continue
-			}
-			if err := unstructured.SetNestedField(
+	gomega.Eventually(ctx, func() error {
+		return updateUplinkNodeConfig(ctx, f, uplinkName, fromHostname, func(nodeConfig map[string]interface{}) error {
+			return unstructured.SetNestedField(
 				nodeConfig, toHostname, "nodeSelector", "matchLabels", corev1.LabelHostname,
-			); err != nil {
-				return err
-			}
-			nodeConfigs[i] = nodeConfig
-			found = true
-		}
-		if !found {
-			return fmt.Errorf("Uplink %s has no nodeConfig selecting hostname %q", uplinkName, fromHostname)
-		}
-		if err := unstructured.SetNestedSlice(uplink.Object, nodeConfigs, "spec", "nodeConfigs"); err != nil {
-			return err
-		}
-		_, err = f.DynamicClient.Resource(uplinkGVR).Update(context.Background(), uplink, metav1.UpdateOptions{})
-		return err
+			)
+		})
 	}).WithTimeout(uplinkShortTimeout).WithPolling(uplinkPoll).Should(
 		gomega.Succeed(),
 		"expected to update Uplink %q nodeConfig selector from %q to %q",
@@ -2805,7 +3973,84 @@ func setUplinkNodeConfigHostname(f *framework.Framework, uplinkName, fromHostnam
 	)
 }
 
+// setUplinkNodeConfigHostInterfaceName changes the interface selected for one
+// node without changing which nodes the Uplink selects.
+func setUplinkNodeConfigHostInterfaceName(
+	ctx context.Context,
+	f *framework.Framework,
+	uplinkName, hostname, hostInterfaceName string,
+) {
+	ginkgo.GinkgoHelper()
+
+	gomega.Eventually(ctx, func() error {
+		return updateUplinkNodeConfig(ctx, f, uplinkName, hostname, func(nodeConfig map[string]interface{}) error {
+			return unstructured.SetNestedField(nodeConfig, hostInterfaceName, "hostInterfaceName")
+		})
+	}).WithTimeout(uplinkShortTimeout).WithPolling(uplinkPoll).Should(
+		gomega.Succeed(),
+		"expected to update Uplink %q nodeConfig for hostname %q to interface %q",
+		uplinkName,
+		hostname,
+		hostInterfaceName,
+	)
+}
+
+func updateUplinkNodeConfig(
+	ctx context.Context,
+	f *framework.Framework,
+	uplinkName, hostname string,
+	update func(map[string]interface{}) error,
+) error {
+	getCtx, cancelGet := context.WithTimeout(ctx, uplinkShortTimeout)
+	uplink, err := f.DynamicClient.Resource(uplinkGVR).Get(
+		getCtx, uplinkName, metav1.GetOptions{})
+	cancelGet()
+	if err != nil {
+		return err
+	}
+	nodeConfigs, _, err := unstructured.NestedSlice(uplink.Object, "spec", "nodeConfigs")
+	if err != nil {
+		return err
+	}
+	found := false
+	for i := range nodeConfigs {
+		nodeConfig, ok := nodeConfigs[i].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		selectedHostname, _, err := unstructured.NestedString(
+			nodeConfig,
+			"nodeSelector",
+			"matchLabels",
+			corev1.LabelHostname,
+		)
+		if err != nil {
+			return err
+		}
+		if selectedHostname != hostname {
+			continue
+		}
+		if err := update(nodeConfig); err != nil {
+			return err
+		}
+		nodeConfigs[i] = nodeConfig
+		found = true
+	}
+	if !found {
+		return fmt.Errorf("uplink %s has no nodeConfig selecting hostname %q", uplinkName, hostname)
+	}
+	if err := unstructured.SetNestedSlice(uplink.Object, nodeConfigs, "spec", "nodeConfigs"); err != nil {
+		return err
+	}
+	updateCtx, cancelUpdate := context.WithTimeout(ctx, uplinkShortTimeout)
+	_, err = f.DynamicClient.Resource(uplinkGVR).Update(
+		updateCtx, uplink, metav1.UpdateOptions{})
+	cancelUpdate()
+	return err
+}
+
 func createNodeScopedUplinkFRRConfiguration(
+	ctx context.Context,
 	f *framework.Framework,
 	ictx infraapi.Context,
 	configurationName string,
@@ -2830,7 +4075,7 @@ func createNodeScopedUplinkFRRConfiguration(
 	client := f.DynamicClient.Resource(uplinkFRRConfigurationGVR).Namespace(
 		deploymentconfig.Get().FRRK8sNamespace(),
 	)
-	_, err := client.Create(context.Background(), &unstructured.Unstructured{Object: map[string]interface{}{
+	_, err := client.Create(ctx, &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "frrk8s.metallb.io/v1beta1",
 		"kind":       "FRRConfiguration",
 		"metadata": map[string]interface{}{
@@ -2853,6 +4098,7 @@ func createNodeScopedUplinkFRRConfiguration(
 	if err != nil {
 		return fmt.Errorf("failed to create node-scoped FRRConfiguration %s: %w", configurationName, err)
 	}
+	// Cleanups run after the spec context is done.
 	ictx.AddCleanUpFn(func() error {
 		return client.Delete(context.Background(), configurationName, metav1.DeleteOptions{})
 	})
@@ -2860,6 +4106,7 @@ func createNodeScopedUplinkFRRConfiguration(
 }
 
 func waitForUplinkStateGatewayCondition(
+	ctx context.Context,
 	f *framework.Framework,
 	uplinkName string,
 	nodeName string,
@@ -2867,11 +4114,12 @@ func waitForUplinkStateGatewayCondition(
 	expectedReason string,
 ) {
 	ginkgo.GinkgoHelper()
-	waitForUplinkStateConditionOfType(f, uplinkName, nodeName,
+	waitForUplinkStateConditionOfType(ctx, f, uplinkName, nodeName,
 		uplinkv1alpha1.UplinkStateConditionGatewayReady, expectedStatus, expectedReason)
 }
 
 func waitForUplinkStateConditionOfType(
+	ctx context.Context,
 	f *framework.Framework,
 	uplinkName string,
 	nodeName string,
@@ -2881,8 +4129,8 @@ func waitForUplinkStateConditionOfType(
 ) {
 	ginkgo.GinkgoHelper()
 
-	gomega.Eventually(func() error {
-		state, err := getUplinkState(f, uplinkName, nodeName)
+	gomega.Eventually(ctx, func() error {
+		state, err := getUplinkState(ctx, f, uplinkName, nodeName)
 		if err != nil {
 			return err
 		}
@@ -2904,10 +4152,11 @@ func waitForUplinkStateConditionOfType(
 	}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(gomega.Succeed())
 }
 
-func waitForCUDNUplinksReady(f *framework.Framework, cudnName string) {
+func waitForCUDNUplinksReady(ctx context.Context, f *framework.Framework, cudnName string) {
 	ginkgo.GinkgoHelper()
 
 	waitForCUDNUplinksCondition(
+		ctx,
 		f,
 		cudnName,
 		metav1.ConditionTrue,
@@ -2916,6 +4165,7 @@ func waitForCUDNUplinksReady(f *framework.Framework, cudnName string) {
 }
 
 func waitForCUDNUplinksCondition(
+	ctx context.Context,
 	f *framework.Framework,
 	cudnName string,
 	expectedStatus metav1.ConditionStatus,
@@ -2924,8 +4174,8 @@ func waitForCUDNUplinksCondition(
 	ginkgo.GinkgoHelper()
 
 	client := f.DynamicClient.Resource(clusterUDNGVR)
-	gomega.Eventually(func() error {
-		cudn, err := client.Get(context.Background(), cudnName, metav1.GetOptions{})
+	gomega.Eventually(ctx, func() error {
+		cudn, err := client.Get(ctx, cudnName, metav1.GetOptions{})
 		if err != nil {
 			return err
 		}
@@ -2940,8 +4190,8 @@ func waitForCUDNUplinksCondition(
 			if condition.Status == expectedStatus && condition.Reason == expectedReason {
 				return nil
 			}
-			return fmt.Errorf("CUDN %s UplinksReady condition is %s/%s, expected %s/%s",
-				cudnName, condition.Status, condition.Reason, expectedStatus, expectedReason)
+			return fmt.Errorf("CUDN %s UplinksReady condition is %s/%s (%s), expected %s/%s",
+				cudnName, condition.Status, condition.Reason, condition.Message, expectedStatus, expectedReason)
 		}
 		return fmt.Errorf("CUDN %s has no UplinksReady condition", cudnName)
 	}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(gomega.Succeed())
@@ -2959,6 +4209,7 @@ func waitForCUDNVRFName(f *framework.Framework, cudnName string) string {
 // Layer3 primary CUDN named networkName attached to the given Uplink, and
 // returns the namespace.
 func setupUplinkLayer3CUDN(
+	ctx context.Context,
 	f *framework.Framework,
 	ictx infraapi.Context,
 	ipFamilySet sets.Set[utilnet.IPFamily],
@@ -2970,6 +4221,7 @@ func setupUplinkLayer3CUDN(
 	bgpAlloc, err := allocators.AllocateBGP(f, ictx)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	namespace, err := createUplinkNamespace(
+		ctx,
 		f,
 		ictx,
 		"uplink-default",
@@ -2977,6 +4229,7 @@ func setupUplinkLayer3CUDN(
 	)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	gomega.Expect(createUplinkCUDN(
+		ctx,
 		f,
 		ictx,
 		namespace,
@@ -2990,14 +4243,14 @@ func setupUplinkLayer3CUDN(
 
 // getNADNetworkID returns the network ID annotated on the given
 // NetworkAttachmentDefinition, waiting for the annotation to be set.
-func getNADNetworkID(f *framework.Framework, namespace, nadName string) string {
+func getNADNetworkID(ctx context.Context, f *framework.Framework, namespace, nadName string) string {
 	ginkgo.GinkgoHelper()
 
 	nadClient, err := nadclient.NewForConfig(f.ClientConfig())
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	var networkID string
-	gomega.Eventually(func() error {
-		ctx, cancel := context.WithTimeout(context.Background(), uplinkShortTimeout)
+	gomega.Eventually(ctx, func() error {
+		ctx, cancel := context.WithTimeout(ctx, uplinkShortTimeout)
 		defer cancel()
 		nad, err := nadClient.NetworkAttachmentDefinitions(namespace).Get(ctx, nadName, metav1.GetOptions{})
 		if err != nil {
@@ -3030,6 +4283,7 @@ func nodeVRFDeviceExists(nodeName, vrfName string) error {
 }
 
 func createUplinkAdvertisedCUDN(
+	ctx context.Context,
 	f *framework.Framework,
 	ictx infraapi.Context,
 	networkName string,
@@ -3040,11 +4294,11 @@ func createUplinkAdvertisedCUDN(
 	ginkgo.GinkgoHelper()
 
 	networkLabels := map[string]string{"advertise": networkName}
-	namespace, err := createUplinkNamespace(f, ictx, "uplink-bgp", networkName)
+	namespace, err := createUplinkNamespace(ctx, f, ictx, "uplink-bgp", networkName)
 	if err != nil {
 		return nil, err
 	}
-	if err := createUplinkCUDN(f, ictx, namespace, networkName, networkSpec, networkLabels, uplinkName); err != nil {
+	if err := createUplinkCUDN(ctx, f, ictx, namespace, networkName, networkSpec, networkLabels, uplinkName); err != nil {
 		return nil, err
 	}
 	if err := createRouteAdvertisements(
@@ -3061,6 +4315,7 @@ func createUplinkAdvertisedCUDN(
 }
 
 func createUplinkNamespace(
+	ctx context.Context,
 	f *framework.Framework,
 	ictx infraapi.Context,
 	testName string,
@@ -3070,10 +4325,11 @@ func createUplinkNamespace(
 		"e2e-framework":           testName,
 		RequiredUDNNamespaceLabel: "",
 	}
-	namespace, err := f.CreateNamespace(context.Background(), networkName, nsLabels)
+	namespace, err := f.CreateNamespace(ctx, networkName, nsLabels)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create namespace: %w", err)
 	}
+	// Cleanups run after the spec context is done.
 	ictx.AddCleanUpFn(func() error {
 		return f.ClientSet.CoreV1().Namespaces().Delete(context.Background(), namespace.Name, metav1.DeleteOptions{})
 	})
@@ -3081,6 +4337,7 @@ func createUplinkNamespace(
 }
 
 func createUplinkPlainNamespace(
+	ctx context.Context,
 	f *framework.Framework,
 	ictx infraapi.Context,
 	testName string,
@@ -3089,10 +4346,11 @@ func createUplinkPlainNamespace(
 	nsLabels := map[string]string{
 		"e2e-framework": testName,
 	}
-	namespace, err := f.CreateNamespace(context.Background(), networkName, nsLabels)
+	namespace, err := f.CreateNamespace(ctx, networkName, nsLabels)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create namespace: %w", err)
 	}
+	// Cleanups run after the spec context is done.
 	ictx.AddCleanUpFn(func() error {
 		return f.ClientSet.CoreV1().Namespaces().Delete(context.Background(), namespace.Name, metav1.DeleteOptions{})
 	})
@@ -3100,6 +4358,7 @@ func createUplinkPlainNamespace(
 }
 
 func createUplinkCUDN(
+	ctx context.Context,
 	f *framework.Framework,
 	ictx infraapi.Context,
 	namespace *corev1.Namespace,
@@ -3138,13 +4397,14 @@ func createUplinkCUDN(
 		},
 	}}
 	client := f.DynamicClient.Resource(clusterUDNGVR)
-	if _, err := client.Create(context.Background(), obj, metav1.CreateOptions{}); err != nil {
+	if _, err := client.Create(ctx, obj, metav1.CreateOptions{}); err != nil {
 		return fmt.Errorf("failed to create CUDN %s: %w", name, err)
 	}
+	// Cleanups run after the spec context is done.
 	ictx.AddCleanUpFn(func() error {
 		return client.Delete(context.Background(), name, metav1.DeleteOptions{})
 	})
-	gomega.Eventually(networkReadyFunc(client, name)).
+	gomega.Eventually(ctx, networkReadyFunc(ctx, client, name)).
 		WithTimeout(uplinkTimeout).
 		WithPolling(uplinkPoll).
 		Should(gomega.Succeed(), "expected CUDN %s to become ready", name)
@@ -3177,7 +4437,7 @@ func uplinkLayer3NetworkSpec(
 	}
 }
 
-func createUplinkNetexecPod(f *framework.Framework, namespace string, name string, nodeName string) *corev1.Pod {
+func createUplinkNetexecPod(ctx context.Context, f *framework.Framework, namespace string, name string, nodeName string) *corev1.Pod {
 	ginkgo.GinkgoHelper()
 
 	pod := e2epod.NewAgnhostPod(namespace, name, nil, nil, nil)
@@ -3186,10 +4446,10 @@ func createUplinkNetexecPod(f *framework.Framework, namespace string, name strin
 		pod.Spec.NodeName = nodeName
 	}
 	addDPUUplinkResourceRequest(pod)
-	return e2epod.PodClientNS(f, namespace).CreateSync(context.Background(), pod)
+	return e2epod.PodClientNS(f, namespace).CreateSync(ctx, pod)
 }
 
-func createUplinkServicePod(f *framework.Framework, namespace string, name string, nodeName string) *corev1.Pod {
+func createUplinkServicePod(ctx context.Context, f *framework.Framework, namespace string, name string, nodeName string) *corev1.Pod {
 	ginkgo.GinkgoHelper()
 
 	labels := map[string]string{"app": name}
@@ -3204,7 +4464,7 @@ func createUplinkServicePod(f *framework.Framework, namespace string, name strin
 	pod.Labels = labels
 	pod.Spec.NodeName = nodeName
 	addDPUUplinkResourceRequest(pod)
-	return e2epod.PodClientNS(f, namespace).CreateSync(context.Background(), pod)
+	return e2epod.PodClientNS(f, namespace).CreateSync(ctx, pod)
 }
 
 func addDPUUplinkResourceRequest(pod *corev1.Pod) {
@@ -3227,7 +4487,7 @@ func addDPUUplinkResourceRequest(pod *corev1.Pod) {
 	container.Resources.Limits[resourceName] = quantity
 }
 
-func createUplinkNodePortService(f *framework.Framework, namespace string, selector map[string]string) *corev1.Service {
+func createUplinkNodePortService(ctx context.Context, f *framework.Framework, namespace string, selector map[string]string) *corev1.Service {
 	ginkgo.GinkgoHelper()
 
 	service := e2eservice.CreateServiceSpec("server", "", false, selector)
@@ -3237,7 +4497,7 @@ func createUplinkNodePortService(f *framework.Framework, namespace string, selec
 	service.Spec.Ports[0].Port = netexecPort
 	service.Spec.Ports[0].TargetPort = intstr.FromInt32(netexecPort)
 	service, err := f.ClientSet.CoreV1().Services(namespace).Create(
-		context.Background(),
+		ctx,
 		service,
 		metav1.CreateOptions{},
 	)
@@ -3290,6 +4550,7 @@ func uplinkPodToClientIPAndExpect(src *corev1.Pod, dstIP, expect string) {
 }
 
 func uplinkExternalToNodePortAndExpect(
+	ctx context.Context,
 	container infraapi.ExternalContainer,
 	dstIP string,
 	nodePort int32,
@@ -3298,7 +4559,7 @@ func uplinkExternalToNodePortAndExpect(
 	ginkgo.GinkgoHelper()
 
 	target := fmt.Sprintf("http://%s/hostname", net.JoinHostPort(dstIP, fmt.Sprint(nodePort)))
-	gomega.Eventually(func() (string, error) {
+	gomega.Eventually(ctx, func() (string, error) {
 		return infraprovider.Get().ExecExternalContainerCommand(container, []string{
 			"curl",
 			"--max-time",
@@ -3311,11 +4572,11 @@ func uplinkExternalToNodePortAndExpect(
 	}).WithTimeout(uplinkTimeout).WithPolling(uplinkPoll).Should(gomega.Equal(expect))
 }
 
-func uplinkExternalToPodAndExpect(container infraapi.ExternalContainer, dstIP string, expect string) {
+func uplinkExternalToPodAndExpect(ctx context.Context, container infraapi.ExternalContainer, dstIP string, expect string) {
 	ginkgo.GinkgoHelper()
 
 	target := fmt.Sprintf("http://%s/hostname", net.JoinHostPort(dstIP, fmt.Sprint(netexecPort)))
-	gomega.Eventually(func() (string, error) {
+	gomega.Eventually(ctx, func() (string, error) {
 		return infraprovider.Get().ExecExternalContainerCommand(container, []string{
 			"curl",
 			"--max-time",
@@ -3479,11 +4740,94 @@ func hasRouteInDPUCUDNVRF(hostNode corev1.Node, vrfName, cidr, nextHop string) (
 	return hasBGPRoute(routes, cidr, nextHop), nil
 }
 
+// dpuCUDNGatewayRouterHasDefaultRoute reports whether the OVN gateway router
+// of the CUDN for the host node has a default static route via nextHop. The
+// DPU's ovnkube programs that router in the DPU cluster, which the test has
+// no API access to: the query runs through the DPU kind node container, with
+// crictl, in the nb-ovsdb container of the DPU ovnkube pod.
+func dpuCUDNGatewayRouterHasDefaultRoute(hostNodeName, cudnName, cidr, nextHop string) (bool, error) {
+	dpuNodeName, err := dpuNodeNameForHostNode(hostNodeName)
+	if err != nil {
+		return false, err
+	}
+	out, err := ForContainer(dpuNodeName).Exec("crictl", "ps", "-q", "--name", "nb-ovsdb")
+	if err != nil {
+		return false, fmt.Errorf("failed to find the nb-ovsdb container on DPU node %s: %w, output: %s",
+			dpuNodeName, err, out)
+	}
+	containerIDs := strings.Fields(out)
+	if len(containerIDs) == 0 {
+		return false, fmt.Errorf("no nb-ovsdb container running on DPU node %s", dpuNodeName)
+	}
+	out, err = ForContainer(dpuNodeName).Exec("crictl", "exec", containerIDs[0],
+		"ovn-nbctl", "--bare", "--columns=nexthop", "find", "logical_router_static_route",
+		"ip_prefix="+cidr,
+		"external_ids:"+ovntypes.NetworkExternalID+"="+ovntypes.CUDNPrefix+cudnName)
+	if err != nil {
+		return false, fmt.Errorf("failed to list default routes of CUDN %s on DPU node %s: %w, output: %s",
+			cudnName, dpuNodeName, err, out)
+	}
+	framework.Logf("Default routes %s of CUDN %s on DPU node %s for host node %s: %s",
+		cidr, cudnName, dpuNodeName, hostNodeName, strings.TrimSpace(out))
+	for _, programmed := range strings.Fields(out) {
+		if programmed == nextHop {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func dpuNodeNameForHostNode(hostNodeName string) (string, error) {
 	if !strings.Contains(hostNodeName, "-host-") {
 		return "", fmt.Errorf("failed to derive DPU node name from host node %q", hostNodeName)
 	}
 	return strings.Replace(hostNodeName, "-host-", "-dpu-", 1), nil
+}
+
+// createUplinkPrimaryUDN creates a namespaced primary UserDefinedNetwork with
+// the DPU resourceName annotation, so that pods in the namespace attach to it
+// through a simulated VF. The namespace teardown deletes it.
+func createUplinkPrimaryUDN(
+	ctx context.Context,
+	f *framework.Framework,
+	namespace string,
+	name string,
+	networkSpec *udnv1.NetworkSpec,
+) error {
+	networkSpecMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(networkSpec)
+	if err != nil {
+		return fmt.Errorf("failed to convert network spec to unstructured: %w", err)
+	}
+	obj := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "k8s.ovn.org/v1",
+		"kind":       "UserDefinedNetwork",
+		"metadata": map[string]interface{}{
+			"name":      name,
+			"namespace": namespace,
+			"annotations": map[string]interface{}{
+				uplinkDPUResourceNameAnnotation: dpuUplinkResourceName(),
+			},
+		},
+		"spec": networkSpecMap,
+	}}
+	client := f.DynamicClient.Resource(udnGVR).Namespace(namespace)
+	if _, err := client.Create(ctx, obj, metav1.CreateOptions{}); err != nil {
+		return fmt.Errorf("failed to create UserDefinedNetwork %s/%s: %w", namespace, name, err)
+	}
+	gomega.Eventually(ctx, networkReadyFunc(ctx, client, name)).
+		WithTimeout(uplinkTimeout).
+		WithPolling(uplinkPoll).
+		Should(gomega.Succeed(), "expected UserDefinedNetwork %s/%s to become ready", namespace, name)
+	return nil
+}
+
+// podTotalRestarts sums the container restart counts of a pod.
+func podTotalRestarts(pod *corev1.Pod) int {
+	restarts := 0
+	for _, containerStatus := range pod.Status.ContainerStatuses {
+		restarts += int(containerStatus.RestartCount)
+	}
+	return restarts
 }
 
 func isDPUUplinkE2E() bool {

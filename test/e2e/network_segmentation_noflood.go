@@ -537,7 +537,7 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 					cleanup()
 					_, _ = e2ekubectl.RunKubectl("", "delete", "clusteruserdefinednetwork", name, "--wait", "--timeout=120s")
 				})
-				Eventually(clusterUserDefinedNetworkReadyFunc(f.DynamicClient, name), 60*time.Second, time.Second).
+				Eventually(clusterUserDefinedNetworkReadyFunc(context.TODO(), f.DynamicClient, name), 60*time.Second, time.Second).
 					Should(Succeed(), "CUDN %s must become ready", name)
 				return name
 			}
@@ -1155,11 +1155,6 @@ func noFloodUplinkSourcePort(ovnkPod *v1.Pod, bridgeName string) (string, error)
 	return matches.UnsortedList()[0], nil
 }
 
-// uplinkMasqueradeCIDRs are the OVN-Kubernetes masquerade subnets. ovnkube
-// adds a host masquerade address from them to the Uplink gateway interface,
-// which must not be mistaken for the interface's uplink subnet.
-var uplinkMasqueradeCIDRs = []string{"169.254.0.0/17", "fd69::/112"}
-
 // ipInAnyCIDR reports whether ip falls inside any of the given CIDR strings.
 func ipInAnyCIDR(ip string, cidrs []string) bool {
 	parsed := net.ParseIP(ip)
@@ -1173,7 +1168,7 @@ func ipInAnyCIDR(ip string, cidrs []string) bool {
 }
 
 var _ = Describe("Network Segmentation: MAC binding mirroring for multiple UDNs on same uplink",
-	feature.NetworkSegmentation, func() {
+	feature.NetworkSegmentation, feature.Uplink, func() {
 
 		f := wrappedTestFramework("noflood-uplink")
 		// Namespaces are created by hand: the framework would otherwise delete
@@ -1345,7 +1340,7 @@ var _ = Describe("Network Segmentation: MAC binding mirroring for multiple UDNs 
 				})
 				alloc, err := allocators.AllocateBGP(f, ictx)
 				framework.ExpectNoError(err)
-				Expect(createUplinkCUDN(f, ictx, ns, name,
+				Expect(createUplinkCUDN(ctx, f, ictx, ns, name,
 					uplinkLayer3NetworkSpec(ipFamilySet, alloc.UDNSubnet, alloc.UDNSubnet6), nil, uplinkName)).To(Succeed())
 				m := noFloodUplinkCUDN{
 					name:      name,
@@ -1353,7 +1348,7 @@ var _ = Describe("Network Segmentation: MAC binding mirroring for multiple UDNs 
 					podName:   name + "-client",
 					port:      cudnGatewayRouterExtPortName(name, trafficNode.Name),
 				}
-				createUplinkNetexecPod(f, m.namespace, m.podName, trafficNode.Name)
+				createUplinkNetexecPod(ctx, f, m.namespace, m.podName, trafficNode.Name)
 				members = append(members, m)
 				return m
 			}
@@ -1425,12 +1420,12 @@ var _ = Describe("Network Segmentation: MAC binding mirroring for multiple UDNs 
 				uplinkNetwork, nodeIfaces = setupUplinkNetwork(ictx, allNodes.Items, ipFamilySet,
 					"upnet"+suffix, []string{uplinkAlloc.BGPPeerSubnet, uplinkAlloc.BGPPeerSubnet6})
 				bridgeName = uplinkBridgeName("upflood" + suffix)
-				Expect(configureUplinkBridge(f, ictx, bridgeName, nodeIfaces)).To(Succeed())
+				Expect(configureUplinkBridge(ctx, f, ictx, bridgeName, nodeIfaces)).To(Succeed())
 				Expect(configureUplinkBridgeDefaultRoutes(ictx, bridgeName, nodeIfaces)).To(Succeed())
 				uplinkName = "upflood" + suffix
-				createUplink(f, ictx, uplinkName, allNodes.Items, nodeIfaces, bridgeName)
-				waitForUplinkStatesResolved(f, uplinkName, bridgeName, allNodes.Items)
-				waitForUplinkStatesDefaultGateways(f, uplinkName, allNodes.Items, ipFamilySet)
+				createUplink(ctx, f, ictx, uplinkName, allNodes.Items, nodeIfaces, bridgeName)
+				waitForUplinkStatesResolved(ctx, f, uplinkName, bridgeName, allNodes.Items)
+				waitForUplinkStatesDefaultGateways(ctx, f, uplinkName, allNodes.Items, ipFamilySet)
 
 				By("creating the two external containers on the uplink network")
 				extA, extAMAC, extAIPs = createExternalContainer("upflood-ext-a")

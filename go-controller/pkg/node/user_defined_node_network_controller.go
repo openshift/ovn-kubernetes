@@ -14,8 +14,7 @@ import (
 	"github.com/ovn-kubernetes/libovsdb/client"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
-	uplinklisters "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1/apis/listers/uplink/v1alpha1"
-	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
+	uplinkinformers "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1/apis/informers/externalversions/uplink/v1alpha1"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/iprulemanager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/managementport"
@@ -27,8 +26,6 @@ import (
 // and reacting upon the watched resources (e.g. pods, endpoints) for user-defined networks
 type UserDefinedNodeNetworkController struct {
 	BaseNodeNetworkController
-	// pod events factory handler
-	podHandler *factory.Handler
 	// responsible for programing gateway elements for this network
 	gateway *UserDefinedNetworkGateway
 	// management port device manager
@@ -47,7 +44,7 @@ func NewUserDefinedNodeNetworkController(
 	mpdm *managementport.MgmtPortDeviceManager,
 	defaultNetworkGateway Gateway,
 	ovsClient client.Client,
-	uplinkGatewayController *UplinkGatewayController,
+	uplinkStateGatewayStatusController *UplinkStateGatewayStatusController,
 ) (*UserDefinedNodeNetworkController, error) {
 	if netInfo.Uplink() != "" && config.Gateway.Mode != config.GatewayModeShared {
 		return nil, fmt.Errorf("uplink %q for network %s is supported only in shared gateway mode",
@@ -72,13 +69,13 @@ func NewUserDefinedNodeNetworkController(
 				snnc.name, netInfo.GetNetworkName(), err)
 		}
 
-		var uplinkStateLister uplinklisters.UplinkStateLister
+		var uplinkStateInformer uplinkinformers.UplinkStateInformer
 		if util.IsUplinkEnabled() {
-			uplinkStateLister = snnc.watchFactory.UplinkStateInformer().Lister()
+			uplinkStateInformer = snnc.watchFactory.UplinkStateInformer()
 		}
 		snnc.gateway, err = NewUserDefinedNetworkGateway(snnc.GetNetInfo(), node,
-			snnc.watchFactory.NodeCoreInformer().Lister(), snnc.Kube, vrfManager, ruleManager, defaultNetworkGateway,
-			ovsClient, uplinkStateLister, uplinkGatewayController)
+			snnc.watchFactory.NodeCoreInformer(), snnc.Kube, vrfManager, ruleManager, defaultNetworkGateway,
+			ovsClient, uplinkStateInformer, uplinkStateGatewayStatusController)
 		if err != nil {
 			return nil, fmt.Errorf("error creating UDN gateway for network %s: %v", netInfo.GetNetworkName(), err)
 		}
@@ -90,17 +87,9 @@ func NewUserDefinedNodeNetworkController(
 func (nc *UserDefinedNodeNetworkController) Start(_ context.Context) error {
 	klog.Infof("Starting UDN node network controller for network %s", nc.GetNetworkName())
 
-	// enable adding ovs ports for dpu pods in both primary and secondary user-defined networks
-	if (config.OVNKubernetesFeature.EnableMultiNetwork || util.IsNetworkSegmentationSupportEnabled()) && config.IsModeDPU() {
-		handler, err := nc.watchPodsDPU()
-		if err != nil {
-			return err
-		}
-		nc.podHandler = handler
-	}
 	if util.IsNetworkSegmentationSupportEnabled() && nc.IsPrimaryNetwork() {
-		if err := nc.gateway.AddNetwork(); err != nil {
-			return fmt.Errorf("failed to add network to node gateway for network %s at node %s: %w",
+		if err := nc.gateway.Start(); err != nil {
+			return fmt.Errorf("failed to start node gateway for network %s at node %s: %w",
 				nc.GetNetworkName(), nc.name, err)
 		}
 	}
@@ -116,11 +105,10 @@ func (nc *UserDefinedNodeNetworkController) Stop() {
 	klog.Infof("Stopping UDN node network controller for network %s", nc.GetNetworkName())
 	close(nc.stopChan)
 	nc.stopChan = nil
-	nc.wg.Wait()
-
-	if nc.podHandler != nil {
-		nc.watchFactory.RemovePodHandler(nc.podHandler)
+	if nc.gateway != nil {
+		nc.gateway.Stop()
 	}
+	nc.wg.Wait()
 }
 
 // Cleanup cleans up node entities for the given user-defined network
@@ -129,7 +117,7 @@ func (nc *UserDefinedNodeNetworkController) Cleanup() error {
 	var err error
 
 	if nc.gateway != nil {
-		if err = nc.gateway.DelNetwork(); err != nil {
+		if err = nc.gateway.Cleanup(); err != nil {
 			errors = append(errors, fmt.Errorf("deleting network gateway for network %s failed: %v", nc.GetNetworkName(), err))
 		}
 	}
@@ -164,13 +152,6 @@ func (nc *UserDefinedNodeNetworkController) shouldReconcileNetworkChange(old, ne
 // 2. OpenFlows on br-ex bridge to forward traffic to correct ofports
 func (nc *UserDefinedNodeNetworkController) Reconcile(netInfo util.NetInfo) error {
 	reconcilePodNetwork := nc.shouldReconcileNetworkChange(nc.ReconcilableNetInfo, netInfo)
-	if reconcilePodNetwork && nc.gateway != nil && nc.Uplink() != "" {
-		if err := nc.gateway.uplinkGatewayController.PrepareNetwork(netInfo); err != nil {
-			return fmt.Errorf("failed to prepare Uplink gateway reconciliation for network %s: %w",
-				nc.GetNetworkName(), err)
-		}
-	}
-
 	err := util.ReconcileNetInfo(nc.ReconcilableNetInfo, netInfo)
 	if err != nil {
 		klog.Errorf("Failed to reconcile network information for network %s: %v", nc.GetNetworkName(), err)

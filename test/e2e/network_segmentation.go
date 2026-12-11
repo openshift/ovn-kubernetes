@@ -31,6 +31,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	v1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -42,6 +43,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/dynamic"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/kubectl/pkg/util/podutils"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
@@ -101,15 +103,15 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 	Context("a user defined primary network", func() {
 
 		DescribeTableSubtree("created using",
-			func(createNetworkFn func(c *networkAttachmentConfigParams) error) {
+			func(createNetworkFn func(ctx context.Context, c *networkAttachmentConfigParams) error) {
 
 				DescribeTable(
 					"creates a networkStatus Annotation with UDN interface",
-					func(netConfig *networkAttachmentConfigParams) {
+					func(ctx SpecContext, netConfig *networkAttachmentConfigParams) {
 						By("creating the network")
 						netConfig.namespace = f.Namespace.Name
 						netConfig.cidr = filterCIDRsAndJoin(f.ClientSet, netConfig.cidr)
-						Expect(createNetworkFn(netConfig)).To(Succeed())
+						Expect(createNetworkFn(ctx, netConfig)).To(Succeed())
 
 						By("creating a pod on the udn namespace")
 						podConfig := *podConfig("some-pod")
@@ -164,7 +166,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 
 				DescribeTable(
 					"can perform east/west traffic between nodes",
-					func(
+					func(ctx SpecContext,
 						netConfig *networkAttachmentConfigParams,
 						clientPodConfig podConfiguration,
 						serverPodConfig podConfiguration,
@@ -180,7 +182,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 						By("creating the network")
 						netConfig.namespace = f.Namespace.Name
 						netConfig.cidr = filterCIDRsAndJoin(f.ClientSet, netConfig.cidr)
-						Expect(createNetworkFn(netConfig)).To(Succeed())
+						Expect(createNetworkFn(ctx, netConfig)).To(Succeed())
 
 						By("creating client/server pods")
 						serverPodConfig.namespace = f.Namespace.Name
@@ -264,7 +266,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 
 				DescribeTable(
 					"is isolated from the default network",
-					func(
+					func(ctx SpecContext,
 						netConfigParams *networkAttachmentConfigParams,
 						udnPodConfig podConfiguration,
 					) {
@@ -292,7 +294,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 
 						By("creating the network")
 						netConfigParams.namespace = f.Namespace.Name
-						Expect(createNetworkFn(netConfigParams)).To(Succeed())
+						Expect(createNetworkFn(ctx, netConfigParams)).To(Succeed())
 
 						udnPodConfig.namespace = f.Namespace.Name
 						udnPodConfig.nodeSelector = map[string]string{nodeHostnameKey: nodes.Items[0].Name}
@@ -564,7 +566,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 				)
 				DescribeTable(
 					"isolates overlapping CIDRs",
-					func(
+					func(ctx SpecContext,
 						topology string,
 						numberOfPods int,
 						userDefinedv4Subnet string,
@@ -611,7 +613,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 								name:      network,
 							}
 
-							Expect(createNetworkFn(netConfig)).To(Succeed())
+							Expect(createNetworkFn(ctx, netConfig)).To(Succeed())
 							// update the name because createNetworkFn may mutate the netConfig.name
 							// for cluster scope objects (i.g.: CUDN cases) to enable parallel testing.
 							networkNamespaceMap[namespace] = netConfig.name
@@ -716,20 +718,20 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 					),
 				)
 			},
-			Entry("NetworkAttachmentDefinitions", func(c *networkAttachmentConfigParams) error {
+			Entry("NetworkAttachmentDefinitions", func(_ context.Context, c *networkAttachmentConfigParams) error {
 				netConfig := newNetworkAttachmentConfig(*c)
 				nad := generateNAD(netConfig, f.ClientSet)
 				_, err := nadClient.NetworkAttachmentDefinitions(c.namespace).Create(context.Background(), nad, metav1.CreateOptions{})
 				return err
 			}),
-			Entry("UserDefinedNetwork", func(c *networkAttachmentConfigParams) error {
+			Entry("UserDefinedNetwork", func(ctx context.Context, c *networkAttachmentConfigParams) error {
 				udnManifest := generateUserDefinedNetworkManifest(c, f.ClientSet)
 				cleanup, err := createManifest(c.namespace, udnManifest)
 				DeferCleanup(cleanup)
-				Eventually(userDefinedNetworkReadyFunc(f.DynamicClient, c.namespace, c.name), 5*time.Second, time.Second).Should(Succeed())
+				Eventually(ctx, userDefinedNetworkReadyFunc(ctx, f.DynamicClient, c.namespace, c.name), 5*time.Second, time.Second).Should(Succeed())
 				return err
 			}),
-			Entry("ClusterUserDefinedNetwork", func(c *networkAttachmentConfigParams) error {
+			Entry("ClusterUserDefinedNetwork", func(ctx context.Context, c *networkAttachmentConfigParams) error {
 				cudnName := randomNetworkMetaName()
 				c.name = cudnName
 				cudnManifest := generateClusterUserDefinedNetworkManifest(c, f.ClientSet)
@@ -741,12 +743,12 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 					_, err := e2ekubectl.RunKubectl("", "delete", "clusteruserdefinednetwork", cudnName, "--wait", fmt.Sprintf("--timeout=%ds", 120))
 					Expect(err).NotTo(HaveOccurred())
 				})
-				Eventually(clusterUserDefinedNetworkReadyFunc(f.DynamicClient, c.name), 5*time.Second, time.Second).Should(Succeed())
+				Eventually(ctx, clusterUserDefinedNetworkReadyFunc(ctx, f.DynamicClient, c.name), 5*time.Second, time.Second).Should(Succeed())
 				return err
 			}),
 		)
 
-		It("doesn't cause network name conflict", func() {
+		It("doesn't cause network name conflict", func(ctx SpecContext) {
 			// generate 2 UDNs with ns+name
 			// "f.Namespace.Name" + "tenant-blue"
 			// "f.Namespace.Name-tenant" + "blue"
@@ -797,7 +799,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 			cleanup, err := createManifest(netConfig1.namespace, udnManifest)
 			Expect(err).NotTo(HaveOccurred())
 			DeferCleanup(cleanup)
-			Eventually(userDefinedNetworkReadyFunc(f.DynamicClient, netConfig1.namespace, netConfig1.name), 5*time.Second, time.Second).Should(Succeed())
+			Eventually(ctx, userDefinedNetworkReadyFunc(ctx, f.DynamicClient, netConfig1.namespace, netConfig1.name), 5*time.Second, time.Second).Should(Succeed())
 
 			By(fmt.Sprintf("creating client/server pods in namespace %s", netConfig1.namespace))
 			serverPodConfig.namespace = netConfig1.namespace
@@ -810,7 +812,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 			cleanup2, err := createManifest(netConfig2.namespace, udnManifest)
 			Expect(err).NotTo(HaveOccurred())
 			DeferCleanup(cleanup2)
-			Eventually(userDefinedNetworkReadyFunc(f.DynamicClient, netConfig2.namespace, netConfig2.name), 5*time.Second, time.Second).Should(Succeed())
+			Eventually(ctx, userDefinedNetworkReadyFunc(ctx, f.DynamicClient, netConfig2.namespace, netConfig2.name), 5*time.Second, time.Second).Should(Succeed())
 
 			By(fmt.Sprintf("creating client/server pods in namespace %s", netConfig2.namespace))
 			serverPodConfig.namespace = netConfig2.namespace
@@ -949,7 +951,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 
 	Context("layer3 primary network with multi-subnets", func() {
 		DescribeTableSubtree("created using",
-			func(createNetworkFn func(netConfig *networkAttachmentConfigParams) error) {
+			func(createNetworkFn func(ctx context.Context, netConfig *networkAttachmentConfigParams) error) {
 
 				BeforeEach(func() {
 					nodeList, err := e2enode.GetReadySchedulableNodes(context.TODO(), cs)
@@ -971,7 +973,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 							ipv4, ipv6                                   bool
 						)
 
-						BeforeEach(func() {
+						BeforeEach(func(ctx SpecContext) {
 							By("validate test config")
 							clusterCIDRsv4 = make(map[string]struct{})
 							clusterCIDRsv6 = make(map[string]struct{})
@@ -995,7 +997,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 							}
 							By("creating the network with multiple CIDRs")
 							netConfig.namespace = f.Namespace.Name
-							Expect(createNetworkFn(netConfig)).To(Succeed())
+							Expect(createNetworkFn(ctx, netConfig)).To(Succeed())
 
 							By("waiting for node subnet allocation on all schedulable nodes")
 							nad, err := nadClient.NetworkAttachmentDefinitions(f.Namespace.Name).Get(context.TODO(), netConfig.name, metav1.GetOptions{})
@@ -1249,14 +1251,14 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 				)
 
 			},
-			Entry("UserDefinedNetwork", func(c *networkAttachmentConfigParams) error {
+			Entry("UserDefinedNetwork", func(ctx context.Context, c *networkAttachmentConfigParams) error {
 				udnManifest := generateUserDefinedNetworkManifest(c, f.ClientSet)
 				cleanup, err := createManifest(c.namespace, udnManifest)
 				DeferCleanup(cleanup)
-				Eventually(userDefinedNetworkReadyFunc(f.DynamicClient, c.namespace, c.name), 10*time.Second, time.Second).Should(Succeed())
+				Eventually(ctx, userDefinedNetworkReadyFunc(ctx, f.DynamicClient, c.namespace, c.name), 10*time.Second, time.Second).Should(Succeed())
 				return err
 			}),
-			Entry("ClusterUserDefinedNetwork", func(c *networkAttachmentConfigParams) error {
+			Entry("ClusterUserDefinedNetwork", func(ctx context.Context, c *networkAttachmentConfigParams) error {
 				cudnName := randomNetworkMetaName()
 				c.name = cudnName
 				cudnManifest := generateClusterUserDefinedNetworkManifest(c, f.ClientSet)
@@ -1268,17 +1270,17 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 					_, err := e2ekubectl.RunKubectl("", "delete", "clusteruserdefinednetwork", cudnName, "--wait", fmt.Sprintf("--timeout=%ds", 120))
 					Expect(err).NotTo(HaveOccurred())
 				})
-				Eventually(clusterUserDefinedNetworkReadyFunc(f.DynamicClient, c.name), 10*time.Second, time.Second).Should(Succeed())
+				Eventually(ctx, clusterUserDefinedNetworkReadyFunc(ctx, f.DynamicClient, c.name), 10*time.Second, time.Second).Should(Succeed())
 				return err
 			}),
 		)
 
 		DescribeTableSubtree("created using",
-			func(createNetworkFn func(netConfig *networkAttachmentConfigParams) error,
+			func(createNetworkFn func(ctx context.Context, netConfig *networkAttachmentConfigParams) error,
 				updateNetworkFn func(netConfig *networkAttachmentConfigParams) error,
 				getDynamicClient func(netConfig *networkAttachmentConfigParams) dynamic.ResourceInterface) {
 
-				It("add subnet not affecting existing node subnet assignment", func() {
+				It("add subnet not affecting existing node subnet assignment", func(ctx SpecContext) {
 					nodeList, err := e2enode.GetReadySchedulableNodes(context.TODO(), cs)
 					framework.ExpectNoError(err)
 					if len(nodeList.Items) < 3 {
@@ -1298,7 +1300,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 						role: "primary",
 					}
 					netConfig.cidr = filterCIDRsAndJoin(f.ClientSet, netConfig.cidr)
-					Expect(createNetworkFn(netConfig)).To(Succeed())
+					Expect(createNetworkFn(ctx, netConfig)).To(Succeed())
 
 					nad, err := nadClient.NetworkAttachmentDefinitions(f.Namespace.Name).Get(context.TODO(), netConfig.name, metav1.GetOptions{})
 					Expect(err).NotTo(HaveOccurred())
@@ -1342,7 +1344,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 					}
 				})
 
-				It("add bad subnet should not cause change on existing NAD", func() {
+				It("add bad subnet should not cause change on existing NAD", func(ctx SpecContext) {
 					By("creating the intial network with one CIDR")
 					netConfig := &networkAttachmentConfigParams{
 						name:      randomNetworkMetaName(),
@@ -1354,7 +1356,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 						role: "primary",
 					}
 					netConfig.cidr = filterCIDRsAndJoin(f.ClientSet, netConfig.cidr)
-					Expect(createNetworkFn(netConfig)).To(Succeed())
+					Expect(createNetworkFn(ctx, netConfig)).To(Succeed())
 
 					nad, err := nadClient.NetworkAttachmentDefinitions(f.Namespace.Name).Get(context.TODO(), netConfig.name, metav1.GetOptions{})
 					Expect(err).NotTo(HaveOccurred())
@@ -1380,11 +1382,11 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 
 			},
 			Entry("UserDefinedNetwork",
-				func(c *networkAttachmentConfigParams) error {
+				func(ctx context.Context, c *networkAttachmentConfigParams) error {
 					udnManifest := generateUserDefinedNetworkManifest(c, f.ClientSet)
 					cleanup, err := createManifest(c.namespace, udnManifest)
 					DeferCleanup(cleanup)
-					Eventually(userDefinedNetworkReadyFunc(f.DynamicClient, c.namespace, c.name), 10*time.Second, time.Second).Should(Succeed())
+					Eventually(ctx, userDefinedNetworkReadyFunc(ctx, f.DynamicClient, c.namespace, c.name), 10*time.Second, time.Second).Should(Succeed())
 					return err
 				},
 				func(c *networkAttachmentConfigParams) error {
@@ -1398,7 +1400,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 				},
 			),
 			Entry("ClusterUserDefinedNetwork",
-				func(c *networkAttachmentConfigParams) error {
+				func(ctx context.Context, c *networkAttachmentConfigParams) error {
 					cudnManifest := generateClusterUserDefinedNetworkManifest(c, f.ClientSet)
 					cleanup, err := createManifest("", cudnManifest)
 					DeferCleanup(func() {
@@ -1408,7 +1410,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 						_, err := e2ekubectl.RunKubectl("", "delete", "clusteruserdefinednetwork", c.name, "--wait", fmt.Sprintf("--timeout=%ds", 120))
 						Expect(err).NotTo(HaveOccurred())
 					})
-					Eventually(clusterUserDefinedNetworkReadyFunc(f.DynamicClient, c.name), 10*time.Second, time.Second).Should(Succeed())
+					Eventually(ctx, clusterUserDefinedNetworkReadyFunc(ctx, f.DynamicClient, c.name), 10*time.Second, time.Second).Should(Succeed())
 					return err
 				},
 				func(c *networkAttachmentConfigParams) error {
@@ -1437,7 +1439,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 		)
 
 		Context("for primary UDN without required namespace label", func() {
-			BeforeEach(func() {
+			BeforeEach(func(ctx SpecContext) {
 				// default cluster network namespace, for use when doing negative testing for UDNs/NADs
 				defaultNetNamespace = &v1.Namespace{
 					ObjectMeta: metav1.ObjectMeta{
@@ -1452,7 +1454,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 				cleanup, err := createManifest(defaultNetNamespace.Name, newPrimaryUserDefinedNetworkManifest(cs, testUdnName))
 				DeferCleanup(cleanup)
 				Expect(err).NotTo(HaveOccurred())
-				Eventually(userDefinedNetworkReadyFunc(f.DynamicClient, defaultNetNamespace.Name, testUdnName), 5*time.Second).Should(Not(Succeed()))
+				Eventually(ctx, userDefinedNetworkReadyFunc(ctx, f.DynamicClient, defaultNetNamespace.Name, testUdnName), 5*time.Second).Should(Not(Succeed()))
 			})
 
 			It("should be able to create pod and it will attach to the cluster default network", func() {
@@ -1486,7 +1488,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 		})
 
 		Context("for L2 secondary network", func() {
-			BeforeEach(func() {
+			BeforeEach(func(ctx SpecContext) {
 				// default cluster network namespace, for use when only testing secondary UDNs/NADs
 				defaultNetNamespace = &v1.Namespace{
 					ObjectMeta: metav1.ObjectMeta{
@@ -1501,7 +1503,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 				cleanup, err := createManifest(defaultNetNamespace.Name, newL2SecondaryUDNManifest(testUdnName))
 				DeferCleanup(cleanup)
 				Expect(err).NotTo(HaveOccurred())
-				Eventually(userDefinedNetworkReadyFunc(f.DynamicClient, defaultNetNamespace.Name, testUdnName), 5*time.Second, time.Second).Should(Succeed())
+				Eventually(ctx, userDefinedNetworkReadyFunc(ctx, f.DynamicClient, defaultNetNamespace.Name, testUdnName), 5*time.Second, time.Second).Should(Succeed())
 			})
 
 			It("should create NetworkAttachmentDefinition according to spec", func() {
@@ -1512,6 +1514,18 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 				By("verify a NetworkAttachmentDefinition is created according to spec")
 				assertL2SecondaryNetAttachDefManifest(nadClient, defaultNetNamespace.Name, testUdnName, testUdnUID)
 			})
+
+			It("should preserve NAD annotations when UDN annotations change", func() {
+				checkNADAnnotationReconciliation(nadClient,
+					f.DynamicClient.Resource(udnGVR).Namespace(defaultNetNamespace.Name),
+					testUdnName, []string{defaultNetNamespace.Name})
+			})
+
+			DescribeTable("should migrate annotations written by the old NAD update path", func(ctx SpecContext, interrupted bool) {
+				checkNADAnnotationMigration(ctx, cs, nadClient,
+					f.DynamicClient.Resource(udnGVR).Namespace(defaultNetNamespace.Name),
+					testUdnName, []string{defaultNetNamespace.Name}, interrupted)
+			}, Entry("when apply succeeds", false), Entry("when the first apply fails", true))
 
 			It("should delete NetworkAttachmentDefinition when UserDefinedNetwork is deleted", func() {
 				By("delete UserDefinedNetwork")
@@ -1553,6 +1567,16 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 					Expect(err).To(HaveOccurred(),
 						"should fail to delete UserDefinedNetwork when used")
 
+					By("verify UserDefinedNetwork deletion has started")
+					Eventually(func() (bool, error) {
+						udn, err := f.DynamicClient.Resource(udnGVR).Namespace(defaultNetNamespace.Name).Get(context.Background(), testUdnName, metav1.GetOptions{})
+						if err != nil {
+							return false, err
+						}
+						return udn.GetDeletionTimestamp() != nil, nil
+					}, deleteNetworkTimeout, deleteNetworkInterval).Should(BeTrue(),
+						"UserDefinedNetwork should have a deletion timestamp while still in use")
+
 					By("verify UserDefinedNetwork associated NetworkAttachmentDefinition cannot be deleted")
 					Eventually(func() error {
 						ctx, cancel := context.WithTimeout(context.Background(), deleteNetworkTimeout)
@@ -1564,8 +1588,10 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 						"should fail to delete UserDefinedNetwork associated NetworkAttachmentDefinition when used")
 
 					By("verify UserDefinedNetwork status reports consuming pod")
-					err = validateUDNStatusReportsConsumers(f.DynamicClient, defaultNetNamespace.Name, testUdnName, testPodName)
-					Expect(err).ToNot(HaveOccurred())
+					Eventually(func() error {
+						return validateUDNStatusReportsConsumers(f.DynamicClient, defaultNetNamespace.Name, testUdnName, testPodName)
+					}, udnInUseDeleteTimeout, deleteNetworkInterval).Should(Succeed(),
+						"UserDefinedNetwork status should report the consuming pod")
 
 					By("delete test pod")
 					err = cs.CoreV1().Pods(defaultNetNamespace.Name).Delete(context.Background(), testPodName, metav1.DeleteOptions{})
@@ -1588,7 +1614,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 			})
 		})
 
-		It("should correctly report subsystem error on node subnet allocation", func() {
+		It("should correctly report subsystem error on node subnet allocation", func(ctx SpecContext) {
 			cs = f.ClientSet
 
 			nodes, err := e2enode.GetReadySchedulableNodes(context.TODO(), cs)
@@ -1612,7 +1638,7 @@ spec:
 			cleanup, err := createManifest(f.Namespace.Name, udnManifest)
 			defer cleanup()
 			Expect(err).NotTo(HaveOccurred())
-			Eventually(userDefinedNetworkReadyFunc(f.DynamicClient, f.Namespace.Name, testUdnName), 5*time.Second, time.Second).Should(Succeed())
+			Eventually(ctx, userDefinedNetworkReadyFunc(ctx, f.DynamicClient, f.Namespace.Name, testUdnName), 5*time.Second, time.Second).Should(Succeed())
 
 			conditionsJSON, err := e2ekubectl.RunKubectl(f.Namespace.Name, "get", "userdefinednetwork", testUdnName, "-o", "jsonpath={.status.conditions}")
 			Expect(err).NotTo(HaveOccurred())
@@ -1705,6 +1731,61 @@ spec:
 		}))
 	})
 
+	DescribeTable("should manage annotations present when a network is created", func(ctx SpecContext, clusterScoped bool) {
+		name := randomNetworkMetaName()
+		networkSpec := map[string]any{
+			"topology": "Layer2",
+			"layer2":   map[string]any{"role": "Secondary", "subnets": []string{"10.100.0.0/16"}},
+		}
+		obj := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "k8s.ovn.org/v1",
+			"kind":       "UserDefinedNetwork",
+			"metadata": map[string]any{
+				"name": name,
+				"annotations": map[string]any{
+					"example.com/initial": "parent-value",
+					"k8s.ovn.org/ignore":  "parent-value",
+				},
+			},
+			"spec": networkSpec,
+		}}
+		var parent dynamic.ResourceInterface = f.DynamicClient.Resource(udnGVR).Namespace(f.Namespace.Name)
+		if clusterScoped {
+			parent = f.DynamicClient.Resource(clusterUDNGVR)
+			obj.SetKind("ClusterUserDefinedNetwork")
+			obj.Object["spec"] = map[string]any{
+				"network": networkSpec,
+				"namespaceSelector": map[string]any{
+					"matchLabels": map[string]any{"kubernetes.io/metadata.name": f.Namespace.Name},
+				},
+			}
+		}
+		_, err := parent.Create(context.Background(), obj, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred(), "create the annotated network")
+		DeferCleanup(func() {
+			Expect(parent.Delete(context.Background(), name, metav1.DeleteOptions{})).To(Succeed(), "delete the annotated network")
+			Eventually(func() bool {
+				_, err := parent.Get(context.Background(), name, metav1.GetOptions{})
+				return kerrors.IsNotFound(err)
+			}, time.Minute, time.Second).Should(BeTrue(), "wait for network deletion")
+		})
+		Eventually(ctx, networkReadyFunc(ctx, parent, name), 15*time.Second, time.Second).Should(Succeed())
+		nads := nadClient.NetworkAttachmentDefinitions(f.Namespace.Name)
+		nad, err := nads.Get(context.Background(), name, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred(), "get the generated NAD")
+		Expect(nad.Annotations).To(HaveKeyWithValue("example.com/initial", "parent-value"), "copy the initial parent annotation")
+		Expect(nad.Annotations).NotTo(HaveKey("k8s.ovn.org/ignore"), "exclude reserved parent annotations")
+
+		_, err = parent.Patch(context.Background(), name, types.MergePatchType,
+			[]byte(`{"metadata":{"annotations":null}}`), metav1.PatchOptions{})
+		Expect(err).NotTo(HaveOccurred(), "remove the initial parent annotations")
+		Eventually(func(g Gomega) {
+			nad, err := nads.Get(context.Background(), name, metav1.GetOptions{})
+			g.Expect(err).NotTo(HaveOccurred(), "get the generated NAD")
+			g.Expect(nad.Annotations).NotTo(HaveKey("example.com/initial"), "remove the initially copied annotation")
+		}, 15*time.Second, time.Second).Should(Succeed())
+	}, Entry("UDN", false), Entry("CUDN", true))
+
 	Context("ClusterUserDefinedNetwork CRD Controller", func() {
 		const clusterUserDefinedNetworkResource = "clusteruserdefinednetwork"
 
@@ -1745,7 +1826,7 @@ spec:
 
 		var testClusterUdnName string
 
-		BeforeEach(func() {
+		BeforeEach(func(ctx SpecContext) {
 			testClusterUdnName = randomNetworkMetaName()
 			By("create test CR")
 			cleanup, err := createManifest("", newClusterUDNManifest(testClusterUdnName, testTenantNamespaces...))
@@ -1759,7 +1840,7 @@ spec:
 				return nil
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Eventually(clusterUserDefinedNetworkReadyFunc(f.DynamicClient, testClusterUdnName), 5*time.Second, time.Second).Should(Succeed())
+			Eventually(ctx, clusterUserDefinedNetworkReadyFunc(ctx, f.DynamicClient, testClusterUdnName), 5*time.Second, time.Second).Should(Succeed())
 		})
 
 		It("should create NAD according to spec in each target namespace and report active namespaces", func() {
@@ -1776,6 +1857,16 @@ spec:
 				assertClusterNADManifest(nadClient, testNsName, testClusterUdnName, testUdnUID)
 			}
 		})
+
+		It("should preserve namespace-specific NAD annotations when CUDN annotations change", func() {
+			checkNADAnnotationReconciliation(nadClient, f.DynamicClient.Resource(clusterUDNGVR),
+				testClusterUdnName, testTenantNamespaces)
+		})
+
+		DescribeTable("should migrate annotations written by the old NAD update path in each namespace", func(ctx SpecContext, interrupted bool) {
+			checkNADAnnotationMigration(ctx, cs, nadClient, f.DynamicClient.Resource(clusterUDNGVR),
+				testClusterUdnName, testTenantNamespaces, interrupted)
+		}, Entry("when apply succeeds", false), Entry("when the first apply fails", true))
 
 		It("when CR is deleted, should delete all managed NAD in each target namespace", func() {
 			By("delete test CR")
@@ -1826,14 +1917,14 @@ spec:
 				"NAD should be deleted when namespace is terminating")
 		})
 
-		It("should create NAD in new created namespaces that apply to namespace-selector", func() {
+		It("should create NAD in new created namespaces that apply to namespace-selector", func(ctx SpecContext) {
 			testNewNs := f.Namespace.Name + "green"
 
 			By("add new target namespace to CR namespace-selector")
 			patch := fmt.Sprintf(`[{"op": "add", "path": "./spec/namespaceSelector/matchExpressions/0/values/-", "value": "%s"}]`, testNewNs)
 			_, err := e2ekubectl.RunKubectl("", "patch", clusterUserDefinedNetworkResource, testClusterUdnName, "--type=json", "-p="+patch)
 			Expect(err).NotTo(HaveOccurred())
-			Eventually(clusterUserDefinedNetworkReadyFunc(f.DynamicClient, testClusterUdnName), 5*time.Second, time.Second).Should(Succeed())
+			Eventually(ctx, clusterUserDefinedNetworkReadyFunc(ctx, f.DynamicClient, testClusterUdnName), 5*time.Second, time.Second).Should(Succeed())
 			err = validateClusterUDNStatusReportsActiveNamespacesFunc(f.DynamicClient, testClusterUdnName, testTenantNamespaces...)()
 			Expect(err).NotTo(HaveOccurred())
 
@@ -1984,7 +2075,7 @@ spec:
 			})
 		})
 
-		It("should correctly report subsystem error on node subnet allocation", func() {
+		It("should correctly report subsystem error on node subnet allocation", func(ctx SpecContext) {
 			nodes, err := e2enode.GetReadySchedulableNodes(context.TODO(), cs)
 			framework.ExpectNoError(err)
 
@@ -2016,7 +2107,7 @@ spec:
 				_, _ = e2ekubectl.RunKubectl("", "delete", clusterUserDefinedNetworkResource, cudnName)
 			})
 			Expect(err).NotTo(HaveOccurred())
-			Eventually(clusterUserDefinedNetworkReadyFunc(f.DynamicClient, cudnName), 5*time.Second, time.Second).Should(Succeed())
+			Eventually(ctx, clusterUserDefinedNetworkReadyFunc(ctx, f.DynamicClient, cudnName), 5*time.Second, time.Second).Should(Succeed())
 
 			conditionsJSON, err := e2ekubectl.RunKubectl("", "get", clusterUserDefinedNetworkResource, cudnName, "-o", "jsonpath={.status.conditions}")
 			Expect(err).NotTo(HaveOccurred())
@@ -2151,16 +2242,16 @@ spec:
 		})
 
 		DescribeTableSubtree("created using",
-			func(createNetworkFn func(c *networkAttachmentConfigParams) error) {
+			func(createNetworkFn func(ctx context.Context, c *networkAttachmentConfigParams) error) {
 
 				DescribeTable(
 					"can be accessed to from the pods running in the Kubernetes cluster",
-					func(netConfigParams *networkAttachmentConfigParams, clientPodConfig podConfiguration) {
+					func(ctx SpecContext, netConfigParams *networkAttachmentConfigParams, clientPodConfig podConfiguration) {
 						clientPodConfig.namespace = f.Namespace.Name
 
 						By("creating the network")
 						netConfigParams.namespace = f.Namespace.Name
-						Expect(createNetworkFn(netConfigParams)).To(Succeed())
+						Expect(createNetworkFn(ctx, netConfigParams)).To(Succeed())
 
 						By("instantiating the client pod")
 						clientPod, err := cs.CoreV1().Pods(clientPodConfig.namespace).Create(
@@ -2223,20 +2314,20 @@ spec:
 					),
 				)
 			},
-			Entry("NetworkAttachmentDefinitions", func(c *networkAttachmentConfigParams) error {
+			Entry("NetworkAttachmentDefinitions", func(_ context.Context, c *networkAttachmentConfigParams) error {
 				netConfig := newNetworkAttachmentConfig(*c)
 				nad := generateNAD(netConfig, f.ClientSet)
 				_, err := nadClient.NetworkAttachmentDefinitions(f.Namespace.Name).Create(context.Background(), nad, metav1.CreateOptions{})
 				return err
 			}),
-			Entry("UserDefinedNetwork", func(c *networkAttachmentConfigParams) error {
+			Entry("UserDefinedNetwork", func(ctx context.Context, c *networkAttachmentConfigParams) error {
 				udnManifest := generateUserDefinedNetworkManifest(c, f.ClientSet)
 				cleanup, err := createManifest(f.Namespace.Name, udnManifest)
 				DeferCleanup(cleanup)
-				Eventually(userDefinedNetworkReadyFunc(f.DynamicClient, f.Namespace.Name, c.name), 5*time.Second, time.Second).Should(Succeed())
+				Eventually(ctx, userDefinedNetworkReadyFunc(ctx, f.DynamicClient, f.Namespace.Name, c.name), 5*time.Second, time.Second).Should(Succeed())
 				return err
 			}),
-			Entry("ClusterUserDefinedNetwork", func(c *networkAttachmentConfigParams) error {
+			Entry("ClusterUserDefinedNetwork", func(ctx context.Context, c *networkAttachmentConfigParams) error {
 				c.name = randomNetworkMetaName()
 				cudnManifest := generateClusterUserDefinedNetworkManifest(c, f.ClientSet)
 				cleanup, err := createManifest("", cudnManifest)
@@ -2247,7 +2338,7 @@ spec:
 					_, err := e2ekubectl.RunKubectl("", "delete", "clusteruserdefinednetwork", c.name, "--wait", fmt.Sprintf("--timeout=%ds", 120))
 					Expect(err).NotTo(HaveOccurred())
 				})
-				Eventually(clusterUserDefinedNetworkReadyFunc(f.DynamicClient, c.name), 5*time.Second, time.Second).Should(Succeed())
+				Eventually(ctx, clusterUserDefinedNetworkReadyFunc(ctx, f.DynamicClient, c.name), 5*time.Second, time.Second).Should(Succeed())
 				return err
 			}),
 		)
@@ -2261,12 +2352,12 @@ spec:
 
 		var udnPod *v1.Pod
 
-		BeforeEach(func() {
+		BeforeEach(func(ctx SpecContext) {
 			By("create tests UserDefinedNetwork")
 			cleanup, err := createManifest(f.Namespace.Name, newPrimaryUserDefinedNetworkManifest(cs, testUdnName))
 			DeferCleanup(cleanup)
 			Expect(err).NotTo(HaveOccurred())
-			Eventually(userDefinedNetworkReadyFunc(f.DynamicClient, f.Namespace.Name, testUdnName), 5*time.Second, time.Second).Should(Succeed())
+			Eventually(ctx, userDefinedNetworkReadyFunc(ctx, f.DynamicClient, f.Namespace.Name, testUdnName), 5*time.Second, time.Second).Should(Succeed())
 			By("create UDN pod")
 			cfg := podConfig(testPodName, withCommand(func() []string {
 				return httpServerContainerCmd(podClusterNetPort)
@@ -2393,7 +2484,7 @@ spec:
 	Context("Sync", func() {
 		DescribeTable(
 			"perform east/west traffic between nodes following OVN Kube node pod restart",
-			func(
+			func(ctx SpecContext,
 				netConfig networkAttachmentConfigParams,
 				clientPodConfig podConfiguration,
 				serverPodConfig podConfiguration,
@@ -2404,7 +2495,7 @@ spec:
 				cleanup, err := createManifest(netConfig.namespace, udnManifest)
 				Expect(err).ShouldNot(HaveOccurred(), "creating manifest must succeed")
 				DeferCleanup(cleanup)
-				Eventually(userDefinedNetworkReadyFunc(f.DynamicClient, netConfig.namespace, netConfig.name), 5*time.Second, time.Second).Should(Succeed())
+				Eventually(ctx, userDefinedNetworkReadyFunc(ctx, f.DynamicClient, netConfig.namespace, netConfig.name), 5*time.Second, time.Second).Should(Succeed())
 				By("ensure two Nodes are available for scheduling")
 				nodes, err := e2enode.GetBoundedReadySchedulableNodes(context.Background(), f.ClientSet, 2)
 				Expect(err).ShouldNot(HaveOccurred(), "test requires at least two schedulable nodes")
@@ -2529,7 +2620,7 @@ spec:
 			cleanup()
 			_, _ = e2ekubectl.RunKubectl("", "delete", "clusteruserdefinednetwork", cudnName, "--wait", fmt.Sprintf("--timeout=%ds", 120))
 		})
-		Eventually(clusterUserDefinedNetworkReadyFunc(f.DynamicClient, cudnName), 60*time.Second, time.Second).Should(Succeed())
+		Eventually(ctx, clusterUserDefinedNetworkReadyFunc(ctx, f.DynamicClient, cudnName), 60*time.Second, time.Second).Should(Succeed())
 
 		if isDynamicUDNEnabled() {
 			// Dynamic UDN allocation only provisions the network on a node
@@ -2825,29 +2916,18 @@ spec:
 			framework.ExpectNoError(err, "ndisc6 NS from sender %s to target %s failed", senderNodeIPv6, targetNodeIPv6)
 			framework.Logf("ndisc6 output:\n%s", nsOut)
 
-			// TODO(OVN northd bug, https://redhat.atlassian.net/browse/FDP-4198):
-			// Unlike ARP requests, NS packets targeting the router's own
-			// IPv6 do NOT get a priority-110 exemption flow in
-			// lr_in_lookup_neighbor when always_learn_from_arp_request=false.
-			// The priority-110 flow (which hardcodes reg9[3]=1 to allow
-			// put_arp) is only generated for IPv4 addresses (n_ipv4_addrs
-			// loop in northd commit 61ccc6b). NS hits the generic
-			// priority-100 flow where reg9[3]=lookup_nd_ip()=0 (no
-			// pre-existing binding), causing the priority-100 skip
-			// condition in lr_in_learn_neighbor to fire. The GR responds
-			// with NA but never learns the sender's MAC/IP.
-			// Any MAC_Binding that appears after a longer delay is from
-			// background traffic triggering the GR's own NS resolution
-			// (via arp_request table), not from the test's ndisc6.
-			By("verifying NS does NOT immediately create a MAC_Binding (OVN northd IPv6 learning bug)")
-			Consistently(func() string {
-				macBindings, _ := e2epodoutput.RunHostCmdWithRetries(ovnkPod.Namespace, ovnkPod.Name,
-					fmt.Sprintf("ovn-sbctl --bare --columns=logical_port find MAC_Binding ip=\\\"%s\\\"", senderNodeIPv6),
+			By("verifying MAC_Bindings confirm priority-12 directed NS to default GR only")
+			Consistently(func(g Gomega) {
+				macBindings, err := e2epodoutput.RunHostCmdWithRetries(ovnkPod.Namespace, ovnkPod.Name,
+					fmt.Sprintf("ovn-sbctl --columns=logical_port find MAC_Binding ip=\\\"%s\\\"", senderNodeIPv6),
 					framework.Poll, 30*time.Second)
-				return strings.TrimSpace(macBindings)
-			}, 2*time.Second, 1*time.Second).Should(BeEmpty(),
-				"NS must NOT create a MAC_Binding due to OVN northd bug — always_learn_from_arp_request=false "+
-					"priority-110 exemption is missing for IPv6 NS (only implemented for IPv4 ARP)")
+				g.Expect(err).NotTo(HaveOccurred(), "ovn-sbctl find MAC_Binding failed")
+				framework.Logf("MAC_Bindings for sender IP %s AFTER arping:\n%s", senderNodeIPv6, macBindings)
+				g.Expect(macBindings).To(ContainSubstring(defaultGR),
+					"NS must create a MAC_Binding on default GR %s for sender IP %s", defaultGR, senderNodeIPv6)
+				g.Expect(macBindings).NotTo(ContainSubstring(cudnGR),
+					"node-IP NS must NOT create a MAC_Binding on CUDN GR %s for sender IP %s", cudnGR, senderNodeIPv6)
+			}, 4*time.Second, 1*time.Second).Should(Succeed())
 
 			By("clearing MAC_Bindings for sender IPv6 before unsolicited NA test")
 			_, _ = e2epodoutput.RunHostCmdWithRetries(ovnkPod.Namespace, ovnkPod.Name,
@@ -3015,18 +3095,18 @@ func generateLayer3Subnets(cidrs string) []string {
 }
 
 // userDefinedNetworkReadyFunc returns a function that checks for the NetworkCreated condition in the provided udn
-func userDefinedNetworkReadyFunc(client dynamic.Interface, namespace, name string) func() error {
-	return networkReadyFunc(client.Resource(udnGVR).Namespace(namespace), name)
+func userDefinedNetworkReadyFunc(ctx context.Context, client dynamic.Interface, namespace, name string) func() error {
+	return networkReadyFunc(ctx, client.Resource(udnGVR).Namespace(namespace), name)
 }
 
 // userDefinedNetworkReadyFunc returns a function that checks for the NetworkCreated condition in the provided cluster udn
-func clusterUserDefinedNetworkReadyFunc(client dynamic.Interface, name string) func() error {
-	return networkReadyFunc(client.Resource(clusterUDNGVR), name)
+func clusterUserDefinedNetworkReadyFunc(ctx context.Context, client dynamic.Interface, name string) func() error {
+	return networkReadyFunc(ctx, client.Resource(clusterUDNGVR), name)
 }
 
-func networkReadyFunc(client dynamic.ResourceInterface, name string) func() error {
+func networkReadyFunc(ctx context.Context, client dynamic.ResourceInterface, name string) func() error {
 	return func() error {
-		cUDN, err := client.Get(context.Background(), name, metav1.GetOptions{}, "status")
+		cUDN, err := client.Get(ctx, name, metav1.GetOptions{}, "status")
 		if err != nil {
 			return err
 		}
@@ -3109,6 +3189,257 @@ func applyManifest(namespace, manifest string) (func(), error) {
 		return cleanup, err
 	}
 	return cleanup, nil
+}
+
+const nadAnnotationRequestTimeout = 5 * time.Second
+
+func checkNADAnnotationReconciliation(nads nadclient.K8sCniCncfIoV1Interface, parent dynamic.ResourceInterface, name string, namespaces []string) {
+	GinkgoHelper()
+	By("adding namespace-specific NAD annotations")
+	for _, namespace := range namespaces {
+		data, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]string{
+			"example.com/local": namespace, "example.com/shared": "nad-value",
+		}}})
+		Expect(err).NotTo(HaveOccurred(), "marshal local annotations in %s", namespace)
+		ctx, cancel := context.WithTimeout(context.Background(), nadAnnotationRequestTimeout)
+		_, err = nads.NetworkAttachmentDefinitions(namespace).Patch(ctx, name,
+			types.MergePatchType, data, metav1.PatchOptions{})
+		cancel()
+		Expect(err).NotTo(HaveOccurred(), "annotate NAD %s/%s", namespace, name)
+
+		data, err = json.Marshal(map[string]any{
+			"apiVersion": nadapi.SchemeGroupVersion.String(),
+			"kind":       "NetworkAttachmentDefinition",
+			"metadata": map[string]any{"name": name, "annotations": map[string]string{
+				"example.com/coowned": "shared-value",
+			}},
+		})
+		Expect(err).NotTo(HaveOccurred(), "marshal a shared annotation in %s", namespace)
+		ctx, cancel = context.WithTimeout(context.Background(), nadAnnotationRequestTimeout)
+		_, err = nads.NetworkAttachmentDefinitions(namespace).Patch(ctx, name,
+			types.ApplyPatchType, data, metav1.PatchOptions{FieldManager: "another-nad-controller"})
+		cancel()
+		Expect(err).NotTo(HaveOccurred(), "apply a shared annotation to NAD %s/%s", namespace, name)
+	}
+
+	checkNADAnnotationChanges(nads, parent, name, namespaces,
+		map[string]string{"example.com/coowned": "shared-value"}, []nadAnnotationChange{
+			{
+				description: "adding parent annotations that take precedence",
+				patch:       `{"metadata":{"annotations":{"example.com/shared":"parent-value","example.com/remove":"parent-only","example.com/coowned":"shared-value"}}}`,
+				present:     map[string]string{"example.com/shared": "parent-value", "example.com/remove": "parent-only"},
+			},
+			{
+				description: "changing one parent annotation and removing another",
+				patch:       `{"metadata":{"annotations":{"example.com/shared":"updated-parent-value","example.com/remove":null}}}`,
+				present:     map[string]string{"example.com/shared": "updated-parent-value"},
+				absent:      []string{"example.com/remove"},
+			},
+			{
+				description: "removing all parent annotations",
+				patch:       `{"metadata":{"annotations":null}}`,
+				absent:      []string{"example.com/shared", "example.com/remove"},
+			},
+		})
+}
+
+func checkNADAnnotationMigration(specCtx context.Context, cs clientset.Interface, nads nadclient.K8sCniCncfIoV1Interface,
+	parent dynamic.ResourceInterface, name string, namespaces []string, interrupted bool) {
+	GinkgoHelper()
+	By("writing annotations with the old Update path before the parent specifies them")
+	for _, namespace := range namespaces {
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			ctx, cancel := context.WithTimeout(context.Background(), nadAnnotationRequestTimeout)
+			defer cancel()
+
+			nad, err := nads.NetworkAttachmentDefinitions(namespace).Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if nad.Annotations == nil {
+				nad.Annotations = make(map[string]string)
+			}
+			nad.Annotations["example.com/unchanged"] = "same-value"
+			nad.Annotations["example.com/changed"] = "old-value"
+			nad.Annotations["example.com/historical"] = "removed-before-upgrade"
+			nad.Annotations["example.com/local"] = namespace
+			_, err = nads.NetworkAttachmentDefinitions(namespace).Update(ctx, nad,
+				metav1.UpdateOptions{FieldManager: "legacy-udn-controller"})
+			return err
+		})
+		Expect(err).NotTo(HaveOccurred(), "write legacy annotations to NAD %s/%s", namespace, name)
+	}
+
+	if interrupted {
+		rejectNADAnnotationValue(cs, nads, name, namespaces)
+		By("rejecting the first apply after ownership has transferred")
+		ctx, cancel := context.WithTimeout(context.Background(), nadAnnotationRequestTimeout)
+		_, err := parent.Patch(ctx, name, types.MergePatchType,
+			[]byte(`{"metadata":{"annotations":{"example.com/unchanged":"same-value","example.com/changed":"parent-value"}}}`), metav1.PatchOptions{})
+		cancel()
+		Expect(err).NotTo(HaveOccurred(), "set parent annotations before the failed apply")
+		Eventually(func(g Gomega) {
+			ctx, cancel := context.WithTimeout(context.Background(), nadAnnotationRequestTimeout)
+			defer cancel()
+
+			obj, err := parent.Get(ctx, name, metav1.GetOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			conditions, _, err := unstructured.NestedSlice(obj.Object, "status", "conditions")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(conditions).To(ContainElement(And(
+				HaveKeyWithValue("type", "NetworkCreated"),
+				HaveKeyWithValue("status", "False"),
+				HaveKeyWithValue("message", WithTransform(func(message string) int {
+					return strings.Count(message, "injected NAD annotation apply failure")
+				}, Equal(len(namespaces)))),
+			)))
+		}, 15*time.Second, time.Second).Should(Succeed(), "report the injected apply failure")
+		for _, namespace := range namespaces {
+			ctx, cancel := context.WithTimeout(context.Background(), nadAnnotationRequestTimeout)
+			nad, err := nads.NetworkAttachmentDefinitions(namespace).Get(ctx, name, metav1.GetOptions{})
+			cancel()
+			Expect(err).NotTo(HaveOccurred(), "get NAD after the failed apply in %s", namespace)
+			Expect(nad.Annotations).To(HaveKeyWithValue("example.com/unchanged", "same-value"))
+			Expect(nad.Annotations).To(HaveKeyWithValue("example.com/changed", "old-value"), "preserve values until apply succeeds")
+		}
+
+		checkNADAnnotationChanges(nads, parent, name, namespaces,
+			map[string]string{"example.com/historical": "removed-before-upgrade"}, []nadAnnotationChange{
+				{
+					description: "removing parent annotations after the failed first apply",
+					patch:       `{"metadata":{"annotations":null}}`,
+					absent:      []string{"example.com/unchanged", "example.com/changed"},
+				},
+			})
+		Eventually(specCtx, networkReadyFunc(specCtx, parent, name), 15*time.Second, time.Second).Should(Succeed(), "recover after the failed apply")
+		return
+	}
+
+	checkNADAnnotationChanges(nads, parent, name, namespaces,
+		map[string]string{"example.com/historical": "removed-before-upgrade"}, []nadAnnotationChange{
+			{
+				description: "adopting unchanged annotations and overriding changed annotations",
+				patch:       `{"metadata":{"annotations":{"example.com/unchanged":"same-value","example.com/changed":"parent-value"}}}`,
+				present:     map[string]string{"example.com/unchanged": "same-value", "example.com/changed": "parent-value"},
+			},
+			{
+				description: "removing an annotation adopted without a value change",
+				patch:       `{"metadata":{"annotations":{"example.com/unchanged":null}}}`,
+				present:     map[string]string{"example.com/changed": "parent-value"},
+				absent:      []string{"example.com/unchanged"},
+			},
+			{
+				description: "removing the last adopted annotation",
+				patch:       `{"metadata":{"annotations":null}}`,
+				absent:      []string{"example.com/unchanged", "example.com/changed"},
+			},
+		})
+}
+
+// Reject value changes while allowing the ownership-only migration patch.
+// Keeping the policy active during recovery proves removal does not depend on
+// completing the original apply before the parent changes.
+func rejectNADAnnotationValue(cs clientset.Interface, nads nadclient.K8sCniCncfIoV1Interface, name string, namespaces []string) {
+	GinkgoHelper()
+	policyName := randomNetworkMetaName()
+	failurePolicy := admissionv1.Fail
+	policy := &admissionv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: policyName},
+		Spec: admissionv1.ValidatingAdmissionPolicySpec{
+			FailurePolicy: &failurePolicy,
+			MatchConstraints: &admissionv1.MatchResources{
+				NamespaceSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+					Key: "kubernetes.io/metadata.name", Operator: metav1.LabelSelectorOpIn, Values: namespaces,
+				}}},
+				ResourceRules: []admissionv1.NamedRuleWithOperations{{RuleWithOperations: admissionv1.RuleWithOperations{
+					Operations: []admissionv1.OperationType{admissionv1.Update},
+					Rule: admissionv1.Rule{
+						APIGroups: []string{nadapi.SchemeGroupVersion.Group}, APIVersions: []string{nadapi.SchemeGroupVersion.Version},
+						Resources: []string{"network-attachment-definitions"},
+					},
+				}}},
+			},
+			Validations: []admissionv1.Validation{{
+				Expression: "!has(object.metadata.annotations) || !('example.com/changed' in object.metadata.annotations) || object.metadata.annotations['example.com/changed'] != 'parent-value'",
+				Message:    "injected NAD annotation apply failure",
+			}},
+		},
+	}
+	policies := cs.AdmissionregistrationV1().ValidatingAdmissionPolicies()
+	ctx, cancel := context.WithTimeout(context.Background(), nadAnnotationRequestTimeout)
+	_, err := policies.Create(ctx, policy, metav1.CreateOptions{})
+	cancel()
+	Expect(err).NotTo(HaveOccurred(), "create the apply failure policy")
+	DeferCleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), nadAnnotationRequestTimeout)
+		defer cancel()
+
+		Expect(policies.Delete(ctx, policyName, metav1.DeleteOptions{})).To(Succeed())
+	})
+	bindings := cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings()
+	ctx, cancel = context.WithTimeout(context.Background(), nadAnnotationRequestTimeout)
+	_, err = bindings.Create(ctx, &admissionv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: policyName},
+		Spec: admissionv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName: policyName, ValidationActions: []admissionv1.ValidationAction{admissionv1.Deny},
+		},
+	}, metav1.CreateOptions{})
+	cancel()
+	Expect(err).NotTo(HaveOccurred(), "bind the apply failure policy")
+	DeferCleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), nadAnnotationRequestTimeout)
+		defer cancel()
+
+		Expect(bindings.Delete(ctx, policyName, metav1.DeleteOptions{})).To(Succeed())
+	})
+	for _, namespace := range namespaces {
+		Eventually(func(g Gomega) {
+			ctx, cancel := context.WithTimeout(context.Background(), nadAnnotationRequestTimeout)
+			defer cancel()
+
+			_, err := nads.NetworkAttachmentDefinitions(namespace).Patch(ctx, name, types.MergePatchType,
+				[]byte(`{"metadata":{"annotations":{"example.com/changed":"parent-value"}}}`), metav1.PatchOptions{DryRun: []string{metav1.DryRunAll}})
+			g.Expect(err).To(MatchError(ContainSubstring("injected NAD annotation apply failure")))
+		}, 15*time.Second, time.Second).Should(Succeed())
+	}
+}
+
+type nadAnnotationChange struct {
+	description string
+	patch       string
+	present     map[string]string
+	absent      []string
+}
+
+func checkNADAnnotationChanges(nads nadclient.K8sCniCncfIoV1Interface, parent dynamic.ResourceInterface, name string, namespaces []string,
+	preserved map[string]string, changes []nadAnnotationChange) {
+	GinkgoHelper()
+	for _, phase := range changes {
+		By(phase.description)
+		ctx, cancel := context.WithTimeout(context.Background(), nadAnnotationRequestTimeout)
+		_, err := parent.Patch(ctx, name, types.MergePatchType, []byte(phase.patch), metav1.PatchOptions{})
+		cancel()
+		Expect(err).NotTo(HaveOccurred(), "update parent %s: %s", name, phase.description)
+		for _, namespace := range namespaces {
+			Eventually(func(g Gomega) {
+				ctx, cancel := context.WithTimeout(context.Background(), nadAnnotationRequestTimeout)
+				defer cancel()
+
+				nad, err := nads.NetworkAttachmentDefinitions(namespace).Get(ctx, name, metav1.GetOptions{})
+				g.Expect(err).NotTo(HaveOccurred(), "get NAD %s/%s", namespace, name)
+				g.Expect(nad.Annotations).To(HaveKeyWithValue("example.com/local", namespace), "preserve local annotation in %s", namespace)
+				for key, value := range preserved {
+					g.Expect(nad.Annotations).To(HaveKeyWithValue(key, value), "preserve annotation %s in %s", key, namespace)
+				}
+				for key, value := range phase.present {
+					g.Expect(nad.Annotations).To(HaveKeyWithValue(key, value), "adopt parent annotation %s in %s", key, namespace)
+				}
+				for _, key := range phase.absent {
+					g.Expect(nad.Annotations).NotTo(HaveKey(key), "remove adopted annotation %s in %s", key, namespace)
+				}
+			}, 15*time.Second, time.Second).Should(Succeed(), "%s in %s", phase.description, namespace)
+		}
+	}
 }
 
 func assertL2SecondaryNetAttachDefManifest(nadClient nadclient.K8sCniCncfIoV1Interface, namespace, udnName, udnUID string) {

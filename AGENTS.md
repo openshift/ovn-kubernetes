@@ -36,13 +36,14 @@ Open vSwitch (OVS) at its core.
 ## Repository Layout
 
 ```text
-go-controller/ # Main Go codebase — feature implementations, component code, ovnkube binaries, CRDs, libovsdb models, observability library, hybrid-overlay
-test/e2e/      # End-to-end Ginkgo tests covering all features (network policy, egress, UDN, KubeVirt, BGP, etc.)
-dist/          # Container images (Dockerfiles) and deployment YAML manifests
-helm/          # Helm charts for deploying ovn-kubernetes
-docs/          # mkdocs source for ovn-kubernetes.io — OKEPs, feature docs, design docs, developer, installation guides
-contrib/       # Kind cluster scripts, local deployment helpers (kind.sh), and development tooling
-LICENSES/      # License and third-party package licensing information
+go-controller/        # Main Go codebase — feature implementations, component code, ovnkube binaries, CRDs, libovsdb models, observability library, hybrid-overlay
+test/e2e/             # End-to-end Ginkgo tests covering all features (network policy, egress, UDN, KubeVirt, BGP, etc.)
+test/crd-integration/ # CRD integration tests (defaulting, validation, CEL) — run via envtest, no Kind cluster needed
+dist/                 # Container images (Dockerfiles) and deployment YAML manifests
+helm/                 # Helm charts for deploying ovn-kubernetes
+docs/                 # mkdocs source for ovn-kubernetes.io — OKEPs, feature docs, design docs, developer, installation guides
+contrib/              # Kind cluster scripts, local deployment helpers (kind.sh), and development tooling
+LICENSES/             # License and third-party package licensing information
 ```
 
 ## Build and Test
@@ -57,6 +58,20 @@ make test           # Run unit tests
 E2E tests run via CI on Kind clusters. See `test/e2e/` for Ginkgo test suites.
 To run E2E locally, first set up a Kind cluster using `contrib/kind.sh`, then run the tests.
 See `docs/developer-guide/local_testing_guide.md` for more details.
+
+CRD admission tests (defaulting, validation, CEL rules) belong in `test/crd-integration/`,
+not in `test/e2e/`. They run against a real API server via envtest — no cluster needed.
+Run with `make test-crd` from `test/`. See
+[`go-controller/pkg/crd/AGENTS.md`](go-controller/pkg/crd/AGENTS.md) for when they are
+required, and `docs/developer-guide/local_testing_guide.md#crd-integration-tests` for how
+to run and add new tests.
+
+Changes under `test/` are exempt from requirements to add unit tests. Do not
+request or add unit tests for code in this directory, including test helpers,
+image configuration, deployment configuration, and infrastructure providers.
+Validate changes with the existing builds and relevant test suites as appropriate,
+and preserve coverage of existing scenarios. If a PR also changes product code
+outside `test/`, the usual test requirements still apply to those product changes.
 
 ## Key Conventions
 
@@ -101,6 +116,17 @@ annotation on any node — the `mode` field will be `"local"` or `"shared"`.
 Shared gateway is the default.
 
 ## Docs
+
+### Website validation
+
+The website has no unit test suite. Do not request unit, regression, or E2E
+tests, or introduce a test framework, for documentation or website infrastructure
+changes. This includes documentation content, `mkdocs.yml` navigation/configuration,
+website assets/templates, documentation dependencies, and website build/deployment
+scripts or workflows, including fixes to website behavior. Validate with the existing
+documentation build and manual preview/link checks as appropriate. If a PR also
+changes product code, the usual test requirements still apply to those code changes.
+
 ### API Reference
 ```bash
 make -C docs/ generate-api-reference  # Generating API reference docs
