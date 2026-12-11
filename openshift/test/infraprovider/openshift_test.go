@@ -5,6 +5,7 @@ package infraprovider
 
 import (
 	"os"
+	"os/exec"
 	"testing"
 
 	configv1 "github.com/openshift/api/config/v1"
@@ -540,6 +541,138 @@ func TestConfigureTestEnvs(t *testing.T) {
 			}
 			if got := os.Getenv("ENABLE_NETWORK_SEGMENTATION"); got != tt.wantNetSegment {
 				t.Errorf("ENABLE_NETWORK_SEGMENTATION = %q, want %q", got, tt.wantNetSegment)
+			}
+		})
+	}
+}
+
+func TestSplitNodeCommandExitCode(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		stdout  string
+		wantOut string
+		wantRC  int
+		wantOK  bool
+	}{{
+		name:   "success keeps the output as the command wrote it",
+		stdout: "10.7.160.3\n" + nodeCommandRCMarker + "0\n",
+		// The command's own trailing newline survives; only the one printed
+		// in front of the marker is dropped.
+		wantOut: "10.7.160.3",
+		wantRC:  0,
+		wantOK:  true,
+	}, {
+		name:    "curl timeout is reported as 28 rather than as the debug pod's 1",
+		stdout:  "\n" + nodeCommandRCMarker + "28\n",
+		wantOut: "",
+		wantRC:  28,
+		wantOK:  true,
+	}, {
+		name:    "connection refused is reported as 7",
+		stdout:  "\n" + nodeCommandRCMarker + "7\n",
+		wantOut: "",
+		wantRC:  7,
+		wantOK:  true,
+	}, {
+		name:    "output without a trailing newline is not truncated",
+		stdout:  "no-newline\n" + nodeCommandRCMarker + "0\n",
+		wantOut: "no-newline",
+		wantRC:  0,
+		wantOK:  true,
+	}, {
+		name:    "multi line output keeps its interior newlines",
+		stdout:  "line1\nline2\n\n" + nodeCommandRCMarker + "0\n",
+		wantOut: "line1\nline2\n",
+		wantRC:  0,
+		wantOK:  true,
+	}, {
+		name:    "no marker means the command never ran to completion",
+		stdout:  "partial output",
+		wantOut: "partial output",
+		wantOK:  false,
+	}, {
+		name:    "empty output has no marker",
+		stdout:  "",
+		wantOut: "",
+		wantOK:  false,
+	}, {
+		name:    "a marker without a number is not a result",
+		stdout:  "\n" + nodeCommandRCMarker + "oops\n",
+		wantOut: "\n" + nodeCommandRCMarker + "oops\n",
+		wantOK:  false,
+	}, {
+		name:    "the last marker wins when the command echoed one itself",
+		stdout:  nodeCommandRCMarker + "99\n" + nodeCommandRCMarker + "0\n",
+		wantOut: nodeCommandRCMarker + "99",
+		wantRC:  0,
+		wantOK:  true,
+	}} {
+		t.Run(tt.name, func(t *testing.T) {
+			out, rc, ok := splitNodeCommandExitCode(tt.stdout)
+			if ok != tt.wantOK {
+				t.Fatalf("ok = %v, want %v", ok, tt.wantOK)
+			}
+			if out != tt.wantOut {
+				t.Errorf("out = %q, want %q", out, tt.wantOut)
+			}
+			if rc != tt.wantRC {
+				t.Errorf("rc = %d, want %d", rc, tt.wantRC)
+			}
+		})
+	}
+}
+
+// TestNodeCommandScript runs the script through a real shell, which is what
+// pins the property the "$@" form exists for: the arguments reach the command
+// unchanged, including an IPv6 target that is also a glob pattern.
+func TestNodeCommandScript(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skipf("no shell available: %v", err)
+	}
+
+	for _, tt := range []struct {
+		name    string
+		cmd     []string
+		wantOut string
+		wantRC  int
+	}{{
+		name: "an IPv6 host:port is not glob expanded",
+		cmd:  []string{"echo", "[fd2e:6f44:5dd8:c956::17]:32123/clientip"},
+		// echo's own trailing newline survives; only the one printed in front
+		// of the marker is dropped.
+		wantOut: "[fd2e:6f44:5dd8:c956::17]:32123/clientip\n",
+		wantRC:  0,
+	}, {
+		name:    "an argument with spaces stays one argument",
+		cmd:     []string{"printf", "%s|", "a b", "c"},
+		wantOut: "a b|c|",
+		wantRC:  0,
+	}, {
+		name:    "a glob is not expanded against the working directory",
+		cmd:     []string{"echo", "*"},
+		wantOut: "*\n",
+		wantRC:  0,
+	}, {
+		name:   "the command's exit code is carried out",
+		cmd:    []string{"sh", "-c", "exit 28"},
+		wantRC: 28,
+	}} {
+		t.Run(tt.name, func(t *testing.T) {
+			args := append([]string{"-c", nodeCommandScript, "sh"}, tt.cmd...)
+			stdout, err := exec.Command(sh, args...).Output()
+			if err != nil {
+				t.Fatalf("the wrapper itself must succeed, got %v", err)
+			}
+			out, rc, ok := splitNodeCommandExitCode(string(stdout))
+			if !ok {
+				t.Fatalf("no exit code marker in %q", stdout)
+			}
+			if rc != tt.wantRC {
+				t.Errorf("rc = %d, want %d", rc, tt.wantRC)
+			}
+			if out != tt.wantOut {
+				t.Errorf("out = %q, want %q", out, tt.wantOut)
 			}
 		})
 	}
