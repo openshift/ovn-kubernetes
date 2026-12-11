@@ -1844,6 +1844,11 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 		// built in BeforeAll, since their subnets come from a cluster wide
 		// allocator, so this can only be decided there.
 		var managedRouting bool
+		// attempts are the connectivity probes the running spec issued, in
+		// order, recorded for the debug dump of a failed spec. The last one
+		// is the one that failed, since the assertion aborts the spec. See
+		// netdebug.go.
+		var attempts []*connectivityAttempt
 		ginkgo.Context("", ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
 			ginkgo.BeforeAll(func(ctx ginkgo.SpecContext) {
 				ginkgo.By("Configuring primary UDN namespaces")
@@ -2331,6 +2336,67 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 				podNetDefault, svcNodePortNetDefault, svcNodePortETPLocalDefault = nil, nil, nil
 			})
 
+			// Collect the network state behind a failure while it is still
+			// there. This container is Ordered with ContinueOnFailure and
+			// keeps its namespaces out of the framework's per spec cleanup,
+			// so at this point the networks, pods and services of the run
+			// are all still up and the failing flow can be replayed under
+			// tcpdump. Everything lands in the directory CI exports, see
+			// netdebug.go. Runs before the framework's own AfterEach, which
+			// is registered on the enclosing container.
+			ginkgo.AfterEach(func() {
+				specAttempts := attempts
+				attempts = nil
+				if !ginkgo.CurrentSpecReport().Failed() {
+					return
+				}
+				// The assertion aborts the spec, so the probe that failed is
+				// the last one recorded.
+				var attempt *connectivityAttempt
+				if len(specAttempts) > 0 {
+					attempt = specAttempts[len(specAttempts)-1]
+				}
+				var nodeItems []corev1.Node
+				if nodes != nil {
+					nodeItems = nodes.Items
+				}
+				pods := append([]*corev1.Pod{}, podsNetA...)
+				pods = append(pods, podNetB, podNetDefault)
+				for _, a := range specAttempts {
+					a.clientNode = clientNodeName(f, a.clientName, a.clientNamespace)
+					a.targetNode = targetNodeName(nodes, pods, a.target)
+				}
+				var namespaces []string
+				for _, namespace := range []*corev1.Namespace{udnNamespaceA, udnNamespaceB, defaultNetNamespace} {
+					if namespace != nil {
+						namespaces = append(namespaces, namespace.Name)
+					}
+				}
+				notes := fmt.Sprintf("managed routing: %t\ngateway mode local: %t\n", managedRouting, isLocalGWModeEnabled())
+				for i, cudn := range []*udnv1.ClusterUserDefinedNetwork{cudnA, cudnB} {
+					if cudn == nil {
+						continue
+					}
+					spec, err := json.Marshal(cudn.Spec.Network)
+					if err != nil {
+						continue
+					}
+					notes += fmt.Sprintf("network %s: %s = %s\n", string(rune('A'+i)), cudn.Name, spec)
+				}
+				if ra != nil {
+					notes += fmt.Sprintf("RouteAdvertisements created by the test: %s\n", ra.Name)
+				}
+
+				dumpNetworkDebug(f, currentSpecLabel(), netDebugInput{
+					nodes:       nodeItems,
+					namespaces:  namespaces,
+					pods:        pods,
+					attempt:     attempt,
+					allAttempts: specAttempts,
+					extraNotes:  notes,
+				})
+			})
+
 			nodePortServiceTarget := func(ipFamily utilnet.IPFamily, nodeName string, svc *corev1.Service) string {
 				node, err := f.ClientSet.CoreV1().Nodes().Get(context.TODO(), nodeName, metav1.GetOptions{})
 				framework.ExpectNoError(err)
@@ -2376,6 +2442,21 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 					}
 					for _, ipFamily := range getSupportedIPFamiliesSlice(f.ClientSet) {
 						clientName, clientNamespace, dst, expectedOutput, expectErr := connInfo(ipFamily)
+						// Remember what is about to be probed. The assertion
+						// below aborts the spec on failure, so the AfterEach
+						// that collects the debug dump has no other way of
+						// knowing which flow to replay and capture.
+						// The nodes behind the two ends are resolved in the
+						// AfterEach instead of here: that costs an API call
+						// and only a failing spec ever needs it.
+						attempts = append(attempts, &connectivityAttempt{
+							clientNamespace: clientNamespace,
+							clientName:      clientName,
+							target:          dst,
+							expectedOutput:  expectedOutput,
+							expectErr:       expectErr,
+							curlCmd:         "curl -g -q -s -v --max-time 1 --insecure " + dst,
+						})
 						asyncAssertion := gomega.Eventually
 						timeout := time.Second * 30
 						if expectErr {
