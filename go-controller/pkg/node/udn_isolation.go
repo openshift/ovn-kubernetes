@@ -465,6 +465,7 @@ func podNeedsUpdate(oldObj, newObj *corev1.Pod) bool {
 	}
 	// react to pod IP changes
 	return !reflect.DeepEqual(oldObj.Status, newObj.Status) ||
+		(oldObj.DeletionTimestamp == nil) != (newObj.DeletionTimestamp == nil) ||
 		oldObj.Annotations[types.OvnPodAnnotationName] != newObj.Annotations[types.OvnPodAnnotationName] ||
 		oldObj.Annotations[util.UDNOpenPortsAnnotationName] != newObj.Annotations[util.UDNOpenPortsAnnotationName]
 }
@@ -482,6 +483,10 @@ func (m *UDNHostIsolationManager) reconcilePod(key string) error {
 			return m.updateWithPodInfo(key, &podInfo{})
 		}
 		return fmt.Errorf("failed to fetch pod %s in namespace %s", name, namespace)
+	}
+	// Terminal or terminating pods no longer need host isolation entries.
+	if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		return m.updateWithPodInfo(key, &podInfo{})
 	}
 	pi, parseErr, err := m.getPodInfo(key, pod)
 	if err != nil {

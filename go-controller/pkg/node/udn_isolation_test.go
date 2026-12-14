@@ -380,6 +380,23 @@ add rule inet ovn-kubernetes udn-isolation ip6 daddr @udn-pod-default-ips-v6 dro
 			Expect(err).NotTo(HaveOccurred())
 		})
 
+		It("on pod completion", func() {
+			pod := newPodWithIPs(nadNamespace, "pod1", true, []string{"1.1.1.1"})
+			pod.Status.Phase = corev1.PodRunning
+			start(pod)
+			Expect(nodenft.MatchNFTRules(getExpectedDump([]string{"1.1.1.1"}, nil), nft.Dump())).To(Succeed())
+
+			pod, err := fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Get(context.TODO(), pod.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			pod.Status.Phase = corev1.PodSucceeded
+			_, err = fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Update(context.TODO(), pod, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			Eventually(func() error {
+				return nodenft.MatchNFTRules(getExpectedDump(nil, nil), nft.Dump())
+			}).Should(Succeed())
+		})
+
 		It("on pod add", func() {
 			start(
 				newPodWithIPs(nadNamespace, "pod1", true, []string{"1.1.1.1", "2014:100:200::1"}))
