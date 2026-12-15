@@ -79,6 +79,11 @@ func (in NoOverlayConfig) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in Route) OpenAPIModelName() string {
+	return "com.github.ovn-kubernetes.ovn-kubernetes.go-controller.pkg.crd.userdefinednetwork.v1.Route"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in UserDefinedNetwork) OpenAPIModelName() string {
 	return "com.github.ovn-kubernetes.ovn-kubernetes.go-controller.pkg.crd.userdefinednetwork.v1.UserDefinedNetwork"
 }

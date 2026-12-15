@@ -218,6 +218,12 @@ func renderCNINetworkConfig(networkName, nadName string, spec SpecGetter, uplink
 		if cfg.VLAN != nil && cfg.VLAN.Access != nil {
 			netConfSpec.VLANID = int(cfg.VLAN.Access.ID)
 		}
+		netConfSpec.NTP = cfg.NTP
+		netConfSpec.DefaultGatewayIPs = ipString(cfg.DefaultGatewayIPs)
+		netConfSpec.DNS.Nameservers = ipSlice(cfg.DNSServers)
+		netConfSpec.DNS.Search = cfg.SearchDomains
+		netConfSpec.Routes = renderRoutes(cfg.Routes)
+
 	}
 
 	if spec.GetTransport() == userdefinednetworkv1.TransportOptionEVPN {
@@ -324,6 +330,11 @@ func renderCNINetworkConfig(networkName, nadName string, spec SpecGetter, uplink
 		cniNetConf["macSecurityMode"] = netConfSpec.MACSecurityMode
 	}
 
+	cniNetConf["defaultGatewayIPs"] = netConfSpec.DefaultGatewayIPs
+	cniNetConf["ntp"] = netConfSpec.NTP
+	cniNetConf["dns"] = netConfSpec.DNS
+	cniNetConf["routes"] = netConfSpec.Routes
+
 	return cniNetConf, nil
 }
 
@@ -428,6 +439,25 @@ func ipString(ips userdefinednetworkv1.DualStackIPs) string {
 		ipStrings = append(ipStrings, string(ip))
 	}
 	return strings.Join(ipStrings, ",")
+}
+
+func ipSlice(ips []userdefinednetworkv1.IP) []string {
+	var ipSlice []string
+	for _, ip := range ips {
+		ipSlice = append(ipSlice, string(ip))
+	}
+	return ipSlice
+}
+
+func renderRoutes(routes []userdefinednetworkv1.Route) []ovncnitypes.Route {
+	var netconfRoutes []ovncnitypes.Route
+	for _, route := range routes {
+		netconfRoutes = append(netconfRoutes, ovncnitypes.Route{
+			Prefix:  string(route.Prefix),
+			NextHop: string(route.NextHop),
+		})
+	}
+	return netconfRoutes
 }
 
 // renderEVPNConfig converts the EVPN configuration from the spec into the CNI EVPNConfig format.

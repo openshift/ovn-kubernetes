@@ -34,6 +34,11 @@ var (
 	ErrorUnsupportedIPAMKey     = errors.New("IPAM key is not supported. Use OVN-K provided IPAM via the `subnets` attribute")
 )
 
+type Route struct {
+	Prefix  net.IPNet
+	NextHop net.IP
+}
+
 // NetInfo exposes read-only information about a network.
 type NetInfo interface {
 	// static information, not expected to change.
@@ -58,6 +63,10 @@ type NetInfo interface {
 	AllowsPersistentIPs() bool
 	PhysicalNetworkName() string
 	MACSecurityMode() string
+	DNSServers() []string
+	NTP() string
+	SearchDomains() []string
+	Routes() []Route
 	Transport() string
 	OutboundSNAT() string
 	EVPNVTEPName() string
@@ -749,6 +758,22 @@ func (nInfo *DefaultNetInfo) IPAMType() string {
 	return ""
 }
 
+func (nInfo *DefaultNetInfo) NTP() string {
+	return ""
+}
+
+func (nInfo *DefaultNetInfo) DNSServers() []string {
+	return []string{}
+}
+
+func (nInfo *DefaultNetInfo) SearchDomains() []string {
+	return []string{}
+}
+
+func (nInfo *DefaultNetInfo) Routes() []Route {
+	return []Route{}
+}
+
 // userDefinedNetInfo holds the network name information for a User Defined Network if non-nil
 type userDefinedNetInfo struct {
 	mutableNetInfo
@@ -760,6 +785,10 @@ type userDefinedNetInfo struct {
 	topology           string
 	mtu                int
 	vlan               uint
+	ntp                string
+	dnsServers         []string
+	searchDomains      []string
+	routes             []Route
 	allowPersistentIPs bool
 
 	ipv4mode, ipv6mode    bool
@@ -921,6 +950,22 @@ func (nInfo *userDefinedNetInfo) Vlan() uint {
 	return nInfo.vlan
 }
 
+func (nInfo *userDefinedNetInfo) NTP() string {
+	return nInfo.ntp
+}
+
+func (nInfo *userDefinedNetInfo) DNSServers() []string {
+	return nInfo.dnsServers
+}
+
+func (nInfo *userDefinedNetInfo) SearchDomains() []string {
+	return nInfo.searchDomains
+}
+
+func (nInfo *userDefinedNetInfo) Routes() []Route {
+	return nInfo.routes
+}
+
 // AllowsPersistentIPs returns the defaultNetConfInfo's AllowPersistentIPs value
 func (nInfo *userDefinedNetInfo) AllowsPersistentIPs() bool {
 	return nInfo.allowPersistentIPs
@@ -1015,7 +1060,7 @@ func (nInfo *userDefinedNetInfo) Uplink() string {
 }
 
 func (nInfo *userDefinedNetInfo) GetNodeGatewayIP(hostSubnet *net.IPNet) *net.IPNet {
-	if IsPreconfiguredUDNAddressesEnabled() && nInfo.TopologyType() == types.Layer2Topology && nInfo.IsPrimaryNetwork() {
+	if (IsPreconfiguredUDNAddressesEnabled() && nInfo.TopologyType() == types.Layer2Topology && nInfo.IsPrimaryNetwork()) || nInfo.TopologyType() == types.LocalnetTopology {
 		isIPV6 := knet.IsIPv6CIDR(hostSubnet)
 		gwIP, _ := MatchFirstIPFamily(isIPV6, nInfo.defaultGatewayIPs)
 		return &net.IPNet{
@@ -1251,6 +1296,10 @@ func (nInfo *userDefinedNetInfo) copy() *userDefinedNetInfo {
 		uplink:                nInfo.uplink,
 		ipamType:              nInfo.ipamType,
 		macSecurityMode:       nInfo.macSecurityMode,
+		ntp:                   nInfo.ntp,
+		dnsServers:            nInfo.dnsServers,
+		searchDomains:         nInfo.searchDomains,
+		routes:                nInfo.routes,
 	}
 	// copy mutables
 	c.mutableNetInfo.copyFrom(&nInfo.mutableNetInfo)
@@ -1381,6 +1430,20 @@ func newLocalnetNetConfInfo(netconf *ovncnitypes.NetConf) (MutableNetInfo, error
 		return nil, err
 	}
 
+	defaultGatewayIPs, err := ParseIPList(netconf.DefaultGatewayIPs)
+	if err != nil {
+		return nil, err
+	}
+
+	routes := []Route{}
+	for _, netconfRoute := range netconf.Routes {
+		route, err := parseRoute(netconfRoute)
+		if err != nil {
+			return nil, err
+		}
+		routes = append(routes, *route)
+	}
+
 	ni := &userDefinedNetInfo{
 		netName:             netconf.Name,
 		topology:            types.LocalnetTopology,
@@ -1388,6 +1451,11 @@ func newLocalnetNetConfInfo(netconf *ovncnitypes.NetConf) (MutableNetInfo, error
 		mtu:                 netconf.MTU,
 		vlan:                uint(netconf.VLANID),
 		allowPersistentIPs:  netconf.AllowPersistentIPs,
+		defaultGatewayIPs:   defaultGatewayIPs,
+		ntp:                 netconf.NTP,
+		dnsServers:          netconf.DNS.Nameservers,
+		searchDomains:       netconf.DNS.Search,
+		routes:              routes,
 		physicalNetworkName: netconf.PhysicalNetworkName,
 		uplink:              netconf.Uplink,
 		ipamType:            netconf.IPAM.Type,
@@ -1405,6 +1473,21 @@ func newLocalnetNetConfInfo(netconf *ovncnitypes.NetConf) (MutableNetInfo, error
 		ni.ipv4mode = true
 	}
 	return ni, nil
+}
+
+func parseRoute(netconfRoute ovncnitypes.Route) (*Route, error) {
+	_, prefix, err := net.ParseCIDR(netconfRoute.Prefix)
+	if err != nil {
+		return nil, fmt.Errorf("invalid netconf route prefix %q: %w", netconfRoute.Prefix, err)
+	}
+	nextHop := net.ParseIP(netconfRoute.NextHop)
+	if nextHop == nil {
+		return nil, fmt.Errorf("invalid netconf route nextHop %q", netconfRoute.NextHop)
+	}
+	return &Route{
+		Prefix:  *prefix,
+		NextHop: nextHop,
+	}, nil
 }
 
 // parseNetworkSubnets parses network subnets based on the topology, returns nil if subnets is an empty string
@@ -1783,8 +1866,8 @@ func ValidateNetConf(nadName string, netconf *ovncnitypes.NetConf) error {
 		return fmt.Errorf("reservedSubnets is only supported for layer2 topology")
 	}
 
-	if netconf.DefaultGatewayIPs != "" && netconf.Topology != types.Layer2Topology {
-		return fmt.Errorf("defaultGatewayIPs is only supported for layer2 topology")
+	if netconf.DefaultGatewayIPs != "" && netconf.Topology != types.Layer2Topology && netconf.Topology != types.LocalnetTopology {
+		return fmt.Errorf("defaultGatewayIPs is only supported for layer2 or localnet topology")
 	}
 
 	if netconf.TransitSubnet == "" && netconf.Role == types.NetworkRolePrimary && netconf.Topology == types.Layer2Topology {

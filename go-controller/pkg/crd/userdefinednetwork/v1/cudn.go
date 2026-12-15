@@ -254,6 +254,22 @@ type LocalnetConfig struct {
 	//
 	// +optional
 	MACSecurity *MACSecurityConfig `json:"macSecurity,omitempty"`
+
+	// +optional
+	DefaultGatewayIPs DualStackIPs `json:"gateways,omitempty"`
+	// +optional
+	// +kubebuilder:validation:MaxItems=16
+	// +listType=atomic
+	DNSServers []IP `json:"dnsServers,omitempty"`
+	// +optional
+	// +kubebuilder:validation:MaxItems=100
+	// +listType=atomic
+	Routes []Route `json:"routes,omitempty"`
+	// +optional
+	// +listType=atomic
+	SearchDomains []string `json:"searchDomains,omitempty"`
+	// +optional
+	NTP string `json:"ntp,omitempty"`
 }
 
 // AccessVLANConfig describes an access VLAN configuration.

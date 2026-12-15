@@ -187,7 +187,19 @@ var schemaYAML = typed.YAMLObject(`types:
 - name: com.github.ovn-kubernetes.ovn-kubernetes.go-controller.pkg.crd.userdefinednetwork.v1.LocalnetConfig
   map:
     fields:
+    - name: dnsServers
+      type:
+        list:
+          elementType:
+            scalar: string
+          elementRelationship: atomic
     - name: excludeSubnets
+      type:
+        list:
+          elementType:
+            scalar: string
+          elementRelationship: atomic
+    - name: gateways
       type:
         list:
           elementType:
@@ -202,6 +214,9 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: mtu
       type:
         scalar: numeric
+    - name: ntp
+      type:
+        scalar: string
     - name: physicalNetworkName
       type:
         scalar: string
@@ -210,6 +225,18 @@ var schemaYAML = typed.YAMLObject(`types:
       type:
         scalar: string
       default: ""
+    - name: routes
+      type:
+        list:
+          elementType:
+            namedType: com.github.ovn-kubernetes.ovn-kubernetes.go-controller.pkg.crd.userdefinednetwork.v1.Route
+          elementRelationship: atomic
+    - name: searchDomains
+      type:
+        list:
+          elementType:
+            scalar: string
+          elementRelationship: atomic
     - name: subnets
       type:
         list:
@@ -274,6 +301,17 @@ var schemaYAML = typed.YAMLObject(`types:
         scalar: string
       default: ""
     - name: routing
+      type:
+        scalar: string
+      default: ""
+- name: com.github.ovn-kubernetes.ovn-kubernetes.go-controller.pkg.crd.userdefinednetwork.v1.Route
+  map:
+    fields:
+    - name: nexthop
+      type:
+        scalar: string
+      default: ""
+    - name: prefix
       type:
         scalar: string
       default: ""

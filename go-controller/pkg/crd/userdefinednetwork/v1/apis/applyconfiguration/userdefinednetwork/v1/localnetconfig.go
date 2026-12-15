@@ -80,7 +80,12 @@ type LocalnetConfigApplyConfiguration struct {
 	// When set, OVN-Kubernetes will apply VLAN configuration to the SDN infra and to the connected pods.
 	VLAN *VLANConfigApplyConfiguration `json:"vlan,omitempty"`
 	// macSecurity configures MAC spoof protection on the network's logical switch ports.
-	MACSecurity *MACSecurityConfigApplyConfiguration `json:"macSecurity,omitempty"`
+	MACSecurity       *MACSecurityConfigApplyConfiguration `json:"macSecurity,omitempty"`
+	DefaultGatewayIPs *userdefinednetworkv1.DualStackIPs   `json:"gateways,omitempty"`
+	DNSServers        []userdefinednetworkv1.IP            `json:"dnsServers,omitempty"`
+	Routes            []RouteApplyConfiguration            `json:"routes,omitempty"`
+	SearchDomains     []string                             `json:"searchDomains,omitempty"`
+	NTP               *string                              `json:"ntp,omitempty"`
 }
 
 // LocalnetConfigApplyConfiguration constructs a declarative configuration of the LocalnetConfig type for use with
@@ -152,5 +157,54 @@ func (b *LocalnetConfigApplyConfiguration) WithVLAN(value *VLANConfigApplyConfig
 // If called multiple times, the MACSecurity field is set to the value of the last call.
 func (b *LocalnetConfigApplyConfiguration) WithMACSecurity(value *MACSecurityConfigApplyConfiguration) *LocalnetConfigApplyConfiguration {
 	b.MACSecurity = value
+	return b
+}
+
+// WithDefaultGatewayIPs sets the DefaultGatewayIPs field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the DefaultGatewayIPs field is set to the value of the last call.
+func (b *LocalnetConfigApplyConfiguration) WithDefaultGatewayIPs(value userdefinednetworkv1.DualStackIPs) *LocalnetConfigApplyConfiguration {
+	b.DefaultGatewayIPs = &value
+	return b
+}
+
+// WithDNSServers adds the given value to the DNSServers field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the DNSServers field.
+func (b *LocalnetConfigApplyConfiguration) WithDNSServers(values ...userdefinednetworkv1.IP) *LocalnetConfigApplyConfiguration {
+	for i := range values {
+		b.DNSServers = append(b.DNSServers, values[i])
+	}
+	return b
+}
+
+// WithRoutes adds the given value to the Routes field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the Routes field.
+func (b *LocalnetConfigApplyConfiguration) WithRoutes(values ...*RouteApplyConfiguration) *LocalnetConfigApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithRoutes")
+		}
+		b.Routes = append(b.Routes, *values[i])
+	}
+	return b
+}
+
+// WithSearchDomains adds the given value to the SearchDomains field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the SearchDomains field.
+func (b *LocalnetConfigApplyConfiguration) WithSearchDomains(values ...string) *LocalnetConfigApplyConfiguration {
+	for i := range values {
+		b.SearchDomains = append(b.SearchDomains, values[i])
+	}
+	return b
+}
+
+// WithNTP sets the NTP field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the NTP field is set to the value of the last call.
+func (b *LocalnetConfigApplyConfiguration) WithNTP(value string) *LocalnetConfigApplyConfiguration {
+	b.NTP = &value
 	return b
 }

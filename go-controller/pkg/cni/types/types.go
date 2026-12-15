@@ -10,6 +10,11 @@ import (
 	cnitypes "github.com/containernetworking/cni/pkg/types"
 )
 
+type Route struct {
+	Prefix  string `json:"prefix,omitempty"`
+	NextHop string `json:"nextHop,omitempty"`
+}
+
 // NetConf is CNI NetConf with DeviceID
 type NetConf struct {
 	cnitypes.NetConf
@@ -74,7 +79,10 @@ type NetConf struct {
 	// It allows for having IP allocations that outlive the pod for which
 	// they are originally created - e.g. a KubeVirt VM's migration, or
 	// restart.
-	AllowPersistentIPs bool `json:"allowPersistentIPs,omitempty"`
+	NTP string `json:"ntp,omitempty"`
+	//NOTE: dns servers and search domain are already include as part of DNS cni field
+	Routes             []Route `json:"routes,omitempty"`
+	AllowPersistentIPs bool    `json:"allowPersistentIPs,omitempty"`
 
 	// PhysicalNetworkName indicates the name of the physical network to which
 	// the OVN overlay will connect. Only applies to `localnet` topologies.

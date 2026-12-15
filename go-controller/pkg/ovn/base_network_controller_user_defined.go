@@ -994,11 +994,18 @@ func getClusterNodesDestinationBasedSNATMatch(ipFamily utilnet.IPFamily, address
 }
 
 func (bsnc *BaseUserDefinedNetworkController) requireDHCP(pod *corev1.Pod) bool {
-	// Configure DHCP only for kubevirt VMs layer2 primary udn with subnets
-	return kubevirt.IsPodOwnedByVirtualMachine(pod) &&
-		util.IsNetworkSegmentationSupportEnabled() &&
-		bsnc.IsPrimaryNetwork() &&
-		bsnc.TopologyType() == types.Layer2Topology
+	// Configure DHCP only for kubevirt VMs layer2 primary udn and secondary
+	// layer2/localnet with subnets
+	if !kubevirt.IsPodOwnedByVirtualMachine(pod) || !util.IsNetworkSegmentationSupportEnabled() {
+		return false
+	}
+	if bsnc.IsPrimaryNetwork() && bsnc.TopologyType() == types.Layer2Topology {
+		return true
+	}
+	if !bsnc.IsPrimaryNetwork() && len(bsnc.Subnets()) > 0 {
+		return true
+	}
+	return false
 }
 
 func (bsnc *BaseUserDefinedNetworkController) setPodLogicalSwitchPortAddressesAndEnabledField(

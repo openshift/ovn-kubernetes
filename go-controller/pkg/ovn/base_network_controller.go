@@ -1249,21 +1249,56 @@ func (bnc *BaseNetworkController) GetSamplingConfig() *libovsdbops.SamplingConfi
 func (bnc *BaseNetworkController) ensureDHCP(pod *corev1.Pod, podAnnotation *util.PodAnnotation, lsp *nbdb.LogicalSwitchPort) error {
 	opts := []kubevirt.DHCPConfigsOpt{}
 
-	ipv4DNSServer, ipv6DNSServer, err := kubevirt.RetrieveDNSServiceClusterIPs(bnc.watchFactory)
-	if err != nil {
-		return err
+	if bnc.IsPrimaryNetwork() || bnc.IsDefault() {
+		ipv4DNSServer, ipv6DNSServer, err := kubevirt.RetrieveDNSServiceClusterIPs(bnc.watchFactory)
+		if err != nil {
+			return err
+		}
+		opts = append(opts, kubevirt.WithIPv4DNSServer(ipv4DNSServer), kubevirt.WithIPv6DNSServer(ipv6DNSServer))
+		ipv4Gateway, _ := util.MatchFirstIPFamily(false /*ipv4*/, podAnnotation.Gateways)
+		if ipv4Gateway != nil {
+			opts = append(opts, kubevirt.WithIPv4Router(ipv4Gateway.String()))
+		}
 	}
 
-	ipv4Gateway, _ := util.MatchFirstIPFamily(false /*ipv4*/, podAnnotation.Gateways)
-	if ipv4Gateway != nil {
-		opts = append(opts, kubevirt.WithIPv4Router(ipv4Gateway.String()))
+	if bnc.TopologyType() == types.LocalnetTopology {
+		for _, subnet := range bnc.Subnets() {
+			gatewayIP := bnc.GetNodeGatewayIP(subnet.CIDR)
+			if utilnet.IsIPv4CIDR(gatewayIP) {
+				opts = append(opts, kubevirt.WithIPv4Router(gatewayIP.IP.String()))
+			}
+		}
+
+		if len(bnc.NTP()) > 0 {
+			opts = append(opts, kubevirt.WithIPv4NTP(bnc.NTP()))
+			//TODO: There is no NTP option at OVN for DHCPv6 although the standard support it
+			//      If really needed we need to open a jira for OVN
+		}
+
+		for _, dnsServer := range bnc.DNSServers() {
+			//TODO is ok to pass multiple of we have to pass a list to DHCPOptions
+			if utilnet.IsIPv4String(dnsServer) {
+				opts = append(opts, kubevirt.WithIPv4DNSServer(dnsServer))
+			} else {
+				opts = append(opts, kubevirt.WithIPv6DNSServer(dnsServer))
+			}
+		}
+
+		for _, searchDomain := range bnc.SearchDomains() {
+			//TODO is ok to pass multiple of we have to pass a list to DHCPOptions
+			// TODO we should pass the proper faimily depending on the type of cluster
+			opts = append(opts, kubevirt.WithIPv4DomainSearch(searchDomain), kubevirt.WithIPv6DomainSearch(searchDomain))
+		}
+
+		for _, route := range bnc.Routes() {
+			opts = append(opts, kubevirt.WithIPv4ClasslessRoute(route.Prefix.String(), route.NextHop.String()))
+
+		}
 	}
 
 	if bnc.MTU() > 0 {
 		opts = append(opts, kubevirt.WithIPv4MTU(bnc.MTU()))
 	}
-
-	opts = append(opts, kubevirt.WithIPv4DNSServer(ipv4DNSServer), kubevirt.WithIPv6DNSServer(ipv6DNSServer))
 
 	return kubevirt.EnsureDHCPOptionsForLSP(bnc.controllerName, bnc.nbClient, pod, podAnnotation.IPs, lsp, opts...)
 }

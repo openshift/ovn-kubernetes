@@ -258,6 +258,7 @@ spec:
                           It is not recommended to set this field without explicit need and understanding of the OVN network topology.
                           When omitted, an IP from the subnets field is used.
                         items:
+                          maxLength: 45
                           type: string
                           x-kubernetes-validations:
                           - message: IP is invalid
@@ -655,6 +656,16 @@ spec:
                   localnet:
                     description: Localnet is the Localnet topology configuration.
                     properties:
+                      dnsServers:
+                        items:
+                          maxLength: 45
+                          type: string
+                          x-kubernetes-validations:
+                          - message: IP is invalid
+                            rule: isIP(self)
+                        maxItems: 16
+                        type: array
+                        x-kubernetes-list-type: atomic
                       excludeSubnets:
                         description: |-
                           excludeSubnets is a list of CIDRs to be removed from the specified CIDRs in `subnets`.
@@ -677,6 +688,21 @@ spec:
                         minItems: 1
                         type: array
                         x-kubernetes-list-type: atomic
+                      gateways:
+                        items:
+                          maxLength: 45
+                          type: string
+                          x-kubernetes-validations:
+                          - message: IP is invalid
+                            rule: isIP(self)
+                        maxItems: 2
+                        minItems: 1
+                        type: array
+                        x-kubernetes-validations:
+                        - message: When 2 IPs are set, they must be from different
+                            IP families
+                          rule: size(self) != 2 || !isIP(self[0]) || !isIP(self[1])
+                            || ip(self[0]).family() != ip(self[1]).family()
                       ipam:
                         description: "ipam configurations for the network.\nipam is
                           optional. When omitted, `subnets` must be specified.\nWhen
@@ -767,6 +793,8 @@ spec:
                         maximum: 65536
                         minimum: 576
                         type: integer
+                      ntp:
+                        type: string
                       physicalNetworkName:
                         description: |-
                           physicalNetworkName points to the OVS bridge-mapping's network-name configured in the nodes, required.
@@ -789,6 +817,33 @@ spec:
                         enum:
                         - Secondary
                         type: string
+                      routes:
+                        items:
+                          properties:
+                            nexthop:
+                              maxLength: 45
+                              type: string
+                              x-kubernetes-validations:
+                              - message: IP is invalid
+                                rule: isIP(self)
+                            prefix:
+                              maxLength: 43
+                              type: string
+                              x-kubernetes-validations:
+                              - message: CIDR is invalid
+                                rule: isCIDR(self)
+                          required:
+                          - nexthop
+                          - prefix
+                          type: object
+                        maxItems: 100
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      searchDomains:
+                        items:
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
                       subnets:
                         description: |-
                           subnets is a list of subnets used for pods in this localnet network across the cluster.
