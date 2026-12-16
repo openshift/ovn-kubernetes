@@ -38,7 +38,6 @@ var (
 		"[Disabled:Unimplemented]": {
 			// Uplink is not supported on OpenShift.
 			"MAC binding mirroring for multiple UDNs on same uplink",
-			`Creating a static pod on a node Should successfully create then remove a static pod`,
 			// UDN test requires egress
 			`pod2Egress on a user defined primary network`,
 			`is isolated from the default network`,
@@ -46,8 +45,6 @@ var (
 			`EndpointSlices mirroring`,
 			// tied to KinD / container runtime
 			`e2e delete databases`,
-			`should provide Internet connection continuously when ovnkube-node pod is killed`,
-			`should provide Internet connection continuously when all pods are killed on node running leader`,
 			// refactor to give pod sufficient privs for tcpdump
 			`should be able to receive multicast IGMP query`,
 			// refactor to give pod sufficient privs

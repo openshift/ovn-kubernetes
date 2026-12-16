@@ -1072,7 +1072,7 @@ var AppendedAnnotations = map[string]string{
 
 	"ClusterNetworkConnect ValidatingAdmissionPolicy should reject regular user modifying or removing network-connect-subnet annotation": "[Disabled:Unimplemented]",
 
-	"Creating a static pod on a node Should successfully create then remove a static pod": "[Disabled:Unimplemented]",
+	"Creating a static pod on a node Should successfully create then remove a static pod": "[Suite:ovn-kubernetes/conformance/parallel]",
 
 	"DPU host node deletion restarts the DPU-side ovnkube-node and re-initializes the node once it is registered again [Serial]": "[Suite:ovn-kubernetes/conformance/serial]",
 
@@ -2002,9 +2002,9 @@ var AppendedAnnotations = map[string]string{
 
 	"e2e control plane should provide Internet connection continuously when all ovnkube-control-plane pods are killed": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"e2e control plane should provide Internet connection continuously when all pods are killed on node running leader instance of ovnkube-control-plane": "[Disabled:Unimplemented]",
+	"e2e control plane should provide Internet connection continuously when all pods are killed on node running leader instance of ovnkube-control-plane": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"e2e control plane should provide Internet connection continuously when ovnkube-node pod is killed": "[Disabled:Unimplemented]",
+	"e2e control plane should provide Internet connection continuously when ovnkube-node pod is killed": "[Suite:ovn-kubernetes/conformance/parallel]",
 
 	"e2e control plane should provide Internet connection continuously when pod running leader instance of ovnkube-control-plane is killed": "[Suite:ovn-kubernetes/conformance/parallel]",
 

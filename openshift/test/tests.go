@@ -24,6 +24,8 @@ var InformingTests = []string{
 	"[ovn-kubernetes-ote][sig-network] e2e br-int flow monitoring export validation Should validate flow data of br-int is sent to an external gateway with netflow v5 [Suite:ovn-kubernetes/conformance/parallel]",
 	"[ovn-kubernetes-ote][sig-network] e2e br-int flow monitoring export validation Should validate flow data of br-int is sent to an external gateway with sflow [Suite:ovn-kubernetes/conformance/parallel]",
 	"[ovn-kubernetes-ote][sig-network] e2e control plane should provide Internet connection continuously when all ovnkube-control-plane pods are killed [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e control plane should provide Internet connection continuously when ovnkube-node pod is killed [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e control plane should provide Internet connection continuously when all pods are killed on node running leader instance of ovnkube-control-plane [Suite:ovn-kubernetes/conformance/parallel]",
 	"[ovn-kubernetes-ote][sig-network] e2e control plane should provide Internet connection continuously when pod running leader instance of ovnkube-control-plane is killed [Suite:ovn-kubernetes/conformance/parallel]",
 	"[ovn-kubernetes-ote][sig-network] e2e control plane should provide connection to external host by DNS name from a pod [Suite:ovn-kubernetes/conformance/parallel]",
 	"[ovn-kubernetes-ote][sig-network] e2e control plane test node readiness according to its defaults interface MTU size should get node not ready with a too small MTU [Suite:ovn-kubernetes/conformance/parallel]",
@@ -37,6 +39,7 @@ var InformingTests = []string{
 	"[ovn-kubernetes-ote][sig-network] e2e network policy hairpinning validation Should validate the hairpinned traffic is always allowed [Suite:ovn-kubernetes/conformance/parallel]",
 	"[ovn-kubernetes-ote][sig-network] test e2e inter-node connectivity between worker nodes Should validate connectivity within a namespace of pods on separate nodes [Suite:ovn-kubernetes/conformance/parallel]",
 	"[ovn-kubernetes-ote][sig-network] test e2e pod connectivity to host addresses Should validate connectivity from a pod to a non-node host address on same node [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] Creating a static pod on a node Should successfully create then remove a static pod [Suite:ovn-kubernetes/conformance/parallel]",
 	// The NetworkSegmentation NodePort service E2E is perma failing.
 	"[Feature:NetworkSegmentation][ovn-kubernetes-ote][sig-network] Network Segmentation: services on a user defined primary network should be reachable through their cluster IP, node port and load balancer L2 primary UDN with custom network, cluster-networked pods, NodePort service [Suite:ovn-kubernetes/conformance/parallel]",
 	// EgressIP flaky tests on baremetal cluster
