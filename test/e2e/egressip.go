@@ -388,9 +388,27 @@ func targetExternalContainerAndTest(externalContainer infraapi.ExternalContainer
 		framework.Fail("target container IP is not set")
 	}
 	URL := net.JoinHostPort(targetIP, externalContainer.GetPortStr()) + aghHostNetexecSrcIPPath
+	traceBindings := expectSuccess && externalContainer.Network != nil && externalContainer.Network.Name() == "ovnk-e2e-isolated"
+	var firstError time.Time
+	var sampledAgain bool
 
 	return func() (bool, error) {
 		clientStdOut, err := e2ekubectl.RunKubectl(podNamespace, "exec", podName, "--", "curl", "--connect-timeout", "2", URL)
+		if traceBindings {
+			switch {
+			case err != nil && firstError.IsZero():
+				firstError = time.Now()
+				framework.Logf("EIP-MAC first error expectedSrc=%v err=%v", verifyIPs, err)
+				logEgressIPBindings(podNamespace, podName, targetIP, "first-error")
+			case err != nil && !sampledAgain && time.Since(firstError) >= 90*time.Second:
+				sampledAgain = true
+				logEgressIPBindings(podNamespace, podName, targetIP, "still-failing")
+			case err == nil && !firstError.IsZero():
+				framework.Logf("EIP-MAC first reply after %s src=%q", time.Since(firstError), strings.TrimSpace(clientStdOut))
+				logEgressIPBindings(podNamespace, podName, targetIP, "first-reply")
+				traceBindings = false
+			}
+		}
 		if err != nil {
 			if !expectSuccess {
 				// curl should timeout with a string containing this error, and this should be the case if we expect a failure
@@ -424,6 +442,43 @@ func targetExternalContainerAndTest(externalContainer infraapi.ExternalContainer
 		}
 		return true, nil
 	}
+}
+
+// The pod and the active egress gateway can be in different zones. Read each
+// zone's binding for the recycled target IP without probing it or forcing ARP.
+func logEgressIPBindings(namespace, podName, targetIP, phase string) {
+	prefix := fmt.Sprintf("EIP-MAC phase=%s pod=%s/%s target=%s", phase, namespace, podName, targetIP)
+	ovnNS := deploymentconfig.Get().OVNKubernetesNamespace()
+	// Bound the time taken from the connectivity poll even if a node is down.
+	deadline := time.Now().Add(5 * time.Second)
+	run := func(ns string, args ...string) (string, error) {
+		return e2ekubectl.NewKubectlCommand(ns, args...).WithTimeout(time.After(time.Until(deadline))).Exec()
+	}
+	pods, err := run(ovnNS, "get", "pods", "-l", "app=ovnkube-node", "--no-headers",
+		"-o", "custom-columns=NODE:.spec.nodeName,POD:.metadata.name")
+	if err != nil || strings.TrimSpace(pods) == "" {
+		framework.Logf("%s no OVN pods found err=%v", prefix, err)
+		return
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		node, err := run(namespace, "get", "pod", podName, "-o", "jsonpath={.spec.nodeName}")
+		framework.Logf("%s sourceNode=%s err=%v", prefix, node, err)
+	})
+	for line := range strings.Lines(pods) {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			framework.Logf("%s unexpected OVN pod row %q", prefix, line)
+			continue
+		}
+		wg.Go(func() {
+			out, err := run(ovnNS, "exec", fields[1], "-c", "sbdb", "--", "ovn-sbctl", "--timeout=3",
+				"--format=csv", "--no-headings", "--data=bare", "--columns=logical_port,ip,mac,timestamp",
+				"find", "MAC_Binding", fmt.Sprintf("ip=%q", targetIP))
+			framework.Logf("%s node=%s bindings=%q err=%v", prefix, fields[0], strings.TrimSpace(out), err)
+		})
+	}
+	wg.Wait()
 }
 
 // targetExternalContainerOrBGPServerAndTest returns a poll ConditionFunc verifying that a pod with NO
