@@ -19,9 +19,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/allocators"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/engine/container/network"
@@ -119,6 +121,14 @@ func (f *isolatedContainers) create(ec api.ExternalContainer, base *baseContextP
 			isolatedEC.IPv6 = ip.String()
 		}
 	}
+	// A gateway can retain the previous container's MAC after the next
+	// spec reuses its IP. Keep the same MAC across those recreations.
+	address := isolatedEC.IPv4
+	if address == "" {
+		address = isolatedEC.IPv6
+	}
+	mac := util.IPAddrToHWAddr(net.ParseIP(address))
+	isolatedEC.RuntimeArgs = slices.Concat(isolatedEC.RuntimeArgs, []string{"--mac-address", mac.String()})
 	created, err := base.CreateExternalContainer(isolatedEC)
 	if err != nil {
 		return created, wrap(err)
