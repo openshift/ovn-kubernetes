@@ -900,6 +900,72 @@ var AppendedAnnotations = map[string]string{
 
 	"BGP: isolation between advertised networks Layer3 connectivity between networks pod to pod on the same network and same node should work": "[Disabled:Unimplemented]",
 
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks UDN pod to a different node should work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks UDN pod to local node should not work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks [ETP=Cluster] UDN pod to a different node nodeport service in default network should work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks [ETP=Cluster] UDN pod to a different node nodeport service in different UDN network should work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks [ETP=Cluster] UDN pod to a different node nodeport service in same UDN network with backend on a different node should work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks [ETP=Cluster] UDN pod to a different node nodeport service in same UDN network with backend on client node should work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks [ETP=Cluster] UDN pod to a different node nodeport service in same UDN network with backend on nodeport node should work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks [ETP=Cluster] UDN pod to a nodeport service in a different UDN network via a node where that network is not active should not work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks [ETP=Cluster] UDN pod to the same node nodeport service in default network should not work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks [ETP=Cluster] UDN pod to the same node nodeport service in different UDN network should only work for IPv6": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks [ETP=Cluster] UDN pod to the same node nodeport service in same UDN network should work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks [ETP=LOCAL] Default network pod to different node nodeport service in UDN network should work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks [ETP=LOCAL] Default network pod to same node nodeport service in UDN network should not work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks [ETP=LOCAL] UDN pod to a different node nodeport service in default network should work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks [ETP=LOCAL] UDN pod to a different node nodeport service in different UDN network should work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks [ETP=LOCAL] UDN pod to a different node nodeport service in same UDN network should work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks [ETP=LOCAL] UDN pod to the same node nodeport service in default network should not work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks [ETP=LOCAL] UDN pod to the same node nodeport service in different UDN network should only work for IPv6 in SGW": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks [ETP=LOCAL] UDN pod to the same node nodeport service in same UDN network should work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks host to a different node UDN pod should not work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks host to a local UDN pod should not work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks pod in the UDN should be able to access a service in the same network": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks pod in the UDN should be able to access kapi in default network service": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks pod in the UDN should be able to access kapi service cluster IP directly": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks pod in the UDN should not be able to access a default network service": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks pod in the UDN should not be able to access a service in a different UDN": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks pod in the default network should not be able to access a UDN service": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks pod in the default network should not be able to access an advertised UDN pod on a different node": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks pod in the default network should not be able to access an advertised UDN pod on the same node": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks pod to pod connectivity on different networks and different nodes": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks pod to pod connectivity on different networks and same node": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks pod to pod on the same network and different nodes should work": "[Disabled:Unimplemented]",
+
+	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled managed routing connectivity between networks pod to pod on the same network and same node should work": "[Disabled:Unimplemented]",
+
 	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled unmanaged routing connectivity between networks UDN pod to a different node should work": "[Disabled:Unimplemented]",
 
 	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled unmanaged routing connectivity between networks UDN pod to local node should not work": "[Disabled:Unimplemented]",
@@ -1446,6 +1512,8 @@ var AppendedAnnotations = map[string]string{
 
 	"Multicast when multicast enabled for namespace should be able to send multicast UDP traffic between nodes": "[Disabled:Unimplemented]",
 
+	"Multicast when multicast enabled for namespace should preserve namespace and policy port-group membership when a pod is recreated": "[Disabled:Unimplemented]",
+
 	"Network Policy: ICMP bypass allows ICMP between pods with default deny policy on the default network": "[Suite:ovn-kubernetes/conformance/parallel]",
 
 	"Network Segmentation ClusterUserDefinedNetwork CRD Controller pod connected to ClusterUserDefinedNetwork CR & managed NADs cannot be deleted when being used": "[Suite:ovn-kubernetes/conformance/parallel]",
@@ -1812,6 +1880,14 @@ var AppendedAnnotations = map[string]string{
 
 	"Network Segmentation: services on a user defined primary network should be reachable through their cluster IP, node port and load balancer L3 primary UDN, cluster-networked pods, NodePort service": "[Disabled:Unimplemented]",
 
+	"No-Overlay: CUDN with managed routing should create the managed RouteAdvertisements and FRRConfiguration for a managed CUDN": "[Suite:ovn-kubernetes/conformance/parallel]",
+
+	"No-Overlay: CUDN with managed routing should reconcile the base FRRConfiguration if manually deleted while a managed CUDN exists": "[Suite:ovn-kubernetes/conformance/parallel]",
+
+	"No-Overlay: CUDN with managed routing should reconcile the managed CUDN RouteAdvertisements if manually deleted": "[Suite:ovn-kubernetes/conformance/parallel]",
+
+	"No-Overlay: CUDN with managed routing should remove the managed RouteAdvertisements once no managed CUDN is left": "[Suite:ovn-kubernetes/conformance/parallel]",
+
 	"No-Overlay: Default network is enabled with no-overlay when connectivity tests should maintain pod2pod/pod2service/host2pod/host2service connectivity without overlay before and after ovnkube-node pod restarted": "[Suite:ovn-kubernetes/conformance/parallel]",
 
 	"No-Overlay: Default network is enabled with no-overlay when managed mode routing is enabled should reconcile FRRConfiguration if manually deleted in managed mode": "[Suite:ovn-kubernetes/conformance/parallel]",
@@ -1875,6 +1951,14 @@ var AppendedAnnotations = map[string]string{
 	"Service Hairpin SNAT Should ensure service hairpin traffic is NOT SNATed to hairpin masquerade IP; GR LB": "[Disabled:Unimplemented]",
 
 	"Service Hairpin SNAT Should ensure service hairpin traffic is SNATed to hairpin masquerade IP; Switch LB": "[Disabled:Unimplemented]",
+
+	"Service host-generated PMTUD delivers related ICMP errors to the TCP backend [IPv4] with a backend on another node": "[Disabled:Unimplemented]",
+
+	"Service host-generated PMTUD delivers related ICMP errors to the TCP backend [IPv4] with a backend on the ingress node": "[Disabled:Unimplemented]",
+
+	"Service host-generated PMTUD delivers related ICMP errors to the TCP backend [IPv6] with a backend on another node": "[Disabled:Unimplemented]",
+
+	"Service host-generated PMTUD delivers related ICMP errors to the TCP backend [IPv6] with a backend on the ingress node": "[Disabled:Unimplemented]",
 
 	"Services All service features work when manually listening on a non-default address": "[Disabled:Unimplemented]",
 
