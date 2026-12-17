@@ -620,7 +620,9 @@ func getGatewayNFTRules(service *corev1.Service, localEndpoints util.PortToLBEnd
 				continue
 			}
 			for _, clusterIP := range clusterIPs {
-				if svcTypeIsETPLocal && !svcHasLocalHostNetEndPnt {
+				// OCP HACK: local-with-fallback, see etpLocalFallsBackToCluster.
+				fallBack := etpLocalFallsBackToCluster(service, svcPort, localEndpoints, utilnet.IsIPv6String(clusterIP))
+				if svcTypeIsETPLocal && !svcHasLocalHostNetEndPnt && !fallBack {
 					// case1 (see function description for details)
 					// A DNAT rule to masqueradeIP is added that takes priority over DNAT to clusterIP.
 					if config.Gateway.Mode == config.GatewayModeLocal {
@@ -643,6 +645,8 @@ func getGatewayNFTRules(service *corev1.Service, localEndpoints util.PortToLBEnd
 				continue
 			}
 			if clusterIP, err := util.MatchIPStringFamily(utilnet.IsIPv6String(externalIP), clusterIPs); err == nil {
+				// OCP HACK: local-with-fallback, see etpLocalFallsBackToCluster.
+				fallBack := etpLocalFallsBackToCluster(service, svcPort, localEndpoints, utilnet.IsIPv6String(externalIP))
 				if svcTypeIsETPLocal && !svcHasLocalHostNetEndPnt {
 					// case1 (see function description for details)
 					// DNAT traffic to masqueradeIP:nodePort instead of clusterIP:Port. We are leveraging the existing rules for NODEPORT
@@ -654,7 +658,7 @@ func getGatewayNFTRules(service *corev1.Service, localEndpoints util.PortToLBEnd
 							rules = append(rules, getNoSNATLoadBalancerIPRules(svcPort, localEndpoints)...)
 							snatRulesCreated = true
 						}
-					} else {
+					} else if !fallBack {
 						rules = append(rules, getExternalIPNFTRules(svcPort, externalIP, "", svcHasLocalHostNetEndPnt, svcTypeIsETPLocal)...)
 					}
 				}

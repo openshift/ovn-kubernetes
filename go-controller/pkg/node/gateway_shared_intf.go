@@ -767,47 +767,6 @@ func (npw *nodePortWatcher) getAndSetServiceInfo(index ktypes.NamespacedName, se
 	return &ptrCopy, exists
 }
 
-// addOrSetServiceInfo creates and sets the serviceConfig if it doesn't exist
-func (npw *nodePortWatcher) addOrSetServiceInfo(index ktypes.NamespacedName, service *corev1.Service, hasLocalHostNetworkEp bool, localEndpoints util.PortToLBEndpoints) (exists bool) {
-	npw.serviceInfoLock.Lock()
-	defer npw.serviceInfoLock.Unlock()
-
-	if _, exists := npw.serviceInfo[index]; !exists {
-		// Only set this if it doesn't exist
-		npw.serviceInfo[index] = &serviceConfig{service: service, hasLocalHostNetworkEp: hasLocalHostNetworkEp, localEndpoints: localEndpoints}
-		return false
-	}
-	return true
-
-}
-
-// updateServiceInfo sets the serviceConfig for a service and returns the existing serviceConfig, if inputs are nil
-// do not update those fields, if it does not exist return nil.
-func (npw *nodePortWatcher) updateServiceInfo(index ktypes.NamespacedName, service *corev1.Service, hasLocalHostNetworkEp *bool, localEndpoints util.PortToLBEndpoints) (old *serviceConfig, exists bool) {
-
-	npw.serviceInfoLock.Lock()
-	defer npw.serviceInfoLock.Unlock()
-
-	if old, exists = npw.serviceInfo[index]; !exists {
-		klog.V(5).Infof("No serviceConfig found for service %s in namespace %s", index.Name, index.Namespace)
-		return nil, exists
-	}
-	ptrCopy := *old
-	if service != nil {
-		npw.serviceInfo[index].service = service
-	}
-
-	if hasLocalHostNetworkEp != nil {
-		npw.serviceInfo[index].hasLocalHostNetworkEp = *hasLocalHostNetworkEp
-	}
-
-	if localEndpoints != nil {
-		npw.serviceInfo[index].localEndpoints = localEndpoints
-	}
-
-	return &ptrCopy, exists
-}
-
 // addServiceRules ensures the correct nftables rules and OpenFlow physical
 // flows are programmed for a given service and endpoint configuration
 func addServiceRules(service *corev1.Service, netInfo util.NetInfo, localEndpoints util.PortToLBEndpoints, svcHasLocalHostNetEndPnt bool, npw *nodePortWatcher) error {
@@ -888,6 +847,8 @@ func delServiceRules(service *corev1.Service, localEndpoints util.PortToLBEndpoi
 
 		nftObjs := getGatewayNFTRules(service, localEndpoints, true)
 		nftObjs = append(nftObjs, getGatewayNFTRules(service, localEndpoints, false)...)
+		// OCP HACK: local-with-fallback
+		nftObjs = append(nftObjs, localWithFallbackDeleteRules(service, localEndpoints)...)
 		if util.IsNetworkSegmentationSupportEnabled() {
 			nftObjs = append(nftObjs, getUDNNFTRules(service, nil)...)
 		}
@@ -912,7 +873,9 @@ func serviceUpdateNotNeeded(old, new *corev1.Service) bool {
 		reflect.DeepEqual(new.Status.LoadBalancer.Ingress, old.Status.LoadBalancer.Ingress) &&
 		reflect.DeepEqual(new.Spec.ExternalTrafficPolicy, old.Spec.ExternalTrafficPolicy) &&
 		reflect.DeepEqual(new.Spec.InternalTrafficPolicy, old.Spec.InternalTrafficPolicy) &&
-		reflect.DeepEqual(new.Spec.AllocateLoadBalancerNodePorts, old.Spec.AllocateLoadBalancerNodePorts)
+		reflect.DeepEqual(new.Spec.AllocateLoadBalancerNodePorts, old.Spec.AllocateLoadBalancerNodePorts) &&
+		// OCP HACK: local-with-fallback
+		!localWithFallbackChanged(old, new)
 }
 
 // AddService handles configuring shared gateway bridge flows to steer External IP, Node Port, Ingress LB traffic into OVN
@@ -962,12 +925,23 @@ func (npw *nodePortWatcher) AddService(service *corev1.Service) error {
 		localEndpoints = npw.GetLocalEligibleEndpointAddresses(epSlices, service)
 		hasLocalHostNetworkEp = util.HasLocalHostNetworkEndpoints(localEndpoints, nodeIPs)
 	}
+	// OCP HACK BEGIN: local-with-fallback
+	// Install the rules while holding serviceInfoLock, for the reason given in
+	// UpdateService: an EndpointSlice handler must not replace the rules between
+	// caching these endpoints and installing their rules.
+	npw.serviceInfoLock.Lock()
+	defer npw.serviceInfoLock.Unlock()
+	_, exists := npw.serviceInfo[name]
+	if !exists {
+		npw.serviceInfo[name] = &serviceConfig{service: service, hasLocalHostNetworkEp: hasLocalHostNetworkEp, localEndpoints: localEndpoints}
+	}
+	// OCP HACK END
 	// If something didn't already do it add correct Service rules
-	if exists := npw.addOrSetServiceInfo(name, service, hasLocalHostNetworkEp, localEndpoints); !exists {
+	if !exists {
 		klog.V(5).Infof("Service Add %s event in namespace %s came before endpoint event setting svcConfig",
 			service.Name, service.Namespace)
 		if err := addServiceRules(service, netInfo, localEndpoints, hasLocalHostNetworkEp, npw); err != nil {
-			npw.getAndDeleteServiceInfo(name)
+			delete(npw.serviceInfo, name) // OCP HACK: serviceInfoLock is held, see above
 			return fmt.Errorf("AddService failed for nodePortWatcher: %w, trying delete: %v", err, delServiceRules(service, localEndpoints, npw))
 		}
 	} else {
@@ -1003,13 +977,24 @@ func (npw *nodePortWatcher) UpdateService(old, new *corev1.Service) error {
 			".Spec.ExternalTrafficPolicy, .Spec.InternalTrafficPolicy", new.Name)
 		return nil
 	}
-	// Update the service in svcConfig if we need to so that other handler
-	// threads do the correct thing, leave hasLocalHostNetworkEp and localEndpoints alone in the cache
-	svcConfig, exists := npw.updateServiceInfo(name, new, nil, nil)
+	// OCP HACK BEGIN: local-with-fallback
+	// Hold serviceInfoLock until the new rules are installed, as the EndpointSlice
+	// handlers do. The rules of a local-with-fallback Service depend on its local
+	// endpoints. If an EndpointSlice event replaced the rules after this update read
+	// the cached endpoints, this update would install rules for the old endpoints,
+	// and later endpoint updates would not remove them because they compare against
+	// the cache.
+	npw.serviceInfoLock.Lock()
+	defer npw.serviceInfoLock.Unlock()
+	svcConfig, exists := npw.serviceInfo[name]
 	if !exists {
 		klog.V(5).Infof("Service %s in namespace %s was deleted during service Update", old.Name, old.Namespace)
 		return nil
 	}
+	// Update the service in svcConfig so that other handler threads do the correct
+	// thing, leave hasLocalHostNetworkEp and localEndpoints alone in the cache
+	svcConfig.service = new
+	// OCP HACK END
 
 	if util.ServiceTypeHasClusterIP(old) && util.IsClusterIPSet(old) {
 		// Delete old rules if needed, but don't delete svcConfig
