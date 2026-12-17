@@ -468,10 +468,6 @@ func (o *ContainerOps) CreateExternalContainer(container api.ExternalContainer) 
 			}
 			container.IPv4 = ni.GetIPv4()
 			container.IPv6 = ni.GetIPv6()
-			if container.Network.Name() == "ovnk-e2e-isolated" {
-				framework.Logf("EIP-MAC created container=%s interface=%s ipv4=%s ipv6=%s mac=%s",
-					container.Name, ni.GetName(), container.IPv4, container.IPv6, ni.GetMAC())
-			}
 			return true, nil
 		})
 		if err != nil {
