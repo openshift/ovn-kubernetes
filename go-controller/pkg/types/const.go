@@ -6,6 +6,9 @@ package types
 import "time"
 
 const (
+	// ManagedBGPConfigurationName identifies the shared full-mesh BGP template.
+	ManagedBGPConfigurationName = "ovnk-managed-bgp"
+
 	// Default network name
 	DefaultNetworkName           = "default"
 	DefaultNetworkControllerName = "default-network-controller"
@@ -231,6 +234,9 @@ const (
 	OvnK8sTopoAnno            = OvnK8sPrefix + "/" + "topology-version"
 	OvnK8sSmallMTUTaintKey    = OvnK8sPrefix + "/" + "mtu-too-small"
 	OvnRouteAdvertisementsKey = OvnK8sPrefix + "/route-advertisements"
+	// OvnRouteAdvertisementsValidatedKey annotates a FRRConfiguration
+	// generated from input validated by the RouteAdvertisements controller
+	OvnRouteAdvertisementsValidatedKey = OvnK8sPrefix + "/route-advertisements-validated"
 
 	// name of the configmap used to synchronize status (e.g. watch for topology changes)
 	OvnK8sStatusCMName         = "control-plane-status"
@@ -352,6 +358,13 @@ const (
 	// MaxLogicalPortTunnelKey is maximum tunnel key that can be requested for a
 	// Logical Switch or Router Port
 	MaxLogicalPortTunnelKey = 32767
+
+	// MinNodeID is 2 because ID 1 maps to the cluster router's join-switch IP.
+	MinNodeID = 2
+
+	// MaxNodeIDs is the highest node ID that can be allocated. Limited to the
+	// maximum number of nodes supported by k8s.
+	MaxNodeIDs = 5000
 
 	// InformerSyncTimeout is used when waiting for the initial informer cache sync
 	// (i.e. all existing objects should be listed by the informer).
