@@ -277,7 +277,6 @@ func (c *Controller) repair(ctx context.Context) error {
 			continue
 		}
 
-		nodeSelector := &es.Spec.NodeSelector
 		svcHost := es.Status.Host
 
 		if svcHost == "" {
@@ -305,6 +304,7 @@ func (c *Controller) repair(ctx context.Context) error {
 			continue
 		}
 
+		nodeSelector := &es.Spec.NodeSelector
 		if len(epsNodes) != 0 && svc.Spec.ExternalTrafficPolicy == corev1.ServiceExternalTrafficPolicyTypeLocal {
 			// If the service is ETP=Local only a node with local eps can be used.
 			// We want to verify that the current selected node has a local ep.
@@ -313,12 +313,13 @@ func (c *Controller) repair(ctx context.Context) error {
 				Operator: metav1.LabelSelectorOpIn,
 				Values:   epsNodes,
 			}
+			nodeSelector = nodeSelector.DeepCopy()
 			nodeSelector.MatchExpressions = append(nodeSelector.MatchExpressions, matchEpsNodes)
 		}
 
 		selector, err := metav1.LabelSelectorAsSelector(nodeSelector)
 		if err != nil {
-			klog.Errorf("Selector %s is invalid for EgressService %s, err: %v", selector.String(), key, err)
+			klog.Errorf("Node selector %v is invalid for EgressService %s, err: %v", nodeSelector, key, err)
 			continue
 		}
 
@@ -388,7 +389,7 @@ func (c *Controller) repair(ctx context.Context) error {
 			}
 		}
 
-		err := c.kubeOVN.SetLabelsOnNode(node.Name, labelsToRemove)
+		err := c.kubeOVN.SetLabelsOnNode(ctx, node.Name, labelsToRemove)
 		if err != nil {
 			errorList = append(errorList,
 				fmt.Errorf("failed to remove stale labels %v from node %s, err: %v", labelsToRemove, node.Name, err))
@@ -560,12 +561,12 @@ func (c *Controller) syncEgressService(ctx context.Context, key string) error {
 		return c.clearServiceResourcesAndRequeue(ctx, key, state, noHost)
 	}
 
-	nodeSelector := es.Spec.NodeSelector
 	epsNodes, err := c.backendNodesFor(svc)
 	if err != nil {
 		return err
 	}
 
+	nodeSelector := &es.Spec.NodeSelector
 	// If the service is ETP=Local we'd like to add an additional constraint to the selector
 	// that only a node with local eps can be selected. Otherwise new ingress traffic will break.
 	if len(epsNodes) != 0 && svc.Spec.ExternalTrafficPolicy == corev1.ServiceExternalTrafficPolicyTypeLocal {
@@ -574,9 +575,10 @@ func (c *Controller) syncEgressService(ctx context.Context, key string) error {
 			Operator: metav1.LabelSelectorOpIn,
 			Values:   epsNodes,
 		}
+		nodeSelector = nodeSelector.DeepCopy()
 		nodeSelector.MatchExpressions = append(nodeSelector.MatchExpressions, matchEpsNodes)
 	}
-	selector, err := metav1.LabelSelectorAsSelector(&nodeSelector)
+	selector, err := metav1.LabelSelectorAsSelector(nodeSelector)
 	if err != nil {
 		return err
 	}
@@ -631,7 +633,7 @@ func (c *Controller) syncEgressService(ctx context.Context, key string) error {
 		return err
 	}
 
-	return c.labelNodeForService(namespace, name, node.name)
+	return c.labelNodeForService(ctx, namespace, name, node.name)
 }
 
 // Removes the status of an egress service.
@@ -654,7 +656,7 @@ func (c *Controller) clearServiceResourcesAndRequeue(ctx context.Context, key st
 
 	nodeState, found := c.nodes[svcState.node]
 	if found {
-		if err := c.removeNodeServiceLabel(namespace, name, svcState.node); err != nil {
+		if err := c.removeNodeServiceLabel(ctx, namespace, name, svcState.node); err != nil {
 			return fmt.Errorf("failed to remove svc node label for %s, err: %v", svcState.node, err)
 		}
 		delete(nodeState.allocations, key)
