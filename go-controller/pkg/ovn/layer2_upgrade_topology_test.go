@@ -83,7 +83,7 @@ var _ = Describe("Layer2 UDN mixed topology upgrade reconciliation", func() {
 		upgradeRouterPortName := ovntypes.TransitRouterToSwitchPrefix + switchName + "-upgrade"
 
 		localNode := getNodeObj(localNodeName, map[string]string{
-			util.OvnNodeID:                                "1",
+			util.OvnNodeID:                                "4",
 			util.Layer2TopologyVersion:                    util.TransitRouterTopoVersion,
 			ovntypes.UDNLayer2NodeGRLRPTunnelIDAnnotation: `{"` + networkName + `":"` + tunnelID + `"}`,
 		}, nil)

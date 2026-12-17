@@ -35,8 +35,10 @@ import (
 	nadclient "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/typed/k8s.cni.cncf.io/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
@@ -1838,13 +1840,17 @@ spec:
 			}
 
 			ginkgo.By("15. Check the OVN DB to ensure SNATs are added for either egressIP1 or egressIP3")
-			snats, err = e2ekubectl.RunKubectl(ovnKubernetesNamespace, "exec", dbPod, "-c", dbContainerName, "--", "ovn-nbctl", "--columns=external_ip", "find", "nat", logicalIP)
-			if err != nil {
-				framework.Failf("Error: Check the OVN DB to ensure SNATs are added for either egressIP1 or egressIP3, err: %v", err)
-			}
-			if !(strings.Contains(snats, "\""+egressIP3.String()+"\"") || strings.Contains(snats, "\""+toKeepEIP+"\"")) {
-				framework.Failf("Step 15. Check the OVN DB to ensure SNATs are added for either egressIP1 or egressIP3, failed")
-			}
+			// Status assignment precedes OVN programming on the destination node.
+			// Wait for its database, keeping the successful result for the next steps.
+			gomega.Eventually(func(g gomega.Gomega) {
+				snats, err = e2ekubectl.RunKubectl(ovnKubernetesNamespace, "exec", dbPod, "-c", dbContainerName, "--", "ovn-nbctl", "--columns=external_ip", "find", "nat", logicalIP)
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				g.Expect(snats).To(gomega.Or(
+					gomega.ContainSubstring("\""+egressIP3.String()+"\""),
+					gomega.ContainSubstring("\""+toKeepEIP+"\""),
+				))
+			}).WithTimeout(retryTimeout).WithPolling(retryInterval).Should(gomega.Succeed(),
+				"Step 15. Check the OVN DB to ensure SNATs are added for either egressIP1 or egressIP3")
 			var toDelete, unassignedEIP string
 			if strings.Contains(snats, "\""+egressIP3.String()+"\"") {
 				assignedEIP = egressIP3.String()
@@ -3986,11 +3992,11 @@ spec:
 			egressNode, err := f.ClientSet.CoreV1().Nodes().Get(
 				context.TODO(), egress1Node.name, metav1.GetOptions{})
 			framework.ExpectNoError(err, "Failed to get egress node %s", egress1Node.name)
-			// Copy the network annotations needed for allocator initialization and
-			// reachability. Deliberately omit host-cidrs so the node is rejected.
+			// Copy the egress configuration, but let cluster-manager assign its
+			// own node subnet: admission permits only that controller to write it.
+			// Deliberately omit host-cidrs so the node is rejected.
 			orphanNodeAnnotations := map[string]string{
-				util.OvnNodeIfAddr:          egressNode.Annotations[util.OvnNodeIfAddr],
-				types.NodeSubnetsAnnotation: egressNode.Annotations[types.NodeSubnetsAnnotation],
+				util.OvnNodeIfAddr: egressNode.Annotations[util.OvnNodeIfAddr],
 			}
 			const cloudEgressIPConfigAnnotation = "cloud.network.openshift.io/egress-ipconfig"
 			if cloudEgressIPConfig, ok := egressNode.Annotations[cloudEgressIPConfigAnnotation]; ok {
@@ -4004,7 +4010,6 @@ spec:
 					Labels: map[string]string{
 						"k8s.ovn.org/egress-assignable": "dummy",
 					},
-					Annotations: orphanNodeAnnotations,
 				},
 				Status: corev1.NodeStatus{
 					Conditions: []corev1.NodeCondition{
@@ -4024,6 +4029,25 @@ spec:
 				return err
 			})
 
+			// Protected annotations must be written by the trusted cluster-manager
+			// identity, which can patch nodes/status but cannot create Nodes.
+			clusterManagerConfig := rest.CopyConfig(f.ClientConfig())
+			clusterManagerConfig.Impersonate = rest.ImpersonationConfig{
+				UserName: fmt.Sprintf("system:serviceaccount:%s:ovnkube-cluster-manager",
+					deploymentconfig.Get().OVNKubernetesNamespace()),
+			}
+			clusterManagerClient, err := clientset.NewForConfig(clusterManagerConfig)
+			framework.ExpectNoError(err, "Failed to create cluster-manager impersonation client")
+			annotationPatch, err := json.Marshal(map[string]any{
+				"metadata": map[string]any{"annotations": orphanNodeAnnotations},
+			})
+			framework.ExpectNoError(err, "Failed to marshal orphan node annotations")
+			patchCtx, cancelPatch := context.WithTimeout(context.Background(), retryTimeout)
+			defer cancelPatch()
+			_, err = clusterManagerClient.CoreV1().Nodes().Patch(patchCtx, orphanNodeName,
+				k8stypes.MergePatchType, annotationPatch, metav1.PatchOptions{}, "status")
+			framework.ExpectNoError(err, "Failed to annotate orphan node %s", orphanNodeName)
+
 			ginkgo.By("Waiting for cluster-manager to observe the orphan node")
 			err = wait.PollImmediate(retryInterval, retryTimeout, func() (bool, error) {
 				node, err := f.ClientSet.CoreV1().Nodes().Get(
@@ -4035,7 +4059,8 @@ spec:
 					)
 					return false, nil
 				}
-				return node.Annotations[util.OvnNodeID] != "", nil
+				subnets, err := util.ParseNodeHostSubnetAnnotation(node, types.DefaultNetworkName)
+				return node.Annotations[util.OvnNodeID] != "" && err == nil && len(subnets) > 0, nil
 			})
 			framework.ExpectNoError(err,
 				"Cluster-manager did not observe orphan node %s", orphanNodeName)

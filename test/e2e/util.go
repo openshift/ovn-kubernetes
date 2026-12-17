@@ -1367,6 +1367,15 @@ func isICMPNetworkPolicyBypassEnabled() bool {
 	return val == "true"
 }
 
+// isUnprivilegedMode reports whether ovnkube-node runs without privileged: true.
+// Kubelet probes to primary UDN pods are not supported in that mode, see
+// UDNKubeletProbesNotSupported.
+func isUnprivilegedMode() bool {
+	ovnKubeNamespace := deploymentconfig.Get().OVNKubernetesNamespace()
+	val := getTemplateContainerEnv(ovnKubeNamespace, "daemonset/ovnkube-node", getNodeContainerName(), "OVN_UNPRIVILEGED_MODE")
+	return val == "yes"
+}
+
 func isLocalGWModeEnabled() bool {
 	val, present := os.LookupEnv("OVN_GATEWAY_MODE")
 	return present && val == "local"
@@ -1659,8 +1668,8 @@ func waitForPodNotFoundInNamespace(ctx context.Context, c kubernetes.Interface, 
 	return nil
 }
 
-func isDefaultNetworkAdvertised() bool {
-	podNetworkValue, err := e2ekubectl.RunKubectl("default", "get", "ra", "default", "--template={{index .spec.advertisements 0}}")
+func isDefaultNetworkAdvertised(routeAdvertisementName string) bool {
+	podNetworkValue, err := e2ekubectl.RunKubectl("default", "get", "ra", routeAdvertisementName, "--template={{index .spec.advertisements 0}}")
 	if err != nil {
 		return false
 	}
