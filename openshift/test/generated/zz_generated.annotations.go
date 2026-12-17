@@ -1848,6 +1848,22 @@ var AppendedAnnotations = map[string]string{
 
 	"Node subnet claims rejects a node claiming controller-owned network allocations": "[Suite:ovn-kubernetes/conformance/parallel]",
 
+	"OVN Observability psample e2e psample end-to-end should receive samples for AdminNetworkPolicy deny traffic": "[Suite:ovn-kubernetes/conformance/parallel]",
+
+	"OVN Observability psample e2e psample end-to-end should receive samples for AdminNetworkPolicy pass action": "[Suite:ovn-kubernetes/conformance/parallel]",
+
+	"OVN Observability psample e2e psample end-to-end should receive samples for EgressFirewall allow traffic": "[Suite:ovn-kubernetes/conformance/parallel]",
+
+	"OVN Observability psample e2e psample end-to-end should receive samples for EgressFirewall deny traffic": "[Suite:ovn-kubernetes/conformance/parallel]",
+
+	"OVN Observability psample e2e psample end-to-end should receive samples for NetworkPolicy allow traffic": "[Suite:ovn-kubernetes/conformance/parallel]",
+
+	"OVN Observability psample e2e psample end-to-end should receive samples for NetworkPolicy deny traffic": "[Suite:ovn-kubernetes/conformance/parallel]",
+
+	"OVN Observability psample e2e psample end-to-end should receive samples for UDN isolation traffic": "[Suite:ovn-kubernetes/conformance/parallel]",
+
+	"OVN Observability psample e2e psample end-to-end should receive samples for multicast traffic": "[Suite:ovn-kubernetes/conformance/parallel]",
+
 	"OVS CPU affinity pinning can be enabled on specific nodes by creating enable_dynamic_cpu_affinity file": "[Disabled:Unimplemented]",
 
 	"Pod to external server PMTUD when a client ovnk pod targeting an external server is created when tests are run towards the agnhost echo server queries to the hostNetworked server pod on another node shall work for TCP": "[Disabled:Unimplemented]",
