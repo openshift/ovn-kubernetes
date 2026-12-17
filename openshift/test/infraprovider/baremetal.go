@@ -43,8 +43,8 @@ type baremetalInfra struct {
 	base                 *baseInfra
 	secondaryNetwork     api.Network
 	secondaryHostNetInfo *api.NetworkInterface
-	// isolated creates primary-network containers with their own network
-	// identity, see baremetal_isolated.go.
+	// isolated creates every ostestbm_net container on ovnk-e2e-isolated.
+	// See baremetal_isolated.go.
 	isolated *isolatedContainers
 }
 
@@ -229,14 +229,11 @@ func (ci *baremetalInfra) GetExternalContainerPort() uint16 {
 	return ci.base.GetExternalContainerPort()
 }
 
-// GetExternalContainerNetworkInterface handles isolated containers and the FRR
-// container special cases, then delegates to base for everything else.
+// GetExternalContainerNetworkInterface handles containers created on
+// ovnk-e2e-isolated and the FRR container, then delegates to base.
+// Specs ask about PrimaryNetwork() (ostestbm_net) for containers that
+// actually live on ovnk-e2e-isolated.
 func (ci *baremetalInfra) GetExternalContainerNetworkInterface(ec api.ExternalContainer, network api.Network) (api.NetworkInterface, error) {
-	if needsIsolation(ec.Name) {
-		// Isolated containers are only on the dedicated network, whatever
-		// network the spec asks about (usually PrimaryNetwork()).
-		return ci.base.engine.GetExternalContainerNetworkInterface(ec, isolatedNetwork)
-	}
 	if ec.Name == externalFRRContainerName && network.Name() == bmPrimaryNetworkName {
 		// frr container uses static ip configuration for ostestbm_net,
 		// querying it with podman inspect returns empty values, so build
@@ -253,6 +250,9 @@ func (ci *baremetalInfra) GetExternalContainerNetworkInterface(ec api.ExternalCo
 				IPv4Prefix:  ci.base.hostNetworkInfo.IPv4Prefix,
 				IPv6Prefix:  ci.base.hostNetworkInfo.IPv6Prefix},
 			nil
+	}
+	if ci.isolated.isIsolated(ec.Name) {
+		return ci.base.engine.GetExternalContainerNetworkInterface(ec, isolatedNetwork)
 	}
 	// Cached secondary network container: return IPs from cache with
 	// secondary network prefix info.
@@ -385,9 +385,8 @@ func configureFirewallForExternalContainerPorts(runner api.Runner, interfaceName
 // creation/deletion and network attach/detach are no-ops for it. Every
 // secondary network shortcut applies only when that network exists; otherwise
 // the call goes to the base provider exactly as without this wrapper.
-// Attaching or detaching networks on isolated containers is not supported:
-// those containers are created on the isolated network with their
-// allocator-assigned addresses, and no spec attaches networks to them.
+// Primary containers are created on ovnk-e2e-isolated. Attaching or detaching
+// a network on one of those containers is not supported.
 type baremetalContextProvider struct {
 	base *baseContextProvider
 	bm   *baremetalInfra
@@ -412,7 +411,7 @@ func (p *baremetalContextProvider) DeleteNetwork(network api.Network) error {
 }
 
 func (p *baremetalContextProvider) CreateExternalContainer(ec api.ExternalContainer) (api.ExternalContainer, error) {
-	if ec.Network != nil && ec.Network.Name() == bmPrimaryNetworkName && needsIsolation(ec.Name) {
+	if ec.Network != nil && ec.Network.Name() == bmPrimaryNetworkName {
 		return p.bm.isolated.create(ec, p.base)
 	}
 	if ec.Network != nil && ec.Network.Name() == bmSecondaryNetworkName && p.hasSecondaryNetwork() {
@@ -426,7 +425,7 @@ func (p *baremetalContextProvider) DeleteExternalContainer(ec api.ExternalContai
 }
 
 func (p *baremetalContextProvider) AttachNetwork(network api.Network, instance string) (api.NetworkInterface, error) {
-	if needsIsolation(instance) {
+	if p.bm.isolated.isIsolated(instance) {
 		return api.NetworkInterface{}, fmt.Errorf("attaching network %q to isolated container %q is not supported", network.Name(), instance)
 	}
 	if network.Name() == bmSecondaryNetworkName && p.hasSecondaryNetwork() {
@@ -436,7 +435,7 @@ func (p *baremetalContextProvider) AttachNetwork(network api.Network, instance s
 }
 
 func (p *baremetalContextProvider) DetachNetwork(network api.Network, instance string) error {
-	if needsIsolation(instance) {
+	if p.bm.isolated.isIsolated(instance) {
 		return fmt.Errorf("detaching network %q from isolated container %q is not supported", network.Name(), instance)
 	}
 	if network.Name() == bmSecondaryNetworkName && p.hasSecondaryNetwork() {
