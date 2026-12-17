@@ -107,8 +107,8 @@ var (
 			// These tests need bgpServerNetwork "bgpnet" which is not configured
 			// for downstream tests, so disable it.
 			"It cannot reach an external server on a different network",
-			// Multiple host-networked external containers with different IP addresses
-			// are needed for these tests. Currently, this is not supported.
+			// Primary containers now have distinct machine-network IPs on
+			// ovnk-e2e-isolated. Re-enabling these specs is a follow-up.
 			"e2e egress firewall policy validation with external containers",
 			// Pending to implement virt tests
 			"Kubevirt Virtual Machines with user defined networks and persistent ips",
