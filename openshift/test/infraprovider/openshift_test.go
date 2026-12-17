@@ -5,6 +5,7 @@ package infraprovider
 
 import (
 	"os"
+	"reflect"
 	"testing"
 
 	configv1 "github.com/openshift/api/config/v1"
@@ -12,6 +13,8 @@ import (
 	operv1 "github.com/openshift/api/operator/v1"
 	ocpdeploymentconfig "github.com/ovn-kubernetes/ovn-kubernetes/openshift/test/deploymentconfig"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 func TestFeatureGateEnabled(t *testing.T) {
@@ -446,6 +449,51 @@ func TestFindNetworkInterfaceForSubnets(t *testing.T) {
 			t.Fatal("expected error for no match, got nil")
 		}
 	})
+}
+
+func TestFindNetworkInterfaceForAddresses(t *testing.T) {
+	links := []linkInfo{
+		{
+			IfName: "lo",
+			Mac:    "00:00:00:00:00:00",
+			AddrInfo: []ipAddressInfo{
+				{Family: "inet", Local: "127.0.0.1", PrefixLen: 8},
+				{Family: "inet6", Local: "::1", PrefixLen: 128},
+			},
+		},
+		{
+			IfName: "ens5",
+			Mac:    "02:00:00:00:00:01",
+			AddrInfo: []ipAddressInfo{
+				{Family: "inet", Local: "10.0.13.58", PrefixLen: 18},
+				{Family: "inet6", Local: "fd2e:6f44:5dd8:c956::22", PrefixLen: 64},
+			},
+		},
+	}
+
+	for _, tt := range []struct {
+		name      string
+		addresses sets.Set[string]
+		want      api.NetworkInterface
+		wantErr   bool
+	}{
+		{
+			name: "dual stack", addresses: sets.New("10.0.13.58", "fd2e:6f44:5dd8:c956::22"),
+			want: api.NetworkInterface{InfName: "ens5", MAC: "02:00:00:00:00:01", IPv4: "10.0.13.58", IPv4Prefix: "18", IPv6: "fd2e:6f44:5dd8:c956::22", IPv6Prefix: "64"},
+		},
+		{name: "IPv4 only", addresses: sets.New("10.0.13.58"), want: api.NetworkInterface{InfName: "ens5", MAC: "02:00:00:00:00:01", IPv4: "10.0.13.58", IPv4Prefix: "18"}},
+		{name: "no match", addresses: sets.New("192.0.2.1"), wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := findNetworkInterfaceForAddresses(links, tt.addresses)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("findNetworkInterfaceForAddresses() error = %v, want error = %v", err, tt.wantErr)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("findNetworkInterfaceForAddresses() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
 }
 
 func boolPtr(b bool) *bool { return &b }
