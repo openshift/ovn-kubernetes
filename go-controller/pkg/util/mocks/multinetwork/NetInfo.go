@@ -36,6 +36,26 @@ func (_m *NetInfo) AllowsPersistentIPs() bool {
 	return r0
 }
 
+// DNSServers provides a mock function with no fields
+func (_m *NetInfo) DNSServers() []string {
+	ret := _m.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for DNSServers")
+	}
+
+	var r0 []string
+	if rf, ok := ret.Get(0).(func() []string); ok {
+		r0 = rf()
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]string)
+		}
+	}
+
+	return r0
+}
+
 // EVPNIPVRFRouteTarget provides a mock function with no fields
 func (_m *NetInfo) EVPNIPVRFRouteTarget() string {
 	ret := _m.Called()
@@ -868,6 +888,24 @@ func (_m *NetInfo) MTU() int {
 	return r0
 }
 
+// NTP provides a mock function with no fields
+func (_m *NetInfo) NTP() string {
+	ret := _m.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for NTP")
+	}
+
+	var r0 string
+	if rf, ok := ret.Get(0).(func() string); ok {
+		r0 = rf()
+	} else {
+		r0 = ret.Get(0).(string)
+	}
+
+	return r0
+}
+
 // OutboundSNAT provides a mock function with no fields
 func (_m *NetInfo) OutboundSNAT() string {
 	ret := _m.Called()
@@ -936,6 +974,46 @@ func (_m *NetInfo) ReservedSubnets() []*net.IPNet {
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).([]*net.IPNet)
+		}
+	}
+
+	return r0
+}
+
+// Routes provides a mock function with no fields
+func (_m *NetInfo) Routes() []util.Route {
+	ret := _m.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for Routes")
+	}
+
+	var r0 []util.Route
+	if rf, ok := ret.Get(0).(func() []util.Route); ok {
+		r0 = rf()
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]util.Route)
+		}
+	}
+
+	return r0
+}
+
+// SearchDomains provides a mock function with no fields
+func (_m *NetInfo) SearchDomains() []string {
+	ret := _m.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for SearchDomains")
+	}
+
+	var r0 []string
+	if rf, ok := ret.Get(0).(func() []string); ok {
+		r0 = rf()
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]string)
 		}
 	}
 

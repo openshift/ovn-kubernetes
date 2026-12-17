@@ -41,6 +41,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1.MACSecurityConfig{}.OpenAPIModelName():                         schema_pkg_crd_userdefinednetwork_v1_MACSecurityConfig(ref),
 		v1.NetworkSpec{}.OpenAPIModelName():                               schema_pkg_crd_userdefinednetwork_v1_NetworkSpec(ref),
 		v1.NoOverlayConfig{}.OpenAPIModelName():                           schema_pkg_crd_userdefinednetwork_v1_NoOverlayConfig(ref),
+		v1.Route{}.OpenAPIModelName():                                     schema_pkg_crd_userdefinednetwork_v1_Route(ref),
 		v1.UserDefinedNetwork{}.OpenAPIModelName():                        schema_pkg_crd_userdefinednetwork_v1_UserDefinedNetwork(ref),
 		v1.UserDefinedNetworkList{}.OpenAPIModelName():                    schema_pkg_crd_userdefinednetwork_v1_UserDefinedNetworkList(ref),
 		v1.UserDefinedNetworkSpec{}.OpenAPIModelName():                    schema_pkg_crd_userdefinednetwork_v1_UserDefinedNetworkSpec(ref),
@@ -857,12 +858,84 @@ func schema_pkg_crd_userdefinednetwork_v1_LocalnetConfig(ref common.ReferenceCal
 							Ref:         ref(v1.MACSecurityConfig{}.OpenAPIModelName()),
 						},
 					},
+					"gateways": {
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"dnsServers": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"routes": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1.Route{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"searchDomains": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"ntp": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"string"},
+							Format: "",
+						},
+					},
 				},
 				Required: []string{"role", "physicalNetworkName"},
 			},
 		},
 		Dependencies: []string{
-			v1.IPAMConfig{}.OpenAPIModelName(), v1.MACSecurityConfig{}.OpenAPIModelName(), v1.VLANConfig{}.OpenAPIModelName()},
+			v1.IPAMConfig{}.OpenAPIModelName(), v1.MACSecurityConfig{}.OpenAPIModelName(), v1.Route{}.OpenAPIModelName(), v1.VLANConfig{}.OpenAPIModelName()},
 	}
 }
 
@@ -991,6 +1064,33 @@ func schema_pkg_crd_userdefinednetwork_v1_NoOverlayConfig(ref common.ReferenceCa
 					},
 				},
 				Required: []string{"outboundSNAT", "routing"},
+			},
+		},
+	}
+}
+
+func schema_pkg_crd_userdefinednetwork_v1_Route(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Type: []string{"object"},
+				Properties: map[string]spec.Schema{
+					"prefix": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+					"nexthop": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+				},
+				Required: []string{"prefix", "nexthop"},
 			},
 		},
 	}

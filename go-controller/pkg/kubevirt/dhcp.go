@@ -6,6 +6,7 @@ package kubevirt
 import (
 	"fmt"
 	"net"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	ktypes "k8s.io/apimachinery/pkg/types"
@@ -52,13 +53,24 @@ func WithIPv4MTU(mtu int) func(*dhcpConfigs) {
 	}
 }
 
+func WithIPv4NTP(ntp string) func(*dhcpConfigs) {
+	return func(configs *dhcpConfigs) {
+		if configs.V4 == nil {
+			return
+		}
+		//TODO: NTP at OVN can be only a ipv4 names are not supported
+		//      OVN bug ?
+		configs.V4.Options["ntp_server"] = ntp
+	}
+}
+
 // WithIPv4DNSServer configures the IPv4 DNS server DHCP option.
 func WithIPv4DNSServer(dnsServer string) func(*dhcpConfigs) {
 	return func(configs *dhcpConfigs) {
 		if configs.V4 == nil {
 			return
 		}
-		configs.V4.Options["dns_server"] = dnsServer
+		appendOVNSet(configs.V4.Options, "dns_server", []string{dnsServer})
 	}
 }
 
@@ -74,7 +86,52 @@ func WithIPv6DNSServer(dnsServer string) func(*dhcpConfigs) {
 		if configs.V6 == nil {
 			return
 		}
-		configs.V6.Options["dns_server"] = dnsServer
+		appendOVNSet(configs.V6.Options, "dns_server", []string{dnsServer})
+	}
+}
+
+func WithIPv4DomainSearch(domainSearch string) func(*dhcpConfigs) {
+	return func(configs *dhcpConfigs) {
+		if configs.V4 == nil {
+			return
+		}
+		domainSearchList := []string{}
+		domainSearchListOption := strings.ReplaceAll(configs.V4.Options["domain_search_list"], `"`, "")
+		if len(domainSearchListOption) > 0 {
+			domainSearchList = strings.Split(domainSearchListOption, ",")
+		}
+		domainSearchList = append(domainSearchList, domainSearch)
+		configs.V4.Options["domain_search_list"] = fmt.Sprintf("%q", strings.Join(domainSearchList, ","))
+	}
+}
+
+func WithIPv6DomainSearch(domainSearch string) func(*dhcpConfigs) {
+	return func(configs *dhcpConfigs) {
+		if configs.V6 == nil {
+			return
+		}
+		//TODO: we cannot pass a list to OVN DHCPv6 domain_search
+		//      if needed should be fixed at OVN also looks like the
+		//      wire format is wrong, although RAs DNSSL is fine
+		//
+		//      For IPv6 domain search lists in OVN today,
+		//      RA DNSSL is the only correct mechanism.
+		//      DHCPv6 domain_search should be considered
+		//      unusable for dotted domains until someone registers it
+		//      as a domains-style type and fixes the pinctrl wrapping —
+		//      the encode_fqdn_string() helper already in the tree
+		//      would do most of the job, so it's a small,
+		//      well-scoped upstream patch if you want to file an RFE.
+		configs.V6.Options["domain_search"] = fmt.Sprintf("%q", domainSearch)
+	}
+}
+
+func WithIPv4ClasslessRoute(prefix, nexthop string) func(*dhcpConfigs) {
+	return func(configs *dhcpConfigs) {
+		if configs.V4 == nil {
+			return
+		}
+		appendOVNSet(configs.V4.Options, "classless_static_route", []string{prefix, nexthop})
 	}
 }
 
@@ -196,4 +253,30 @@ func DeleteDHCPOptions(nbClient libovsdbclient.Client, pod *corev1.Pod) error {
 		return err
 	}
 	return nil
+}
+
+func appendOVNSet(options map[string]string, key string, values []string) {
+	set := splitOVNSet(options[key])
+	set = append(set, values...)
+	options[key] = joinOVNSet(set)
+}
+
+// splitOVNSet: "{a,b, c}" -> []string{"a", "b", "c"}
+func splitOVNSet(s string) []string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(s, "{")
+	s = strings.TrimSuffix(s, "}")
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	return parts
+}
+
+// joinOVNSet: []string{"a", "b", "c"} -> "{a,b,c}"
+func joinOVNSet(items []string) string {
+	return "{" + strings.Join(items, ",") + "}"
 }

@@ -53,6 +53,7 @@ spec:
                       It is not recommended to set this field without explicit need and understanding of the OVN network topology.
                       When omitted, an IP from the subnets field is used.
                     items:
+                      maxLength: 45
                       type: string
                       x-kubernetes-validations:
                       - message: IP is invalid

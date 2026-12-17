@@ -269,6 +269,7 @@ type CIDR string
 type DualStackCIDRs []CIDR
 
 // +kubebuilder:validation:XValidation:rule="isIP(self)", message="IP is invalid"
+// +kubebuilder:validation:MaxLength=45
 type IP string
 
 // +kubebuilder:validation:MinItems=1
@@ -295,4 +296,13 @@ type MACSecurityConfig struct {
 	// +kubebuilder:validation:Required
 	// +required
 	Mode MACSecurityMode `json:"mode"`
+}
+
+type Route struct {
+	// +kubebuilder:validation:Required
+	// +required
+	Prefix CIDR `json:"prefix"`
+	// +kubebuilder:validation:Required
+	// +required
+	NextHop IP `json:"nexthop"`
 }

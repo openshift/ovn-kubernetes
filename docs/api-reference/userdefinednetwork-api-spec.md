@@ -46,6 +46,7 @@ _Appears in:_
 - [Layer2Config](#layer2config)
 - [Layer3Subnet](#layer3subnet)
 - [LocalnetConfig](#localnetconfig)
+- [Route](#route)
 
 
 
@@ -148,10 +149,12 @@ _Underlying type:_ _[IP](#ip)_
 
 _Validation:_
 - MaxItems: 2
+- MaxLength: 45
 - MinItems: 1
 
 _Appears in:_
 - [Layer2Config](#layer2config)
+- [LocalnetConfig](#localnetconfig)
 
 
 
@@ -179,10 +182,13 @@ _Underlying type:_ _string_
 
 
 
-
+_Validation:_
+- MaxLength: 45
 
 _Appears in:_
 - [DualStackIPs](#dualstackips)
+- [LocalnetConfig](#localnetconfig)
+- [Route](#route)
 
 
 
@@ -243,7 +249,7 @@ _Appears in:_
 | `subnets` _[DualStackCIDRs](#dualstackcidrs)_ | Subnets are used for the pod network across the cluster.<br />Dual-stack clusters may set 2 subnets (one for each IP family), otherwise only 1 subnet is allowed.<br />The format should match standard CIDR notation (for example, "10.128.0.0/16").<br />This field must be omitted if `ipam.mode` is `Disabled`. |  | MaxItems: 2 <br />MaxLength: 43 <br />MinItems: 1 <br />Optional: \{\} <br /> |
 | `reservedSubnets` _[CIDR](#cidr) array_ | reservedSubnets specifies a list of CIDRs reserved for static IP assignment, excluded from automatic allocation.<br />reservedSubnets is optional. When omitted, all IP addresses in `subnets` are available for automatic assignment.<br />IPs from these ranges can still be requested through static IP assignment.<br />Each item should be in range of the specified CIDR(s) in `subnets`.<br />The maximum number of entries allowed is 25.<br />The format should match standard CIDR notation (for example, "10.128.0.0/16").<br />This field must be omitted if `subnets` is unset or `ipam.mode` is `Disabled`. |  | MaxItems: 25 <br />MaxLength: 43 <br />MinItems: 1 <br />Optional: \{\} <br /> |
 | `infrastructureSubnets` _[CIDR](#cidr) array_ | infrastructureSubnets specifies a list of internal CIDR ranges that OVN-Kubernetes will reserve for internal network infrastructure.<br />Any IP addresses within these ranges cannot be assigned to workloads.<br />When omitted, OVN-Kubernetes will automatically allocate IP addresses from `subnets` for its infrastructure needs.<br />When there are not enough available IPs in the provided infrastructureSubnets, OVN-Kubernetes will automatically allocate IP addresses from subnets for its infrastructure needs.<br />When `reservedSubnets` is also specified the CIDRs cannot overlap.<br />When `defaultGatewayIPs` is also specified, the default gateway IPs must belong to one of the infrastructure subnet CIDRs.<br />Each item should be in range of the specified CIDR(s) in `subnets`.<br />The maximum number of entries allowed is 4.<br />The format should match standard CIDR notation (for example, "10.128.0.0/16").<br />This field must be omitted if `subnets` is unset or `ipam.mode` is `Disabled`. |  | MaxItems: 4 <br />MaxLength: 43 <br />MinItems: 1 <br />Optional: \{\} <br /> |
-| `defaultGatewayIPs` _[DualStackIPs](#dualstackips)_ | defaultGatewayIPs specifies the default gateway IP used in the internal OVN topology.<br />Dual-stack clusters may set 2 IPs (one for each IP family), otherwise only 1 IP is allowed.<br />This field is only allowed for "Primary" network.<br />It is not recommended to set this field without explicit need and understanding of the OVN network topology.<br />When omitted, an IP from the subnets field is used. |  | MaxItems: 2 <br />MinItems: 1 <br />Optional: \{\} <br /> |
+| `defaultGatewayIPs` _[DualStackIPs](#dualstackips)_ | defaultGatewayIPs specifies the default gateway IP used in the internal OVN topology.<br />Dual-stack clusters may set 2 IPs (one for each IP family), otherwise only 1 IP is allowed.<br />This field is only allowed for "Primary" network.<br />It is not recommended to set this field without explicit need and understanding of the OVN network topology.<br />When omitted, an IP from the subnets field is used. |  | MaxItems: 2 <br />MaxLength: 45 <br />MinItems: 1 <br />Optional: \{\} <br /> |
 | `joinSubnets` _[DualStackCIDRs](#dualstackcidrs)_ | JoinSubnets are used inside the OVN network topology.<br />Dual-stack clusters may set 2 subnets (one for each IP family), otherwise only 1 subnet is allowed.<br />This field is only allowed for "Primary" network.<br />It is not recommended to set this field without explicit need and understanding of the OVN network topology.<br />When omitted, the platform will choose a reasonable default which is subject to change over time. |  | MaxItems: 2 <br />MaxLength: 43 <br />MinItems: 1 <br />Optional: \{\} <br /> |
 | `ipam` _[IPAMConfig](#ipamconfig)_ | IPAM section contains IPAM-related configuration for the network. |  | MinProperties: 1 <br />Optional: \{\} <br /> |
 | `macSecurity` _[MACSecurityConfig](#macsecurityconfig)_ | macSecurity configures MAC spoof protection on the network's logical switch ports. |  | Optional: \{\} <br /> |
@@ -307,6 +313,11 @@ _Appears in:_
 | `mtu` _integer_ | mtu is the maximum transmission unit for a network.<br />mtu is optional. When omitted, the configured value in OVN-Kubernetes (defaults to 1500 for localnet topology)<br />is used for the network.<br />Minimum value for IPv4 subnet is 576, and for IPv6 subnet is 1280.<br />Maximum value is 65536.<br />In a scenario `physicalNetworkName` points to OVS bridge mapping of a network configured with certain MTU settings,<br />this field enables configuring the same MTU on pod interface, having the pod MTU aligned with the network MTU.<br />Misaligned MTU across the stack (e.g.: pod has MTU X, node NIC has MTU Y), could result in network disruptions<br />and bad performance. |  | Maximum: 65536 <br />Minimum: 576 <br />Optional: \{\} <br /> |
 | `vlan` _[VLANConfig](#vlanconfig)_ | vlan configuration for the network.<br />vlan.mode is the VLAN mode.<br />  When "Access" is set, OVN-Kubernetes configures the network logical switch port in access mode.<br />vlan.access is the access VLAN configuration.<br />vlan.access.id is the VLAN ID (VID) to be set on the network logical switch port.<br />vlan is optional, when omitted the underlying network default VLAN will be used (usually `1`).<br />When set, OVN-Kubernetes will apply VLAN configuration to the SDN infra and to the connected pods. |  | Optional: \{\} <br /> |
 | `macSecurity` _[MACSecurityConfig](#macsecurityconfig)_ | macSecurity configures MAC spoof protection on the network's logical switch ports. |  | Optional: \{\} <br /> |
+| `gateways` _[DualStackIPs](#dualstackips)_ |  |  | MaxItems: 2 <br />MaxLength: 45 <br />MinItems: 1 <br />Optional: \{\} <br /> |
+| `dnsServers` _[IP](#ip) array_ |  |  | MaxItems: 16 <br />MaxLength: 45 <br />Optional: \{\} <br /> |
+| `routes` _[Route](#route) array_ |  |  | MaxItems: 100 <br />Optional: \{\} <br /> |
+| `searchDomains` _string array_ |  |  | Optional: \{\} <br /> |
+| `ntp` _string_ |  |  | Optional: \{\} <br /> |
 
 
 #### MACSecurityConfig
@@ -436,6 +447,23 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `outboundSNAT` _[SNATOption](#snatoption)_ | OutboundSNAT defines the SNAT behavior for outbound traffic from pods. |  | Enum: [Enabled Disabled] <br />Required: \{\} <br /> |
 | `routing` _[RoutingOption](#routingoption)_ | Routing specifies whether the pod network routing is managed by OVN-Kubernetes or users. |  | Enum: [Managed Unmanaged] <br />Required: \{\} <br /> |
+
+
+#### Route
+
+
+
+
+
+
+
+_Appears in:_
+- [LocalnetConfig](#localnetconfig)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `prefix` _[CIDR](#cidr)_ |  |  | MaxLength: 43 <br />Required: \{\} <br />Required: \{\} <br /> |
+| `nexthop` _[IP](#ip)_ |  |  | MaxLength: 45 <br />Required: \{\} <br />Required: \{\} <br /> |
 
 
 #### RouteTargetString
