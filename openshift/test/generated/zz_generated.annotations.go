@@ -1072,7 +1072,7 @@ var AppendedAnnotations = map[string]string{
 
 	"ClusterNetworkConnect ValidatingAdmissionPolicy should reject regular user modifying or removing network-connect-subnet annotation": "[Disabled:Unimplemented]",
 
-	"Creating a static pod on a node Should successfully create then remove a static pod": "[Disabled:Unimplemented]",
+	"Creating a static pod on a node Should successfully create then remove a static pod": "[Suite:ovn-kubernetes/conformance/parallel]",
 
 	"DPU host node deletion restarts the DPU-side ovnkube-node and re-initializes the node once it is registered again [Serial]": "[Suite:ovn-kubernetes/conformance/serial]",
 
@@ -1866,11 +1866,11 @@ var AppendedAnnotations = map[string]string{
 
 	"OVS CPU affinity pinning can be enabled on specific nodes by creating enable_dynamic_cpu_affinity file": "[Disabled:Unimplemented]",
 
-	"Pod to external server PMTUD when a client ovnk pod targeting an external server is created when tests are run towards the agnhost echo server queries to the hostNetworked server pod on another node shall work for TCP": "[Disabled:Unimplemented]",
+	"Pod to external server PMTUD when a client ovnk pod targeting an external server is created when tests are run towards the agnhost echo server queries to the hostNetworked server pod on another node shall work for TCP": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"Pod to external server PMTUD when a client ovnk pod targeting an external server is created when tests are run towards the agnhost echo server queries to the hostNetworked server pod on another node shall work for UDP": "[Disabled:Unimplemented]",
+	"Pod to external server PMTUD when a client ovnk pod targeting an external server is created when tests are run towards the agnhost echo server queries to the hostNetworked server pod on another node shall work for UDP": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"Pod to pod TCP with low MTU when a client ovnk pod targeting an ovnk pod server(running on another node) with low mtu when MTU is lowered between the two nodes large queries to the server pod on another node shall work for TCP": "[Disabled:Unimplemented]",
+	"Pod to pod TCP with low MTU when a client ovnk pod targeting an ovnk pod server(running on another node) with low mtu when MTU is lowered between the two nodes large queries to the server pod on another node shall work for TCP": "[Suite:ovn-kubernetes/conformance/parallel]",
 
 	"Service Hairpin SNAT Should ensure service hairpin traffic is NOT SNATed to hairpin masquerade IP; GR LB": "[Disabled:Unimplemented]",
 
@@ -1960,11 +1960,11 @@ var AppendedAnnotations = map[string]string{
 
 	"Uplink route advertisements with Dynamic UDN allocation rebuilds the CUDN gateway with the reallocated node subnets after an inactive interval": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"blocking ICMP needs frag when a client VM pod with 1500 MTU targets a host networked pod should be able to send large TCP packet and not get a route cache entry": "[Disabled:Unimplemented]",
+	"blocking ICMP needs frag when a client VM pod with 1500 MTU targets a host networked pod should be able to send large TCP packet and not get a route cache entry": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"blocking ICMP needs frag when a client host networked pod with targets a proxy node nodeport service with ovnk networked backend should be able to send large UDP packet and not get a route cache entry": "[Disabled:Unimplemented]",
+	"blocking ICMP needs frag when a client host networked pod with targets a proxy node nodeport service with ovnk networked backend should be able to send large UDP packet and not get a route cache entry": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"blocking ICMP needs frag when an ovnk pod targets a host networked pod with large UDP should be able to send large UDP packet and not get a route cache entry": "[Disabled:Unimplemented]",
+	"blocking ICMP needs frag when an ovnk pod targets a host networked pod with large UDP should be able to send large UDP packet and not get a route cache entry": "[Suite:ovn-kubernetes/conformance/parallel]",
 
 	"e2e EgressQoS validation Should deny resources with bad values": "[Disabled:Unimplemented]",
 
@@ -2012,23 +2012,23 @@ var AppendedAnnotations = map[string]string{
 
 	"e2e OVN/OVS metrics sets the leader metric when the cluster manager is the leader": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"e2e br-int flow monitoring export validation Should validate flow data of br-int is sent to an external gateway with netflow v5": "[Disabled:Unimplemented]",
+	"e2e br-int flow monitoring export validation Should validate flow data of br-int is sent to an external gateway with netflow v5": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"e2e br-int flow monitoring export validation Should validate flow data of br-int is sent to an external gateway with sflow": "[Disabled:Unimplemented]",
+	"e2e br-int flow monitoring export validation Should validate flow data of br-int is sent to an external gateway with sflow": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"e2e control plane should provide Internet connection continuously when all ovnkube-control-plane pods are killed": "[Disabled:Unimplemented]",
+	"e2e control plane should provide Internet connection continuously when all ovnkube-control-plane pods are killed": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"e2e control plane should provide Internet connection continuously when all pods are killed on node running leader instance of ovnkube-control-plane": "[Disabled:Unimplemented]",
+	"e2e control plane should provide Internet connection continuously when all pods are killed on node running leader instance of ovnkube-control-plane": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"e2e control plane should provide Internet connection continuously when ovnkube-node pod is killed": "[Disabled:Unimplemented]",
+	"e2e control plane should provide Internet connection continuously when ovnkube-node pod is killed": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"e2e control plane should provide Internet connection continuously when pod running leader instance of ovnkube-control-plane is killed": "[Disabled:Unimplemented]",
+	"e2e control plane should provide Internet connection continuously when pod running leader instance of ovnkube-control-plane is killed": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"e2e control plane should provide connection to external host by DNS name from a pod": "[Disabled:Unimplemented]",
+	"e2e control plane should provide connection to external host by DNS name from a pod": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"e2e control plane test node readiness according to its defaults interface MTU size should get node not ready with a too small MTU": "[Disabled:Unimplemented]",
+	"e2e control plane test node readiness according to its defaults interface MTU size should get node not ready with a too small MTU": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"e2e control plane test node readiness according to its defaults interface MTU size should get node ready with a big enough MTU": "[Disabled:Unimplemented]",
+	"e2e control plane test node readiness according to its defaults interface MTU size should get node ready with a big enough MTU": "[Suite:ovn-kubernetes/conformance/parallel]",
 
 	"e2e egress IP validation on network of type Cluster Default Should fail if egressip-mark annotation is being added by a regular user": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
@@ -2352,23 +2352,23 @@ var AppendedAnnotations = map[string]string{
 
 	"e2e egress firewall policy validation with external containers Should validate the egress firewall policy functionality for allowed IP": "[Disabled:Unimplemented]",
 
-	"e2e ingress to host-networked pods traffic validation Validating ingress traffic to Host Networked pods with externalTrafficPolicy=local Should be allowed to node local host-networked endpoints by nodeport services": "[Disabled:Unimplemented]",
+	"e2e ingress to host-networked pods traffic validation Validating ingress traffic to Host Networked pods with externalTrafficPolicy=local Should be allowed to node local host-networked endpoints by nodeport services": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"e2e ingress traffic validation Validating ingress traffic Should be allowed by externalip services": "[Disabled:Unimplemented]",
+	"e2e ingress traffic validation Validating ingress traffic Should be allowed by externalip services": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"e2e ingress traffic validation Validating ingress traffic Should be allowed by nodeport services after upgrade to DualStack": "[Disabled:Unimplemented]",
+	"e2e ingress traffic validation Validating ingress traffic Should be allowed by nodeport services after upgrade to DualStack": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"e2e ingress traffic validation Validating ingress traffic Should be allowed by nodeport services": "[Disabled:Unimplemented]",
+	"e2e ingress traffic validation Validating ingress traffic Should be allowed by nodeport services": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"e2e ingress traffic validation Validating ingress traffic Should be allowed to node local cluster-networked endpoints by nodeport services with externalTrafficPolicy=local": "[Disabled:Unimplemented]",
+	"e2e ingress traffic validation Validating ingress traffic Should be allowed to node local cluster-networked endpoints by nodeport services with externalTrafficPolicy=local": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"e2e ingress traffic validation Validating ingress traffic to manually added node IPs Should be allowed by externalip services to a new node ip": "[Disabled:Unimplemented]",
+	"e2e ingress traffic validation Validating ingress traffic to manually added node IPs Should be allowed by externalip services to a new node ip": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"e2e network policy hairpinning validation Should validate the hairpinned traffic is always allowed": "[Disabled:Unimplemented]",
+	"e2e network policy hairpinning validation Should validate the hairpinned traffic is always allowed": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"test e2e inter-node connectivity between worker nodes Should validate connectivity within a namespace of pods on separate nodes": "[Disabled:Unimplemented]",
+	"test e2e inter-node connectivity between worker nodes Should validate connectivity within a namespace of pods on separate nodes": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"test e2e pod connectivity to host addresses Should validate connectivity from a pod to a non-node host address on same node": "[Disabled:Unimplemented]",
+	"test e2e pod connectivity to host addresses Should validate connectivity from a pod to a non-node host address on same node": "[Suite:ovn-kubernetes/conformance/parallel]",
 }
 
 func init() {
