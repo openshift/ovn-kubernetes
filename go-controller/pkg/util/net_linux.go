@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -31,6 +33,14 @@ import (
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 )
+
+func init() {
+	// Disable VF collection for package-level link operations; it is costly on PFs
+	// with many VFs and unnecessary.
+	if err := netlink.ConfigureHandle(netlink.HandleOptions{DisableVFInfoCollection: true}); err != nil {
+		panic(fmt.Sprintf("failed to configure netlink package handle: %v", err))
+	}
+}
 
 type NetLinkOps interface {
 	LinkList() ([]netlink.Link, error)
@@ -58,6 +68,7 @@ type NetLinkOps interface {
 	RouteAdd(route *netlink.Route) error
 	RouteReplace(route *netlink.Route) error
 	RouteListFiltered(family int, filter *netlink.Route, filterMask uint64) ([]netlink.Route, error)
+	RouteListFilteredIter(family int, filter *netlink.Route, filterMask uint64, f func(netlink.Route) bool) error
 	RuleListFiltered(family int, filter *netlink.Rule, filterMask uint64) ([]netlink.Rule, error)
 	RuleAdd(rule *netlink.Rule) error
 	RuleDel(rule *netlink.Rule) error
@@ -96,6 +107,28 @@ type defaultNetLinkOps struct {
 var netLinkOps NetLinkOps = &defaultNetLinkOps{}
 
 // SetNetLinkOpMockInst method would be used by unit tests in other packages
+// LinkByNameOrAlias returns the link named name, falling back to the link
+// whose alias matches name. Callers that rename a link record its original
+// name as the alias so it can be found and renamed back later; name-based
+// resolution (e.g. simulated DPU netdevices, which have no PCI identity)
+// needs the fallback to survive such renames.
+func LinkByNameOrAlias(name string) (netlink.Link, error) {
+	link, err := GetNetLinkOps().LinkByName(name)
+	if err != nil && GetNetLinkOps().IsLinkNotFoundError(err) {
+		links, listErr := GetNetLinkOps().LinkList()
+		if listErr != nil {
+			return nil, fmt.Errorf("link %s not found and listing links failed: %v", name, listErr)
+		}
+		for _, l := range links {
+			if attrs := l.Attrs(); attrs != nil && attrs.Alias == name {
+				klog.Infof("Resolved netdevice %s by alias on link %s", name, attrs.Name)
+				return l, nil
+			}
+		}
+	}
+	return link, err
+}
+
 func SetNetLinkOpMockInst(mockInst NetLinkOps) {
 	netLinkOps = mockInst
 }
@@ -233,6 +266,10 @@ func (defaultNetLinkOps) RouteReplace(route *netlink.Route) error {
 
 func (defaultNetLinkOps) RouteListFiltered(family int, filter *netlink.Route, filterMask uint64) ([]netlink.Route, error) {
 	return netlink.RouteListFiltered(family, filter, filterMask)
+}
+
+func (defaultNetLinkOps) RouteListFilteredIter(family int, filter *netlink.Route, filterMask uint64, f func(netlink.Route) bool) error {
+	return netlink.RouteListFilteredIter(family, filter, filterMask, f)
 }
 
 func (defaultNetLinkOps) RuleListFiltered(family int, filter *netlink.Rule, filterMask uint64) ([]netlink.Rule, error) {
@@ -1045,29 +1082,67 @@ func SetSupportsIPv6InterfaceForwarding(val bool) {
 	supportsIPv6InterfaceForwarding.Store(val)
 }
 
-// The sysctl fs interface uses slash as the path separator and allows interface names to
-// contain dots. But the CLI uses dots as the separator and expects interface names to
-// have been rewritten to use slashes instead.
-func sysctlIfName(ifName string) string {
-	return strings.ReplaceAll(ifName, ".", "/")
+// hostProcSysNet is where the chart mounts the host's /proc/sys/net for an
+// unprivileged ovnkube-node. The runtime mounts the container's own /proc/sys
+// read-only unless the container is privileged. A hostPath of /proc/sys/net
+// is the same procfs without that flag: the pod runs in the host network namespace,
+// and CAP_NET_ADMIN is all the kernel asks for to write them.
+const hostProcSysNet = "/host/proc/sys/net"
+
+// procSysNet is the directory sysctl writes go to.
+var procSysNet = detectProcSysNet()
+
+// procSysNetIsTestDir is set when tests redirect procSysNet to a scratch
+// directory, where the sysctl files have to be created rather than found.
+var procSysNetIsTestDir bool
+
+func detectProcSysNet() string {
+	if _, err := os.Stat(hostProcSysNet); err == nil {
+		return hostProcSysNet
+	}
+	return "/proc/sys/net"
+}
+
+// SysctlNetPath returns the file for the net.* sysctl at path, given relative
+// to net/, e.g. "ipv4/conf/eth0/forwarding".
+func SysctlNetPath(path string) string {
+	return filepath.Join(procSysNet, path)
+}
+
+// SetSysctlNet writes value to the net.* sysctl at path, given relative to
+// net/. Interface names are used as-is: unlike the sysctl CLI, the file path
+// has no separator conflict with dots in interface names.
+func SetSysctlNet(path, value string) error {
+	file := SysctlNetPath(path)
+	if procSysNetIsTestDir {
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(file, []byte(value), 0o644); err != nil {
+		return fmt.Errorf("failed to set sysctl %s to %s: %w", file, value, err)
+	}
+	return nil
+}
+
+// SetProcSysNetForTesting redirects sysctl writes to dir and returns a function
+// restoring the previous location.
+func SetProcSysNetForTesting(dir string) func() {
+	prev, prevIsTestDir := procSysNet, procSysNetIsTestDir
+	procSysNet, procSysNetIsTestDir = dir, true
+	return func() { procSysNet, procSysNetIsTestDir = prev, prevIsTestDir }
 }
 
 // SetForwardingModeForInterface updates the forwarding options for the specified interface
 func SetForwardingModeForInterface(ifName string) error {
 	if config.IPv4Mode {
-		setVal := fmt.Sprintf("net.ipv4.conf.%s.forwarding = 1", sysctlIfName(ifName))
-		stdout, stderr, err := RunSysctl("-w", setVal)
-		if err != nil || stdout != setVal {
-			return fmt.Errorf("could not set the correct IPv4 forwarding value for interface %s: stdout: %v, stderr: %v, err: %v",
-				ifName, stdout, stderr, err)
+		if err := SetSysctlNet(fmt.Sprintf("ipv4/conf/%s/forwarding", ifName), "1"); err != nil {
+			return fmt.Errorf("could not set the correct IPv4 forwarding value for interface %s: %w", ifName, err)
 		}
 	}
 	if config.IPv6Mode && SupportsIPv6InterfaceForwarding() {
-		setVal := fmt.Sprintf("net.ipv6.conf.%s.force_forwarding = 1", sysctlIfName(ifName))
-		stdout, stderr, err := RunSysctl("-w", setVal)
-		if err != nil || stdout != setVal {
-			return fmt.Errorf("could not set the correct IPv6 forwarding value for interface %s: stdout: %v, stderr: %v, err: %v",
-				ifName, stdout, stderr, err)
+		if err := SetSysctlNet(fmt.Sprintf("ipv6/conf/%s/force_forwarding", ifName), "1"); err != nil {
+			return fmt.Errorf("could not set the correct IPv6 forwarding value for interface %s: %w", ifName, err)
 		}
 	}
 	return nil
@@ -1080,23 +1155,70 @@ const rpFilterLooseMode = "2"
 // managementport interface.
 // NOTE: v6 doesn't have rp_filter strict mode block
 func SetRPFilterLooseModeForInterface(ifName string) error {
-	setVal := fmt.Sprintf("net.ipv4.conf.%s.rp_filter = %s", sysctlIfName(ifName), rpFilterLooseMode)
-	stdout, stderr, err := RunSysctl("-w", setVal)
-	if err != nil || stdout != setVal {
-		return fmt.Errorf("could not set the correct rp_filter value for interface %s: stdout: %v, stderr: %v, err: %v",
-			ifName, stdout, stderr, err)
+	if err := SetSysctlNet(fmt.Sprintf("ipv4/conf/%s/rp_filter", ifName), rpFilterLooseMode); err != nil {
+		return fmt.Errorf("could not set the correct rp_filter value for interface %s: %w", ifName, err)
 	}
 	return nil
 }
 
 // SetIPv6KeepAddrOnDownForInterface preserves global IPv6 addresses when an
 // interface changes state while it is attached to or detached from a VRF.
+// IsIPv6SysctlSupported reports whether the kernel exposes IPv6 sysctls: a
+// kernel with IPv6 disabled (ipv6.disable=1) has no /proc/sys/net/ipv6 tree.
+func IsIPv6SysctlSupported() bool {
+	_, err := os.Stat("/proc/sys/net/ipv6")
+	return err == nil
+}
+
 func SetIPv6KeepAddrOnDownForInterface(ifName string) error {
-	setVal := fmt.Sprintf("net.ipv6.conf.%s.keep_addr_on_down = 1", sysctlIfName(ifName))
-	stdout, stderr, err := RunSysctl("-w", setVal)
-	if err != nil || stdout != setVal {
-		return fmt.Errorf("could not enable IPv6 address retention for interface %s: stdout: %v, stderr: %v, err: %v",
-			ifName, stdout, stderr, err)
+	if err := SetSysctlNet(fmt.Sprintf("ipv6/conf/%s/keep_addr_on_down", ifName), "1"); err != nil {
+		return fmt.Errorf("could not enable IPv6 address retention for interface %s: %w", ifName, err)
 	}
 	return nil
+}
+
+// FilterRoutesByIfIndex sieves the provided routes to those that reference
+// the provided interface index. Filtering with netlink.RT_FILTER_OIF instead
+// would miss multipath routes, whose interfaces are carried in the nexthops
+// of Route.MultiPath while the top-level LinkIndex is 0.
+// FilterRoutesByIfIndex will return:
+//
+//	a) if ifIdx <= 0: routesUnfiltered
+//	b) else: a filtered list of routes
+//
+// The filter works as follows:
+//
+//	i)  return routes with LinkIndex == ifIdx
+//	ii) return routes with LinkIndex == 0 and where *all* MultiPaths have LinkIndex == ifIdx
+//
+// That also means: if a MultiPath route points out different interfaces,
+// then skip that route and do not return it.
+func FilterRoutesByIfIndex(routesUnfiltered []netlink.Route, ifIdx int) []netlink.Route {
+	if ifIdx <= 0 {
+		return routesUnfiltered
+	}
+	var routes []netlink.Route
+	for _, r := range routesUnfiltered {
+		if r.LinkIndex == ifIdx ||
+			multipathRouteMatchesIfIndex(r, ifIdx) {
+			routes = append(routes, r)
+		}
+	}
+	return routes
+}
+
+// multipathRouteMatchesIfIndex is a helper for FilterRoutesByIfIndex.
+func multipathRouteMatchesIfIndex(r netlink.Route, ifIdx int) bool {
+	if r.LinkIndex != 0 {
+		return false
+	}
+	if len(r.MultiPath) == 0 {
+		return false
+	}
+	for _, mr := range r.MultiPath {
+		if mr.LinkIndex != ifIdx {
+			return false
+		}
+	}
+	return true
 }

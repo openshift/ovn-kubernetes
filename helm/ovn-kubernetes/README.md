@@ -2,7 +2,7 @@
 
 -----------------------
 
-![Version: 1.3.0](https://img.shields.io/badge/Version-1.3.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 1.3.0](https://img.shields.io/badge/AppVersion-1.3.0-informational?style=flat-square)
+![Version: 1.4.0](https://img.shields.io/badge/Version-1.4.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 1.4.0](https://img.shields.io/badge/AppVersion-1.4.0-informational?style=flat-square)
 
 **Homepage:** <https://ovn-kubernetes.io/>
 
@@ -15,7 +15,7 @@ This Helm chart deploys OVN-Kubernetes, an OVN-based CNI plugin for Kubernetes t
 
 For installation instructions, see:
 
-- [Launching OVN-Kubernetes with Helm](../../docs/installation/launching-ovn-kubernetes-with-helm.md) — Kind quickstart and step-by-step install.
+- [Launching OVN-Kubernetes with Helm](../../docs/installation/launching-ovn-kubernetes-with-helm.md) — KinD quickstart and step-by-step install.
 - [Launching OVN-Kubernetes with kubeadm](../../docs/installation/INSTALL.KUBEADM.md) — multi-VM walkthrough on a `kubeadm`-bootstrapped cluster.
 
 The rest of this README documents the chart values.
@@ -77,7 +77,16 @@ false
 }
 </pre>
 </td>
-			<td>The secret used for pulling image. Use only if needed. Set create to have have secret created by helm</td>
+			<td>The secret used for pulling image. Use only if needed. Set create to have the secret created by helm</td>
+		</tr>
+		<tr>
+			<td>global.dummyGatewayBridge</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Create a gateway bridge without a system uplink (for development and CI)</td>
 		</tr>
 		<tr>
 			<td>global.egressIpHealthCheckPort</td>
@@ -332,6 +341,15 @@ true
 			<td>A comma separated set of IP subnets and the associated hostsubnetlengths (eg, \"10.128.0.0/14/23,10.0.0.0/14/23\") to use with the extended hybrid network</td>
 		</tr>
 		<tr>
+			<td>global.hybridOverlaySubnetWriters</td>
+			<td>list</td>
+			<td><pre lang="json">
+[]
+</pre>
+</td>
+			<td>Users other than ovnkube-cluster-manager allowed to write the hybrid overlay node subnet annotation</td>
+		</tr>
+		<tr>
 			<td>global.image.pullPolicy</td>
 			<td>string</td>
 			<td><pre lang="json">
@@ -440,15 +458,6 @@ unlimited
 			<td>Enable monitoring all data from SB DB instead of conditionally monitoring the data relevant to this node only @default true</td>
 		</tr>
 		<tr>
-			<td>global.nbPort</td>
-			<td>int</td>
-			<td><pre lang="json">
-6641
-</pre>
-</td>
-			<td>Port of north bound ovsdb</td>
-		</tr>
-		<tr>
 			<td>global.netFlowTargets</td>
 			<td>string</td>
 			<td><pre lang="json">
@@ -474,15 +483,6 @@ unlimited
 </pre>
 </td>
 			<td>OVN remote probe interval in ms  @default 100000</td>
-		</tr>
-		<tr>
-			<td>global.sbPort</td>
-			<td>int</td>
-			<td><pre lang="json">
-6642
-</pre>
-</td>
-			<td>Port of south bound ovsdb</td>
 		</tr>
 		<tr>
 			<td>global.sflowTargets</td>

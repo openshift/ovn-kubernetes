@@ -139,8 +139,13 @@ spec:
                 x-kubernetes-list-type: map
               defaultGateways:
                 description: |-
-                  DefaultGateways are default route next-hop IPs discovered for the
-                  selected host interface.
+                  DefaultGateways are distinct next-hop IPs from the selected host interface's
+                  lowest-metric default routes per IP family. Among those next hops only the
+                  ones with the highest weight are published; weights themselves are not
+                  represented, so lighter next hops of an unequal-weight multipath route are
+                  omitted rather than programmed as equal-cost paths.
+                  The limit is 256 total across both IP families per node and Uplink; it is
+                  an API bound, not a guarantee of dataplane or hardware offload capacity.
                 items:
                   description: IPAddress is an IP address.
                   maxLength: 64
@@ -148,9 +153,36 @@ spec:
                   x-kubernetes-validations:
                   - message: must be a valid IP address
                     rule: isIP(self)
-                maxItems: 2
+                maxItems: 256
                 type: array
                 x-kubernetes-list-type: atomic
+              hostFunction:
+                description: |-
+                  HostFunction identifies the PCI function (a PF, or a VF on that PF)
+                  backing the host interface. Only SR-IOV capable functions are
+                  published: they are the ones that can have a representor on a DPU,
+                  which is what this field exists to resolve. In split DPU mode the
+                  DPU-host publishes it so the DPU can resolve the interface's
+                  representor and OVS bridge directly, without scanning bridges by host
+                  MAC. Absent when the host interface has no such function or its
+                  identity cannot be resolved.
+                properties:
+                  pfID:
+                    description: PFID is the index of the physical function backing
+                      the host interface.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  vfID:
+                    description: |-
+                      VFID is the index of the virtual function on the physical function.
+                      Absent when the host interface is the physical function itself.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                required:
+                - pfID
+                type: object
               hostInterfaceName:
                 description: |-
                   HostInterfaceName is the host-visible Linux interface selected by

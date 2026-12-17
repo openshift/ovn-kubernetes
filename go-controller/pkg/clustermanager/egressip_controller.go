@@ -1466,7 +1466,14 @@ func (eIPC *egressIPClusterController) isEgressIPAddrConflict(egressIP net.IP) (
 		}
 		nodeHostAddrsSet, err := util.ParseNodeHostCIDRsDropNetMask(node)
 		if err != nil {
-			return false, "", fmt.Errorf("failed to parse node host cidrs for node %s: %v", node.Name, err)
+			// The annotation is the only source of this node's host addresses.
+			// If it is missing or unparseable there is nothing to compare the
+			// egress IP against, so skip the node rather than failing the check
+			// for every node. Such a node is also excluded from assignment, see
+			// the egress node event handler.
+			klog.Warningf("Skipping node %s for EgressIP conflict check, its host addresses are unknown: %v",
+				node.Name, err)
+			continue
 		}
 		if nodeHostAddrsSet.Has(egressIP.String()) {
 			return true, node.Name, nil
@@ -1923,7 +1930,8 @@ var (
 )
 
 func getEgressIPMarkAllocator() id.Allocator {
-	return id.NewIDAllocator("eip_mark", eipMarkMax-eipMarkMin)
+	// the mark range is inclusive of both ends, see util.IsEgressIPMarkValid
+	return id.NewIDAllocator("eip_mark", eipMarkMax-eipMarkMin+1)
 }
 
 // getOrAllocMark allocates a new mark integer for name using round-robin strategy if none was already allocated for name otherwise

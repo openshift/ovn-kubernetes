@@ -107,6 +107,10 @@ spec:
                           Mode controls how much of the IP configuration will be managed by OVN.
                           `Enabled` means OVN-Kubernetes will apply IP configuration to the SDN infrastructure and it will also assign IPs
                           from the selected subnet to the individual pods.
+                          `DHCP` delegates IP assignment to a DHCP server reachable on the physical network; OVN-Kubernetes
+                          does not allocate addresses. Lease acquisition depends on the workload type: regular pods use the
+                          DHCP CNI plugin on the node, while KubeVirt virtual machines run a DHCP client inside the guest OS.
+                          Only supported for Localnet Secondary networks, and currently only for IPv4.
                           `Disabled` means OVN-Kubernetes will only assign MAC addresses and provide layer 2 communication, letting users
                           configure IP addresses for the pods.
                           `Disabled` is only available for Secondary networks.
@@ -116,6 +120,7 @@ spec:
                         enum:
                         - Enabled
                         - Disabled
+                        - DHCP
                         type: string
                     type: object
                     x-kubernetes-validations:
@@ -145,6 +150,24 @@ spec:
                         families
                       rule: size(self) != 2 || !isCIDR(self[0]) || !isCIDR(self[1])
                         || cidr(self[0]).ip().family() != cidr(self[1]).ip().family()
+                  macSecurity:
+                    description: macSecurity configures MAC spoof protection on the
+                      network's logical switch ports.
+                    properties:
+                      mode:
+                        description: |-
+                          mode controls the MAC spoof protection enforcement posture.
+                          `Enabled` (default) restricts traffic to assigned addresses.
+                          `Disabled` removes all MAC spoof protection restrictions and enables unknown MAC address
+                          handling for nested virtualization and NFV use cases.
+                          Only `Disabled` requires ipam.mode to be Disabled.
+                        enum:
+                        - Enabled
+                        - Disabled
+                        type: string
+                    required:
+                    - mode
+                    type: object
                   mtu:
                     description: |-
                       MTU is the maximum transmission unit for a network.
@@ -218,6 +241,10 @@ spec:
                 - message: Disabled ipam.mode is only supported for Secondary network
                   rule: '!has(self.ipam) || !has(self.ipam.mode) || self.ipam.mode
                     != ''Disabled'' || self.role == ''Secondary'''
+                - message: DHCP ipam.mode is not supported for Layer2 topology, use
+                    Localnet topology instead
+                  rule: '!has(self.ipam) || !has(self.ipam.mode) || self.ipam.mode
+                    != ''DHCP'''
                 - message: JoinSubnets is only supported for Primary network
                   rule: '!has(self.joinSubnets) || has(self.role) && self.role ==
                     ''Primary'''
@@ -271,6 +298,14 @@ spec:
                     bits set)
                   rule: '!has(self.reservedSubnets) || self.reservedSubnets.all(s,
                     isCIDR(s) && cidr(s) == cidr(s).masked())'
+                - message: macSecurity.mode Disabled is only supported for Secondary
+                    networks
+                  rule: '!has(self.macSecurity) || self.macSecurity.mode != ''Disabled''
+                    || self.role == ''Secondary'''
+                - message: macSecurity.mode Disabled requires ipam.mode to be Disabled
+                  rule: '!has(self.macSecurity) || self.macSecurity.mode != ''Disabled''
+                    || (has(self.ipam) && has(self.ipam.mode) && self.ipam.mode ==
+                    ''Disabled'')'
               layer3:
                 description: Layer3 is the Layer3 topology configuration.
                 properties:
@@ -495,6 +530,15 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              vrfName:
+                description: |-
+                  VRFName is the name of the Linux VRF device that OVN-Kubernetes creates
+                  for this network on every node where the network is present. It is
+                  populated for primary networks. Consumers that must name the VRF, such
+                  as FRRConfiguration authors filling in the routers 'vrf' field, should
+                  read this value instead of deriving it.
+                maxLength: 15
+                type: string
             type: object
         required:
         - spec

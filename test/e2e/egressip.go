@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"sort"
@@ -34,8 +35,10 @@ import (
 	nadclient "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/typed/k8s.cni.cncf.io/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
@@ -465,6 +468,9 @@ type egressIPStatus struct {
 }
 
 type egressIP struct {
+	Metadata struct {
+		Name string `json:"name"`
+	} `json:"metadata"`
 	Status struct {
 		Items []egressIPStatus `json:"items"`
 	} `json:"status"`
@@ -1004,7 +1010,7 @@ var _ = ginkgo.Describe("e2e egress IP validation", feature.EgressIP, func() {
 		   0. Set two nodes as available for egress
 		   1. Create an EgressIP object with two egress IPs defined
 		   2. Check that the status is of length two and both are assigned to different nodes
-		   3. Create two pods matching the EgressIP: one running on each of the egress nodes
+		   3. Create two pods matching the EgressIP: pod1 on a non-egress node and pod2 on an egress node
 		   4. Check connectivity from both to an external "node" and verify that the IPs are both of the above
 		   5. Check connectivity from one pod to the other and verify that the connection is achieved
 		   6. Check connectivity from both pods to the api-server (running hostNetwork:true) and verifying that the connection is achieved
@@ -1090,7 +1096,7 @@ spec:
 						framework.Failf("Step 2. Check that the status is of length two and both are assigned to different nodess, failed, err: both egress IPs have been assigned to the same node")
 					}
 
-					ginkgo.By("3. Create two pods matching the EgressIP: one running on each of the egress nodes")
+					ginkgo.By("3. Create two pods matching the EgressIP: pod1 on a non-egress node and pod2 on an egress node")
 					_, err = createGenericPodWithLabel(f, pod1Name, pod1Node.name, f.Namespace.Name, getAgnHostHTTPPortBindFullCMD(clusterNetworkHTTPPort), podEgressLabel)
 					framework.ExpectNoError(err, "failed to create pod %s/%s", f.Namespace.Name, pod1Name)
 					_, err = createGenericPodWithLabel(f, pod2Name, pod2Node.name, f.Namespace.Name, getAgnHostHTTPPortBindFullCMD(clusterNetworkHTTPPort), podEgressLabel)
@@ -1107,10 +1113,23 @@ spec:
 						return true, nil
 					})
 					framework.ExpectNoError(err, "Step 3. Create two pods matching the EgressIP: one running on each of the egress nodes, failed, err: %v", err)
-					var pod2IP string
+					var pod1IP, pod2IP string
 					if isClusterDefaultNetwork(netConfigParams) {
-						pod2IP = getPodAddress(pod2Name, f.Namespace.Name)
+						pod1IPNet, err := getPodIPWithRetry(f.ClientSet, isIPv6TestRun, f.Namespace.Name, pod1Name)
+						framework.ExpectNoError(err, "Step 3. failed to get pod1 IP, err: %v", err)
+						pod1IP = pod1IPNet.String()
+						pod2IPNet, err := getPodIPWithRetry(f.ClientSet, isIPv6TestRun, f.Namespace.Name, pod2Name)
+						framework.ExpectNoError(err, "Step 3. failed to get pod2 IP, err: %v", err)
+						pod2IP = pod2IPNet.String()
 					} else {
+						pod1IP, err = getPodAnnotationIPsForAttachmentByIndex(
+							f.ClientSet,
+							f.Namespace.Name,
+							pod1Name,
+							namespacedName(f.Namespace.Name, netConfigParams.name),
+							0,
+						)
+						framework.ExpectNoError(err, "Step 3. Create two UDN pods matching the EgressIP: one running on each of the egress nodes, failed, err: %v", err)
 						pod2IP, err = getPodAnnotationIPsForAttachmentByIndex(
 							f.ClientSet,
 							f.Namespace.Name,
@@ -1138,9 +1157,13 @@ spec:
 						}
 					}
 
-					ginkgo.By("5. Check connectivity from one pod to the other and verify that the connection is achieved")
+					ginkgo.By("5. Check connectivity from non-egress node pod to egress node pod and verify that the connection is achieved")
 					err = wait.PollImmediate(retryInterval, retryTimeout, targetPodAndTest(f.Namespace.Name, pod1Name, pod2Name, pod2IP, clusterNetworkHTTPPort))
-					framework.ExpectNoError(err, "Step 5. Check connectivity from one pod to the other and verify that the connection is achieved, failed, err: %v", err)
+					framework.ExpectNoError(err, "Step 5. Check connectivity from non-egress node pod to egress node pod, failed, err: %v", err)
+
+					ginkgo.By("5. Check connectivity from egress node pod to non-egress node pod and verify that the connection is achieved")
+					err = wait.PollImmediate(retryInterval, retryTimeout, targetPodAndTest(f.Namespace.Name, pod2Name, pod1Name, pod1IP, clusterNetworkHTTPPort))
+					framework.ExpectNoError(err, "Step 5. Check connectivity from egress node pod to non-egress node pod, failed, err: %v", err)
 
 					ginkgo.By("6. Check connectivity from both pods to the api-server (running hostNetwork:true) and verifying that the connection is achieved")
 					// CDN exposes either IPv4 and/or IPv6 API endpoint depending on cluster configuration. The network which we are testing may not support this IP family. Skip if unsupported.
@@ -1817,13 +1840,17 @@ spec:
 			}
 
 			ginkgo.By("15. Check the OVN DB to ensure SNATs are added for either egressIP1 or egressIP3")
-			snats, err = e2ekubectl.RunKubectl(ovnKubernetesNamespace, "exec", dbPod, "-c", dbContainerName, "--", "ovn-nbctl", "--columns=external_ip", "find", "nat", logicalIP)
-			if err != nil {
-				framework.Failf("Error: Check the OVN DB to ensure SNATs are added for either egressIP1 or egressIP3, err: %v", err)
-			}
-			if !(strings.Contains(snats, "\""+egressIP3.String()+"\"") || strings.Contains(snats, "\""+toKeepEIP+"\"")) {
-				framework.Failf("Step 15. Check the OVN DB to ensure SNATs are added for either egressIP1 or egressIP3, failed")
-			}
+			// Status assignment precedes OVN programming on the destination node.
+			// Wait for its database, keeping the successful result for the next steps.
+			gomega.Eventually(func(g gomega.Gomega) {
+				snats, err = e2ekubectl.RunKubectl(ovnKubernetesNamespace, "exec", dbPod, "-c", dbContainerName, "--", "ovn-nbctl", "--columns=external_ip", "find", "nat", logicalIP)
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				g.Expect(snats).To(gomega.Or(
+					gomega.ContainSubstring("\""+egressIP3.String()+"\""),
+					gomega.ContainSubstring("\""+toKeepEIP+"\""),
+				))
+			}).WithTimeout(retryTimeout).WithPolling(retryInterval).Should(gomega.Succeed(),
+				"Step 15. Check the OVN DB to ensure SNATs are added for either egressIP1 or egressIP3")
 			var toDelete, unassignedEIP string
 			if strings.Contains(snats, "\""+egressIP3.String()+"\"") {
 				assignedEIP = egressIP3.String()
@@ -3294,16 +3321,12 @@ spec:
 				gomega.Expect(podCIDR).NotTo(gomega.BeEmpty(), "pod CIDR must not be empty for node %s", pod1Node.name)
 				monitorFilter := fmt.Sprintf("src net %s and dst host %s", podCIDR, targetIP)
 
-				ctx, ctxCancel := context.WithCancel(context.Background())
-				monitorOutput := ""
-				finishedMonitor := make(chan struct{})
-				go func() {
-					defer close(finishedMonitor)
-					var monitorErr error
-					monitorOutput, monitorErr = monitorTcpdumpOnNode(ctx, f, monitorPodName, egress1Node.name, secondaryIface.InfName,
-						"-n -vv -l", monitorFilter)
-					framework.ExpectNoError(monitorErr, "Failed to read monitor pod logs")
-				}()
+				// Create the monitor pod and wait (up to retryTimeout) until it is Running
+				// (capturing) before generating any traffic, so the capture cannot miss the
+				// EgressIP transition and reading the capture in Step 8 cannot race the pod
+				// startup. A failure or timeout to start aborts the spec here.
+				startTcpdumpMonitorPodOnNode(f, retryTimeout, monitorPodName, egress1Node.name, secondaryIface.InfName,
+					"-n -vv -l", monitorFilter)
 				framework.Logf("Traffic monitor pod started on node %s", egress1Node.name)
 
 				ginkgo.By(fmt.Sprintf("Step 4: Create %d pods FIRST (before EgressIP exists)", numTestPods))
@@ -3468,8 +3491,10 @@ spec:
 
 				ginkgo.By("Step 8: Analyze traffic capture for pod IP leaks during EgressIP application")
 				// This is the critical check: did any traffic leak with pod IPs during the transition?
-				ctxCancel()
-				<-finishedMonitor
+				// tcpdump keeps running; kubectl logs reads the capture so far (line-buffered via -l).
+				monitorOutput, monitorErr := e2ekubectl.NewKubectlCommand(f.Namespace.Name, "logs", monitorPodName).
+					WithTimeout(time.After(retryTimeout)).Exec()
+				framework.ExpectNoError(monitorErr, "Failed to read monitor pod logs")
 				if strings.Contains(monitorOutput, targetIP) {
 					framework.Failf("TRAFFIC LEAK DETECTED! Pod IPs were seen in traffic to %s"+
 						"This indicates traffic leaked with pod source IPs instead of egress IP %s during EgressIP application to existing pods.\ntcpdump output:\n%s",
@@ -3933,6 +3958,243 @@ spec:
 			_, err = e2ekubectl.RunKubectl("", "annotate", "--overwrite", "egressip", egressIPName, fmt.Sprintf("%s-", util.EgressIPMarkAnnotation))
 			gomega.Expect(err).To(gomega.HaveOccurred(), "Should fail if k8s.ovn.org/egressip-mark is being removed")
 			gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("The \"k8s.ovn.org/egressip-mark\" annotation cannot be modified or removed once set. This annotation is managed by the system.")))
+		})
+
+		ginkgo.It("Should skip orphaned nodes and assign EgressIPs to valid nodes", func() {
+			if isUserDefinedNetwork(netConfigParams) {
+				ginkgo.Skip("Unsupported for UDNs")
+			}
+
+			// Label two nodes for egress assignment
+			e2enode.AddOrUpdateLabelOnNode(f.ClientSet, egress1Node.name, "k8s.ovn.org/egress-assignable", "dummy")
+			e2enode.AddOrUpdateLabelOnNode(f.ClientSet, egress2Node.name, "k8s.ovn.org/egress-assignable", "dummy")
+
+			podNamespace := f.Namespace
+			ginkgo.By("Allocating EgressIP addresses before orphaning node")
+			var egressIP1, egressIP2 net.IP
+			var err error
+			if utilnet.IsIPv6String(egress1Node.nodeIP) {
+				egressIP1, err = allocators.NewPrimaryIPv6(egress1Node.name)
+				framework.ExpectNoError(err, "Failed to allocate IPv6 for EgressIP1")
+				egressIP2, err = allocators.NewPrimaryIPv6(egress2Node.name)
+				framework.ExpectNoError(err, "Failed to allocate IPv6 for EgressIP2")
+			} else {
+				egressIP1, err = allocators.NewPrimaryIPv4(egress1Node.name)
+				framework.ExpectNoError(err, "Failed to allocate IPv4 for EgressIP1")
+				egressIP2, err = allocators.NewPrimaryIPv4(egress2Node.name)
+				framework.ExpectNoError(err, "Failed to allocate IPv4 for EgressIP2")
+			}
+
+			// A bare Node is stable: unlike a real kind node, no ovnkube-node
+			// instance can recreate its host-cidrs annotation. The conflict
+			// check must skip this stale/orphaned node while assigning to the
+			// two real, labelled nodes above.
+			egressNode, err := f.ClientSet.CoreV1().Nodes().Get(
+				context.TODO(), egress1Node.name, metav1.GetOptions{})
+			framework.ExpectNoError(err, "Failed to get egress node %s", egress1Node.name)
+			// Copy the egress configuration, but let cluster-manager assign its
+			// own node subnet: admission permits only that controller to write it.
+			// Deliberately omit host-cidrs so the node is rejected.
+			orphanNodeAnnotations := map[string]string{
+				util.OvnNodeIfAddr: egressNode.Annotations[util.OvnNodeIfAddr],
+			}
+			const cloudEgressIPConfigAnnotation = "cloud.network.openshift.io/egress-ipconfig"
+			if cloudEgressIPConfig, ok := egressNode.Annotations[cloudEgressIPConfigAnnotation]; ok {
+				orphanNodeAnnotations[cloudEgressIPConfigAnnotation] = cloudEgressIPConfig
+			}
+			orphanNodeName := fmt.Sprintf("eip-orphan-%d", time.Now().UnixNano())
+			ginkgo.By("Creating an orphan node without host-cidrs")
+			_, err = f.ClientSet.CoreV1().Nodes().Create(context.TODO(), &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: orphanNodeName,
+					Labels: map[string]string{
+						"k8s.ovn.org/egress-assignable": "dummy",
+					},
+				},
+				Status: corev1.NodeStatus{
+					Conditions: []corev1.NodeCondition{
+						{
+							Type:   corev1.NodeReady,
+							Status: corev1.ConditionTrue,
+						},
+					},
+				},
+			}, metav1.CreateOptions{})
+			framework.ExpectNoError(err, "Failed to create orphan node %s", orphanNodeName)
+			providerCtx.AddCleanUpFn(func() error {
+				_, err := e2ekubectl.RunKubectl(
+					"default", "delete", "node", orphanNodeName,
+					"--ignore-not-found=true", "--wait=false",
+				)
+				return err
+			})
+
+			// Protected annotations must be written by the trusted cluster-manager
+			// identity, which can patch nodes/status but cannot create Nodes.
+			clusterManagerConfig := rest.CopyConfig(f.ClientConfig())
+			clusterManagerConfig.Impersonate = rest.ImpersonationConfig{
+				UserName: fmt.Sprintf("system:serviceaccount:%s:ovnkube-cluster-manager",
+					deploymentconfig.Get().OVNKubernetesNamespace()),
+			}
+			clusterManagerClient, err := clientset.NewForConfig(clusterManagerConfig)
+			framework.ExpectNoError(err, "Failed to create cluster-manager impersonation client")
+			annotationPatch, err := json.Marshal(map[string]any{
+				"metadata": map[string]any{"annotations": orphanNodeAnnotations},
+			})
+			framework.ExpectNoError(err, "Failed to marshal orphan node annotations")
+			patchCtx, cancelPatch := context.WithTimeout(context.Background(), retryTimeout)
+			defer cancelPatch()
+			_, err = clusterManagerClient.CoreV1().Nodes().Patch(patchCtx, orphanNodeName,
+				k8stypes.MergePatchType, annotationPatch, metav1.PatchOptions{}, "status")
+			framework.ExpectNoError(err, "Failed to annotate orphan node %s", orphanNodeName)
+
+			ginkgo.By("Waiting for cluster-manager to observe the orphan node")
+			err = wait.PollImmediate(retryInterval, retryTimeout, func() (bool, error) {
+				node, err := f.ClientSet.CoreV1().Nodes().Get(
+					context.TODO(), orphanNodeName, metav1.GetOptions{})
+				if err != nil {
+					framework.Logf(
+						"Failed to read orphan node %s while waiting for cluster-manager to observe it: %v",
+						orphanNodeName, err,
+					)
+					return false, nil
+				}
+				subnets, err := util.ParseNodeHostSubnetAnnotation(node, types.DefaultNetworkName)
+				return node.Annotations[util.OvnNodeID] != "" && err == nil && len(subnets) > 0, nil
+			})
+			framework.ExpectNoError(err,
+				"Cluster-manager did not observe orphan node %s", orphanNodeName)
+
+			ginkgo.By("Waiting for the EgressIP controller to process the orphan node")
+			controlPlaneNamespace := deploymentconfig.Get().OVNKubernetesNamespace()
+			controllerLogStart := time.Now().Add(-retryTimeout - time.Minute)
+			expectedControllerLog := fmt.Sprintf(
+				"Node %s is not egress-assignable: failed to parse host-cidrs", orphanNodeName)
+			err = wait.PollImmediate(retryInterval, retryTimeout, func() (bool, error) {
+				controlPlanePods, err := f.ClientSet.CoreV1().Pods(controlPlaneNamespace).List(
+					context.TODO(), metav1.ListOptions{LabelSelector: "name=ovnkube-control-plane"})
+				if err != nil {
+					framework.Logf("Failed to list ovnkube-control-plane pods while waiting for the EgressIP controller: %v", err)
+					return false, nil
+				}
+				for _, controlPlanePod := range controlPlanePods.Items {
+					logs, err := pod.GetPodLogsSince(context.TODO(), f.ClientSet, controlPlaneNamespace,
+						controlPlanePod.Name, "ovnkube-cluster-manager", controllerLogStart)
+					if err != nil {
+						framework.Logf("Failed to read EgressIP controller logs from pod %s: %v", controlPlanePod.Name, err)
+						continue
+					}
+					if strings.Contains(logs, expectedControllerLog) {
+						return true, nil
+					}
+				}
+				return false, nil
+			})
+			framework.ExpectNoError(err,
+				"EgressIP controller did not process orphan node %s", orphanNodeName)
+
+			egressIPConfig1 := fmt.Sprintf(`apiVersion: k8s.ovn.org/v1
+kind: EgressIP
+metadata:
+    name: eip-test-1
+spec:
+    egressIPs:
+    - %s
+    podSelector:
+        matchLabels:
+            egress-pod: "true"
+    namespaceSelector:
+        matchLabels:
+            kubernetes.io/metadata.name: %s
+`, egressIP1.String(), podNamespace.Name)
+
+			egressIPConfig2 := fmt.Sprintf(`apiVersion: k8s.ovn.org/v1
+kind: EgressIP
+metadata:
+    name: eip-test-2
+spec:
+    egressIPs:
+    - %s
+    podSelector:
+        matchLabels:
+            egress-pod: "true"
+    namespaceSelector:
+        matchLabels:
+            kubernetes.io/metadata.name: %s
+`, egressIP2.String(), podNamespace.Name)
+
+			tmpDir, err := os.MkdirTemp("", "egressip-test-")
+			if err != nil {
+				framework.Failf("Unable to create temp directory: %v", err)
+			}
+			defer os.RemoveAll(tmpDir)
+
+			egressIPYaml1 := filepath.Join(tmpDir, "eip-test-1.yaml")
+			if err := os.WriteFile(egressIPYaml1, []byte(egressIPConfig1), 0644); err != nil {
+				framework.Failf("Unable to write EgressIP YAML to disk: %v", err)
+			}
+
+			egressIPYaml2 := filepath.Join(tmpDir, "eip-test-2.yaml")
+			if err := os.WriteFile(egressIPYaml2, []byte(egressIPConfig2), 0644); err != nil {
+				framework.Failf("Unable to write EgressIP YAML to disk: %v", err)
+			}
+
+			framework.Logf("Create the EgressIP configurations")
+			e2ekubectl.RunKubectlOrDie("default", "create", "-f", egressIPYaml1)
+			providerCtx.AddCleanUpFn(func() error {
+				_, err := e2ekubectl.RunKubectl("default", "delete", "egressip", "eip-test-1", "--ignore-not-found=true")
+				return err
+			})
+
+			e2ekubectl.RunKubectlOrDie("default", "create", "-f", egressIPYaml2)
+			providerCtx.AddCleanUpFn(func() error {
+				_, err := e2ekubectl.RunKubectl("default", "delete", "egressip", "eip-test-2", "--ignore-not-found=true")
+				return err
+			})
+
+			// Returns the node each of the two test EgressIPs is assigned to.
+			// An EgressIP that has no assignment yet is absent from the map.
+			assignedNodes := func() map[string]string {
+				egressIPStdout, err := e2ekubectl.RunKubectl("default", "get", "eip", "-o", "json")
+				if err != nil {
+					framework.Logf("Error getting EgressIPs: %v", err)
+					return nil
+				}
+				var egressIPList egressIPs
+				if err := json.Unmarshal([]byte(egressIPStdout), &egressIPList); err != nil {
+					framework.Logf("Error unmarshaling EgressIP list: %v", err)
+					return nil
+				}
+				assigned := map[string]string{}
+				for _, eip := range egressIPList.Items {
+					if eip.Metadata.Name != "eip-test-1" && eip.Metadata.Name != "eip-test-2" {
+						continue
+					}
+					if len(eip.Status.Items) > 0 {
+						assigned[eip.Metadata.Name] = eip.Status.Items[0].Node
+					}
+				}
+				return assigned
+			}
+
+			ginkgo.By("Verifying both EgressIPs are assigned while one node is orphaned")
+			var assigned map[string]string
+			err = wait.PollImmediate(retryInterval, retryTimeout, func() (bool, error) {
+				assigned = assignedNodes()
+				framework.Logf("Current EgressIP assignments: %v", assigned)
+
+				for egressIPName, nodeName := range assigned {
+					if nodeName == orphanNodeName {
+						return false, fmt.Errorf(
+							"EgressIP %s was assigned to orphan node %s",
+							egressIPName, orphanNodeName,
+						)
+					}
+				}
+				return len(assigned) == 2, nil
+			})
+			framework.ExpectNoError(err,
+				"Both EgressIPs should have been assigned despite orphan node %s", orphanNodeName)
 		})
 
 		ginkgo.It("should prevent duplicate MAC responses when egress node is rebooted", func() {

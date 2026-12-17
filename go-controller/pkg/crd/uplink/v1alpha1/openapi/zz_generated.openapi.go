@@ -27,6 +27,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		types.NetworkSelector{}.OpenAPIModelName():                     schema_go_controller_pkg_crd_types_NetworkSelector(ref),
 		types.PrimaryUserDefinedNetworkSelector{}.OpenAPIModelName():   schema_go_controller_pkg_crd_types_PrimaryUserDefinedNetworkSelector(ref),
 		types.SecondaryUserDefinedNetworkSelector{}.OpenAPIModelName(): schema_go_controller_pkg_crd_types_SecondaryUserDefinedNetworkSelector(ref),
+		v1alpha1.HostFunction{}.OpenAPIModelName():                     schema_pkg_crd_uplink_v1alpha1_HostFunction(ref),
 		v1alpha1.OVSBridgeStatus{}.OpenAPIModelName():                  schema_pkg_crd_uplink_v1alpha1_OVSBridgeStatus(ref),
 		v1alpha1.Uplink{}.OpenAPIModelName():                           schema_pkg_crd_uplink_v1alpha1_Uplink(ref),
 		v1alpha1.UplinkList{}.OpenAPIModelName():                       schema_pkg_crd_uplink_v1alpha1_UplinkList(ref),
@@ -281,6 +282,35 @@ func schema_go_controller_pkg_crd_types_SecondaryUserDefinedNetworkSelector(ref 
 		},
 		Dependencies: []string{
 			metav1.LabelSelector{}.OpenAPIModelName()},
+	}
+}
+
+func schema_pkg_crd_uplink_v1alpha1_HostFunction(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "HostFunction identifies a PCI function: a physical function by its index, or a virtual function by the PF index and its own index on that PF.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"pfID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PFID is the index of the physical function backing the host interface.",
+							Default:     0,
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"vfID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "VFID is the index of the virtual function on the physical function. Absent when the host interface is the physical function itself.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+				},
+				Required: []string{"pfID"},
+			},
+		},
 	}
 }
 
@@ -628,6 +658,12 @@ func schema_pkg_crd_uplink_v1alpha1_UplinkStateStatus(ref common.ReferenceCallba
 							Format:      "",
 						},
 					},
+					"hostFunction": {
+						SchemaProps: spec.SchemaProps{
+							Description: "HostFunction identifies the PCI function (a PF, or a VF on that PF) backing the host interface. Only SR-IOV capable functions are published: they are the ones that can have a representor on a DPU, which is what this field exists to resolve. In split DPU mode the DPU-host publishes it so the DPU can resolve the interface's representor and OVS bridge directly, without scanning bridges by host MAC. Absent when the host interface has no such function or its identity cannot be resolved.",
+							Ref:         ref(v1alpha1.HostFunction{}.OpenAPIModelName()),
+						},
+					},
 					"ipAddresses": {
 						VendorExtensible: spec.VendorExtensible{
 							Extensions: spec.Extensions{
@@ -654,7 +690,7 @@ func schema_pkg_crd_uplink_v1alpha1_UplinkStateStatus(ref common.ReferenceCallba
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "DefaultGateways are default route next-hop IPs discovered for the selected host interface.",
+							Description: "DefaultGateways are distinct next-hop IPs from the selected host interface's lowest-metric default routes per IP family. Among those next hops only the ones with the highest weight are published; weights themselves are not represented, so lighter next hops of an unequal-weight multipath route are omitted rather than programmed as equal-cost paths. The limit is 256 total across both IP families per node and Uplink; it is an API bound, not a guarantee of dataplane or hardware offload capacity.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -693,7 +729,7 @@ func schema_pkg_crd_uplink_v1alpha1_UplinkStateStatus(ref common.ReferenceCallba
 			},
 		},
 		Dependencies: []string{
-			v1alpha1.OVSBridgeStatus{}.OpenAPIModelName(), metav1.Condition{}.OpenAPIModelName()},
+			v1alpha1.HostFunction{}.OpenAPIModelName(), v1alpha1.OVSBridgeStatus{}.OpenAPIModelName(), metav1.Condition{}.OpenAPIModelName()},
 	}
 }
 

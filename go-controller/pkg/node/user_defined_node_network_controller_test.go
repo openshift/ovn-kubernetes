@@ -421,7 +421,6 @@ var _ = Describe("UserDefinedNodeNetworkController: UserDefinedPrimaryNetwork Ga
 			setUpGatewayFakeOVSCommands(fexec)
 			deleteStaleManagementPortFakeCommands(fexec, mgtPort)
 			getCreationFakeCommands(fexec, mgtPort, mgtPortMAC, netName, nodeName, NetInfo.MTU())
-			getRPFilterLooseModeFakeCommands(fexec)
 			setUpUDNOpenflowManagerFakeOVSCommands(fexec)
 			getDeletionFakeOVSCommands(fexec, mgtPort)
 
@@ -544,6 +543,7 @@ var _ = Describe("UserDefinedNodeNetworkController: UserDefinedPrimaryNetwork Ga
 			Expect(v6MasqIPRule).To(BeTrue())
 
 			By("delete the network and ensure its associated VRF device is also deleted")
+			controller.Stop()
 			err = controller.Cleanup()
 			Expect(err).NotTo(HaveOccurred())
 			Eventually(func() error {
@@ -564,6 +564,9 @@ var _ = Describe("UserDefinedNodeNetworkController: UserDefinedPrimaryNetwork Ga
 			return nil
 		})
 		Expect(err).NotTo(HaveOccurred())
+		expectMgmtPortSysctls(Default, types.K8sMgmtIntfName)
+		expectForwardingSysctls(Default, "breth0")
+		expectMgmtPortSysctls(Default, mgtPort)
 		Expect(fexec.CalledMatchesExpected()).To(BeTrue(), fexec.ErrorDesc)
 	})
 })
