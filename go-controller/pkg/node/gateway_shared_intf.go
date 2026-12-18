@@ -694,14 +694,17 @@ func addServiceRules(service *corev1.Service, netInfo util.NetInfo, localEndpoin
 
 	if npw == nil || !npw.dpuMode {
 		// add iptables/nftables rules only in full mode
-		iptRules := getGatewayIPTRules(service, localEndpoints, svcHasLocalHostNetEndPnt)
-		if len(iptRules) > 0 {
-			if err := insertIptRules(iptRules); err != nil {
-				err = fmt.Errorf("failed to add iptables rules for service %s/%s: %v",
-					service.Namespace, service.Name, err)
-				errors = append(errors, err)
-			}
-		}
+		//
+		// Add the nftables elements before the iptables rules. In local gateway
+		// mode, the eTP=Local iptables DNAT rules steer external traffic into
+		// the management port, and the mgmtport-no-snat-* elements exempt that
+		// traffic from SNAT to the management port IP. NAT is decided on the
+		// first packet of a connection and then cached in conntrack, so a
+		// connection whose first packet sees the DNAT but not yet the exemption
+		// stays SNATed for its whole lifetime, even after the exemption is
+		// added. In shared gateway mode, br-ex sends this traffic straight into
+		// OVN, so it does not hit these DNAT rules. The UDN service mark
+		// elements are added in the same transaction, also before the DNAT.
 		nftElems := getGatewayNFTRules(service, localEndpoints, svcHasLocalHostNetEndPnt)
 		if netInfo.IsPrimaryNetwork() && activeNetwork != nil {
 			nftElems = append(nftElems, getUDNNFTRules(service, activeNetwork)...)
@@ -709,6 +712,14 @@ func addServiceRules(service *corev1.Service, netInfo util.NetInfo, localEndpoin
 		if len(nftElems) > 0 {
 			if err := nodenft.UpdateNFTElements(nftElems); err != nil {
 				err = fmt.Errorf("failed to update nftables rules for service %s/%s: %v",
+					service.Namespace, service.Name, err)
+				errors = append(errors, err)
+			}
+		}
+		iptRules := getGatewayIPTRules(service, localEndpoints, svcHasLocalHostNetEndPnt)
+		if len(iptRules) > 0 {
+			if err := insertIptRules(iptRules); err != nil {
+				err = fmt.Errorf("failed to add iptables rules for service %s/%s: %v",
 					service.Namespace, service.Name, err)
 				errors = append(errors, err)
 			}
@@ -1062,6 +1073,23 @@ func (npw *nodePortWatcher) SyncServices(services []interface{}) error {
 	npw.ofm.requestFlowSync()
 	// sync netfilter rules once only for Full mode
 	if !npw.dpuMode {
+		// Add every nftables element required by keepIPTRules (the management
+		// port no-SNAT exemptions and the UDN service marks) before
+		// (re)installing those DNAT rules, see addServiceRules. Stale elements
+		// are only removed by recreateNFTSet and recreateNFTMap below, after
+		// the iptables chains no longer DNAT for them. The set and map elements
+		// are added separately, like they are recreated separately below, so a
+		// failure on the UDN maps does not hold back the exemptions.
+		if len(keepNFTSetElems) > 0 {
+			if err = nodenft.UpdateNFTElements(keepNFTSetElems); err != nil {
+				errors = append(errors, fmt.Errorf("failed to add management port no-SNAT nftables elements: %w", err))
+			}
+		}
+		if len(keepNFTMapElems) > 0 {
+			if err = nodenft.UpdateNFTElements(keepNFTMapElems); err != nil {
+				errors = append(errors, fmt.Errorf("failed to add UDN service mark nftables elements: %w", err))
+			}
+		}
 		// (NOTE: Order is important, add jump to iptableETPChain before jump to NP/EIP chains)
 		for _, chain := range []string{iptableITPChain, iptableNodePortChain, iptableExternalIPChain, iptableETPChain} {
 			if err = recreateIPTRules("nat", chain, keepIPTRules); err != nil {
