@@ -463,10 +463,12 @@ func podNeedsUpdate(oldObj, newObj *corev1.Pod) bool {
 	if oldObj == nil || newObj == nil {
 		return true
 	}
-	// react to pod IP changes
+	// react to pod IP changes and to the start of deletion. IPAM may reuse the
+	// default-network IP while the API object is still terminating.
 	return !reflect.DeepEqual(oldObj.Status, newObj.Status) ||
 		oldObj.Annotations[types.OvnPodAnnotationName] != newObj.Annotations[types.OvnPodAnnotationName] ||
-		oldObj.Annotations[util.UDNOpenPortsAnnotationName] != newObj.Annotations[util.UDNOpenPortsAnnotationName]
+		oldObj.Annotations[util.UDNOpenPortsAnnotationName] != newObj.Annotations[util.UDNOpenPortsAnnotationName] ||
+		(oldObj.DeletionTimestamp == nil) != (newObj.DeletionTimestamp == nil)
 }
 
 func (m *UDNHostIsolationManager) reconcilePod(key string) error {
@@ -483,12 +485,27 @@ func (m *UDNHostIsolationManager) reconcilePod(key string) error {
 		}
 		return fmt.Errorf("failed to fetch pod %s in namespace %s", name, namespace)
 	}
+	// IPAM can hand the default-network IP to another pod as soon as this one is
+	// terminating, while the object still exists. The output drop below matches
+	// every host-originated packet to that IP except kubelet. That includes the
+	// node-local API proxy SYN-ACK, which never reaches ovn-k8s-mp0. Release the
+	// isolation elements at the start of termination. A newer pod that already
+	// owns the same IP keeps the element through elementToPods.
+	if pod.DeletionTimestamp != nil {
+		return m.updateWithPodInfo(key, &podInfo{})
+	}
 	pi, parseErr, err := m.getPodInfo(key, pod)
 	if err != nil {
 		return err
 	}
 	if pi == nil {
-		// this pod doesn't need to be updated
+		// The pod is not a primary UDN pod, or its annotation or IPs are gone.
+		// Forget elements previously installed for this key. Pods that were never
+		// isolated are left alone so a reconcile before nftables is configured,
+		// and every ordinary pod, does not touch nftables.
+		if m.podHasIsolationElements(key) {
+			return m.updateWithPodInfo(key, &podInfo{})
+		}
 		return nil
 	}
 	err = m.updateWithPodInfo(key, pi)
@@ -540,6 +557,17 @@ func (m *UDNHostIsolationManager) getPodInfo(podKey string, pod *corev1.Pod) (*p
 	pi.ipsv4, pi.ipsv6 = splitIPsPerFamily(podIPs)
 	pi.icmpv4, pi.icmpv6, pi.openPortsv4, pi.openPortsv6 = m.getOpenPortSets(pi.ipsv4, pi.ipsv6, openPorts)
 	return pi, parseErr, nil
+}
+
+// podHasIsolationElements reports whether this pod key still owns host-isolation
+// set elements. A nil set has length zero.
+func (m *UDNHostIsolationManager) podHasIsolationElements(podKey string) bool {
+	return len(m.udnPodIPsv4.podElements[podKey]) > 0 ||
+		len(m.udnPodIPsv6.podElements[podKey]) > 0 ||
+		len(m.udnOpenPortsv4.podElements[podKey]) > 0 ||
+		len(m.udnOpenPortsv6.podElements[podKey]) > 0 ||
+		len(m.udnOpenPortsICMPv4.podElements[podKey]) > 0 ||
+		len(m.udnOpenPortsICMPv6.podElements[podKey]) > 0
 }
 
 // updateWithPodInfo updates the nftables sets with given podInfo for a given pod.

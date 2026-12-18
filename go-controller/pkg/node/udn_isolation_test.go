@@ -399,6 +399,43 @@ add rule inet ovn-kubernetes udn-isolation ip6 daddr @udn-pod-default-ips-v6 dro
 			}).Should(Succeed())
 		})
 
+		It("on pod no longer being a primary UDN pod", func() {
+			start(newPodWithIPs(nadNamespace, "pod1", true, []string{"1.1.1.1", "2014:100:200::1"}))
+			err := nodenft.MatchNFTRules(getExpectedDump([]string{"1.1.1.1"}, []string{"2014:100:200::1"}), nft.Dump())
+			Expect(err).NotTo(HaveOccurred())
+
+			pod, err := fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Get(context.TODO(), "pod1", metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			delete(pod.Annotations, types.OvnPodAnnotationName)
+			_, err = fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Update(context.TODO(), pod, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(func() error {
+				return nodenft.MatchNFTRules(getExpectedDump(nil, nil), nft.Dump())
+			}).Should(Succeed())
+		})
+
+		It("on pod becoming terminating", func() {
+			start(newPodWithIPs(nadNamespace, "pod1", true, []string{"1.1.1.1", "2014:100:200::1"}))
+			err := nodenft.MatchNFTRules(getExpectedDump([]string{"1.1.1.1"}, []string{"2014:100:200::1"}), nft.Dump())
+			Expect(err).NotTo(HaveOccurred())
+
+			// Keep the API object. IPAM reuses the address at the start of
+			// termination, before the pod disappears.
+			pod, err := fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Get(context.TODO(), "pod1", metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			now := metav1.Now()
+			pod.DeletionTimestamp = &now
+			_, err = fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Update(context.TODO(), pod, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(func() error {
+				return nodenft.MatchNFTRules(getExpectedDump(nil, nil), nft.Dump())
+			}).Should(Succeed())
+
+			remaining, err := fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Get(context.TODO(), "pod1", metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(remaining.DeletionTimestamp).NotTo(BeNil())
+		})
+
 		It("on pod delete", func() {
 			start(
 				newPodWithIPs(nadNamespace, "pod1", true, []string{"1.1.1.1", "2014:100:200::1"}),
