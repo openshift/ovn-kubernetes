@@ -102,7 +102,7 @@ spec:
             "name": "tenantblue",
             "type": "ovn-k8s-cni-overlay",
             "topology":"layer3",
-            "subnets": "10.128.0.0/16/24",
+            "subnets": "10.128.0.0/16/24,10.129.0.0/16/24",
             "mtu": 1300,
             "netAttachDefName": "ns1/l3-network"
     }
@@ -113,16 +113,20 @@ spec:
 - `name` (string, required): the name of the network. This attribute is **not** namespaced.
 - `type` (string, required): "ovn-k8s-cni-overlay".
 - `topology` (string, required): "layer3".
-- `subnets` (string, required): a comma separated list of subnets. When multiple subnets
-  are provided, the user will get an IP from each subnet.
+- `subnets` (string, required): a comma-separated list of cluster subnets from
+  which per-node subnets are allocated. Each node receives one subnet per IP
+  family.
 - `mtu` (integer, optional): explicitly set MTU to the specified value. Defaults to the value chosen by the kernel.
 - `netAttachDefName` (string, required): must match `<namespace>/<net-attach-def name>`
   of the surrounding object.
 
 > [!NOTE]
-> the `subnets` attribute indicates both the subnet across the cluster, and per node.
-  The example above means you have a /16 subnet for the network, but each **node** has
-  a /24 subnet.
+> The `subnets` attribute defines the cluster subnet allocation pool for each IP
+  family. Each node receives one subnet per IP family from that pool.
+  In the example above, the IPv4 pool consists of two `/16` cluster subnets,
+  each divided into `/24` per-node subnets. Cluster subnets must not overlap,
+  and all subnets in the same IP family must use the same per-node subnet
+  prefix length.
 
 > [!NOTE]
 > routed - layer3 - topology networks **only** allow for east/west traffic.
@@ -169,11 +173,16 @@ spec:
   IP addresses in a `ipamclaims.k8s.cni.cncf.io` object. This IP addresses will
   be reused by other pods if requested. Useful for KubeVirt VMs. Only makes
   sense if the `subnets` attribute is also defined.
+- `macSecurityMode` (string, optional): `enabled` (default) or `disabled`.
+  When `disabled` the network logical-switch-port MAC security is turned off.
+  The `disabled` mode requires `subnets` to be **unset**. The `enabled` mode
+  preserves the default MAC protection with or without IPAM.
 
 > [!NOTE]
 > when the subnets attribute is omitted, the logical switch implementing the
   network will only provide layer 2 communication, and the users must configure
-  IPs for the pods. Port security will only prevent MAC spoofing.
+  IPs for the pods. Port security will only prevent MAC spoofing, unless it has
+  been disabled, see [MAC Security](../user-defined-networks/user-defined-networks.md#mac-security).
 
 > [!NOTE]
 > switched - layer2 - secondary networks **only** allow for east/west traffic.
@@ -229,11 +238,16 @@ localnet network.
 - `physicalNetworkName` (string, optional): the name of the physical network to
   which the OVN overlay will connect. When omitted, it will default to the value
   of the localnet network name on the NAD's `.spec.config.name`.
+- `macSecurityMode` (string, optional): `enabled` (default) or `disabled`.
+  When `disabled` the network logical-switch-port MAC security is turned off.
+  The `disabled` mode requires `subnets` to be **unset**. The `enabled` mode
+  preserves the default MAC protection with or without IPAM.
 
 > [!NOTE]
 > when the subnets attribute is omitted, the logical switch implementing the
   network will only provide layer 2 communication, and the users must configure
-  IPs for the pods. Port security will only prevent MAC spoofing.
+  IPs for the pods. Port security will only prevent MAC spoofing, unless it has
+  been disabled, see [MAC Security](../user-defined-networks/user-defined-networks.md#mac-security).
 
 > [!NOTE]
 > updates to the network specification require the attached workloads restart. All the network-attachment-definitions 
@@ -269,7 +283,7 @@ The user can specify attachment parameters via
 [network-selection-elements](https://github.com/k8snetworkplumbingwg/network-attachment-definition-client/blob/63033d5c63d1cf56f924a5454c8f2ac444b6736d/pkg/apis/k8s.cni.cncf.io/v1/types.go#L137),
 namely IP, MAC, and interface name.
 
-Refer to the following yaml for an example on how to request a static IP for a
+Refer to the following YAML for an example on how to request a static IP for a
 pod, a MAC address, and specify the pod interface name.
 
 ```yaml
@@ -354,6 +368,14 @@ responsible for creating the `ipamclaims.k8s.cni.cncf.io` object, and point to
 it in the network selection element upon pod creation;
 OVN-Kubernetes will then persist the IP addresses it has allocated the pod in the `IPAMClaim`. This flow
 is portrayed in the sequence diagram below.
+
+The referenced `IPAMClaim` must be in the pod's namespace, even when the
+network selection element references a NAD in another namespace. Its
+`spec.network` must match the network name in the NAD configuration, not
+the NAD's Kubernetes resource name.
+
+These checks do not restrict claim reuse between pods in the same namespace
+on the same network.
 
 ```mermaid
 sequenceDiagram

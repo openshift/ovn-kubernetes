@@ -4,6 +4,8 @@
 package config
 
 import (
+	"bytes"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"github.com/onsi/gomega"
 	"github.com/urfave/cli/v2"
 
+	"k8s.io/klog/v2"
 	kexec "k8s.io/utils/exec"
 
 	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
@@ -193,6 +196,7 @@ enable-scale-metrics=true
 [tls]
 tls-min-version=VersionTLS12
 tls-cipher-suites=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+tls-curve-preferences=23,24
 
 [logging]
 loglevel=5
@@ -213,20 +217,18 @@ conf-dir=/etc/cni/net.d22
 plugin=ovn-k8s-cni-overlay22
 
 [ovnnorth]
-client-privkey=/path/to/nb-client-private.key
-client-cert=/path/to/nb-client.crt
-client-cacert=/path/to/nb-client-ca.crt
-cert-common-name=cfg-nbcommonname
 run-dir=/custom/ovn/run/
 db-location=/custom/ovn/nb.db
 
 [ovnsouth]
-client-privkey=/path/to/sb-client-private.key
-client-cert=/path/to/sb-client.crt
-client-cacert=/path/to/sb-client-ca.crt
-cert-common-name=cfg-sbcommonname
 run-dir=/custom/ovn/run/
 db-location=/custom/ovn/sb.db
+
+[egressip-healthcheck-tls]
+client-privkey=/path/to/nb-client-private.key
+client-cert=/path/to/nb-client.crt
+client-cacert=/path/to/nb-client-ca.crt
+cert-common-name=cfg-nbcommonname
 
 [ovspaths]
 run-dir=/custom/ovs/run/
@@ -290,6 +292,38 @@ v6-transit-subnet=fd98::/64
 	return os.WriteFile(path, []byte(newData), 0o644)
 }
 
+var _ = Describe("Config redaction for logging", func() {
+	It("clears the bearer token and CA material and keeps every other field", func() {
+		cfg := config{
+			Default: DefaultConfig{MTU: 1234},
+			Kubernetes: KubernetesConfig{
+				APIServer:  "https://1.2.3.4:6443",
+				Token:      "secret-bearer-token",
+				TokenFile:  "/var/run/secrets/token",
+				CACert:     "/etc/ca.crt",
+				CACertData: "-----BEGIN CERTIFICATE-----",
+				CAData:     []byte("ca-bytes"),
+			},
+		}
+
+		redacted := redactConfig(cfg)
+		gomega.Expect(redacted.Kubernetes.Token).To(gomega.BeEmpty())
+		gomega.Expect(redacted.Kubernetes.CACertData).To(gomega.BeEmpty())
+		gomega.Expect(redacted.Kubernetes.CAData).To(gomega.BeEmpty())
+		gomega.Expect(fmt.Sprintf("%+v", redacted)).NotTo(gomega.ContainSubstring("secret-bearer-token"))
+
+		// putting the three redacted fields back must yield the original struct
+		redacted.Kubernetes.Token = cfg.Kubernetes.Token
+		redacted.Kubernetes.CACertData = cfg.Kubernetes.CACertData
+		redacted.Kubernetes.CAData = cfg.Kubernetes.CAData
+		gomega.Expect(redacted).To(gomega.Equal(cfg))
+
+		// the input is left untouched, including the shared CAData backing array
+		gomega.Expect(cfg.Kubernetes.Token).To(gomega.Equal("secret-bearer-token"))
+		gomega.Expect(cfg.Kubernetes.CAData).To(gomega.Equal([]byte("ca-bytes")))
+	})
+})
+
 var _ = Describe("Config Operations", func() {
 	var app *cli.App
 	var cfgFile *os.File
@@ -316,6 +350,36 @@ var _ = Describe("Config Operations", func() {
 
 	AfterEach(func() {
 		os.Remove(cfgFile.Name())
+	})
+
+	It("does not log the bearer token read from the config file", func() {
+		const token = "secret-bearer-token"
+		var logs bytes.Buffer
+		state := klog.CaptureState()
+		defer state.Restore()
+		klog.LogToStderr(false)
+		klog.SetOutput(&logs)
+
+		err := runInit(app, 2, cfgFile, "-k8s-token="+token)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(Kubernetes.Token).To(gomega.Equal(token))
+
+		klog.Flush()
+		// runInit sets loglevel 5, so both redacted log lines are emitted
+		gomega.Expect(logs.String()).To(gomega.ContainSubstring("Parsed config:"))
+		gomega.Expect(logs.String()).To(gomega.ContainSubstring("Kubernetes config:"))
+		gomega.Expect(logs.String()).NotTo(gomega.ContainSubstring(token))
+	})
+
+	It("rejects a CNI log file outside the allowed directory", func() {
+		err := runInit(app, 1, cfgFile, "-cnilogfile=/tmp/cni.log")
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("must be inside " + CNILogDir)))
+	})
+
+	It("accepts a CNI log file inside the allowed directory", func() {
+		err := runInit(app, 1, cfgFile, "-cnilogfile="+CNILogDir+"/cni.log")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(Logging.CNIFile).To(gomega.Equal(CNILogDir + "/cni.log"))
 	})
 
 	It("uses expected defaults", func() {
@@ -358,6 +422,7 @@ var _ = Describe("Config Operations", func() {
 			gomega.Expect(Metrics.NodeServerCert).To(gomega.Equal(""))
 			gomega.Expect(TLS.MinVersion).To(gomega.Equal(""))
 			gomega.Expect(TLS.ParseCipherSuites()).To(gomega.BeEmpty())
+			gomega.Expect(TLS.ParseCurvePreferences()).To(gomega.BeEmpty())
 			gomega.Expect(Default.ClusterSubnets).To(gomega.Equal([]CIDRNetworkEntry{
 				{ovntest.MustParseIPNet("10.128.0.0/14"), 23},
 			}))
@@ -387,13 +452,9 @@ var _ = Describe("Config Operations", func() {
 			gomega.Expect(OVNKubernetesFeature.EnablePersistentIPs).To(gomega.BeFalse())
 			gomega.Expect(OVNKubernetesFeature.AdvertisedUDNIsolationMode).To(gomega.Equal(AdvertisedUDNIsolationModeStrict))
 
-			for _, a := range []OvnAuthConfig{OvnNorth, OvnSouth} {
-				gomega.Expect(a.PrivKey).To(gomega.Equal(""))
-				gomega.Expect(a.Cert).To(gomega.Equal(""))
-				gomega.Expect(a.CACert).To(gomega.Equal(""))
-				gomega.Expect(a.GetURL()).To(gomega.MatchRegexp("unix:/var/run/ovn/ovn[sn]b_db.sock"))
-				gomega.Expect(a.CertCommonName).To(gomega.Equal(""))
-			}
+			gomega.Expect(OvnNorth.GetURL()).To(gomega.Equal("unix:/var/run/ovn/ovnnb_db.sock"))
+			gomega.Expect(OvnSouth.GetURL()).To(gomega.Equal("unix:/var/run/ovn/ovnsb_db.sock"))
+			gomega.Expect(EgressIPHealthCheckTLS).To(gomega.Equal(EgressIPHealthCheckTLSConfig{}))
 			return nil
 		}
 		err := app.Run([]string{app.Name, "-config-file=" + cfgFile.Name()})
@@ -587,24 +648,27 @@ routing-table-id-start=2002
 			gomega.Expect(Metrics.EnableConfigDuration).To(gomega.BeTrue())
 			gomega.Expect(Metrics.EnableScaleMetrics).To(gomega.BeTrue())
 
-			gomega.Expect(TLS.MinVersion).To(gomega.Equal("VersionTLS12"))
-			gomega.Expect(TLS.ParseCipherSuites()).To(gomega.Equal([]string{
-				"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
-				"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
-			}))
+			// Verify TLS.ApplyOptions produces the correct tls.Config
+			tlsConfig := &tls.Config{}
+			TLS.ApplyOptions(tlsConfig)
+			gomega.Expect(tlsConfig.MinVersion).To(gomega.Equal(uint16(tls.VersionTLS12)))
+			gomega.Expect(tlsConfig.CipherSuites).To(gomega.ConsistOf(
+				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			))
+			gomega.Expect(tlsConfig.CurvePreferences).To(gomega.ConsistOf(
+				tls.CurveP256,
+				tls.CurveP384,
+			))
 
-			gomega.Expect(OvnNorth.PrivKey).To(gomega.Equal("/path/to/nb-client-private.key"))
-			gomega.Expect(OvnNorth.Cert).To(gomega.Equal("/path/to/nb-client.crt"))
-			gomega.Expect(OvnNorth.CACert).To(gomega.Equal("/path/to/nb-client-ca.crt"))
-			gomega.Expect(OvnNorth.CertCommonName).To(gomega.Equal("cfg-nbcommonname"))
+			gomega.Expect(EgressIPHealthCheckTLS.PrivKey).To(gomega.Equal("/path/to/nb-client-private.key"))
+			gomega.Expect(EgressIPHealthCheckTLS.Cert).To(gomega.Equal("/path/to/nb-client.crt"))
+			gomega.Expect(EgressIPHealthCheckTLS.CACert).To(gomega.Equal("/path/to/nb-client-ca.crt"))
+			gomega.Expect(EgressIPHealthCheckTLS.CertCommonName).To(gomega.Equal("cfg-nbcommonname"))
 			gomega.Expect(OvnNorth.RunDir).To(gomega.Equal("/custom/ovn/run/"))
 			gomega.Expect(OvnNorth.DbLocation).To(gomega.Equal("/custom/ovn/nb.db"))
 			gomega.Expect(OvnNorth.GetURL()).To(gomega.Equal("unix:/custom/ovn/run/ovnnb_db.sock"))
 
-			gomega.Expect(OvnSouth.PrivKey).To(gomega.Equal("/path/to/sb-client-private.key"))
-			gomega.Expect(OvnSouth.Cert).To(gomega.Equal("/path/to/sb-client.crt"))
-			gomega.Expect(OvnSouth.CACert).To(gomega.Equal("/path/to/sb-client-ca.crt"))
-			gomega.Expect(OvnSouth.CertCommonName).To(gomega.Equal("cfg-sbcommonname"))
 			gomega.Expect(OvnSouth.RunDir).To(gomega.Equal("/custom/ovn/run/"))
 			gomega.Expect(OvnSouth.DbLocation).To(gomega.Equal("/custom/ovn/sb.db"))
 			gomega.Expect(OvnSouth.GetURL()).To(gomega.Equal("unix:/custom/ovn/run/ovnsb_db.sock"))
@@ -708,22 +772,25 @@ routing-table-id-start=2002
 			gomega.Expect(Metrics.NodeServerCert).To(gomega.Equal("/tls/nodecert"))
 			gomega.Expect(Metrics.EnableConfigDuration).To(gomega.BeTrue())
 			gomega.Expect(Metrics.EnableScaleMetrics).To(gomega.BeTrue())
+			gomega.Expect(Metrics.CollectionInterval).To(gomega.Equal(15))
 
-			gomega.Expect(TLS.MinVersion).To(gomega.Equal("VersionTLS13"))
-			gomega.Expect(TLS.ParseCipherSuites()).To(gomega.Equal([]string{
-				"TLS_AES_128_GCM_SHA256",
-				"TLS_AES_256_GCM_SHA384",
-			}))
+			// Verify TLS.ApplyOptions produces the correct tls.Config
+			tlsConfig := &tls.Config{}
+			TLS.ApplyOptions(tlsConfig)
+			gomega.Expect(tlsConfig.MinVersion).To(gomega.Equal(uint16(tls.VersionTLS13)))
+			gomega.Expect(tlsConfig.CipherSuites).To(gomega.ConsistOf(
+				tls.TLS_AES_128_GCM_SHA256,
+				tls.TLS_AES_256_GCM_SHA384,
+			))
+			gomega.Expect(tlsConfig.CurvePreferences).To(gomega.ConsistOf(
+				tls.CurveP521,
+				tls.X25519MLKEM768,
+			))
 
-			gomega.Expect(OvnNorth.PrivKey).To(gomega.Equal("/client/privkey"))
-			gomega.Expect(OvnNorth.Cert).To(gomega.Equal("/client/cert"))
-			gomega.Expect(OvnNorth.CACert).To(gomega.Equal("/client/cacert"))
-			gomega.Expect(OvnNorth.CertCommonName).To(gomega.Equal("testnbcommonname"))
-
-			gomega.Expect(OvnSouth.PrivKey).To(gomega.Equal("/path/to/sb-client-private.key"))
-			gomega.Expect(OvnSouth.Cert).To(gomega.Equal("/path/to/sb-client.crt"))
-			gomega.Expect(OvnSouth.CACert).To(gomega.Equal("/path/to/sb-client-ca.crt"))
-			gomega.Expect(OvnSouth.CertCommonName).To(gomega.Equal("cfg-sbcommonname"))
+			gomega.Expect(EgressIPHealthCheckTLS.PrivKey).To(gomega.Equal("/client/privkey"))
+			gomega.Expect(EgressIPHealthCheckTLS.Cert).To(gomega.Equal("/client/cert"))
+			gomega.Expect(EgressIPHealthCheckTLS.CACert).To(gomega.Equal("/client/cacert"))
+			gomega.Expect(EgressIPHealthCheckTLS.CertCommonName).To(gomega.Equal("testnbcommonname"))
 
 			gomega.Expect(Gateway.Mode).To(gomega.Equal(GatewayModeShared))
 			gomega.Expect(Gateway.NodeportEnable).To(gomega.BeTrue())
@@ -808,8 +875,10 @@ routing-table-id-start=2002
 			"-metrics-enable-pprof=false",
 			"-ofctrl-wait-before-clear=5000",
 			"-metrics-enable-config-duration=true",
+			"-metrics-collection-interval=15",
 			"-tls-min-version=VersionTLS13",
 			"-tls-cipher-suites=TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384",
+			"-tls-curve-preferences=25,4588",
 			"-egressip-reachability-total-timeout=5",
 			"-egressip-node-healthcheck-port=4321",
 			"-enable-multi-network=true",
@@ -833,6 +902,75 @@ routing-table-id-start=2002
 		err = app.Run(cliArgs)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	})
+
+	DescribeTable("loads Egress IP health-check TLS settings with compatibility precedence",
+		func(configData string, cliArgs []string, expected EgressIPHealthCheckTLSConfig) {
+			err := os.WriteFile(cfgFile.Name(), []byte(configData), 0o644)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			app.Action = func(ctx *cli.Context) error {
+				_, err := InitConfig(ctx, kexec.New(), nil)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(EgressIPHealthCheckTLS).To(gomega.Equal(expected))
+				return nil
+			}
+			args := []string{app.Name, "-config-file=" + cfgFile.Name()}
+			args = append(args, cliArgs...)
+			err = app.Run(args)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		},
+		Entry("accepts the legacy ovnnorth section", `[ovnnorth]
+client-privkey=/legacy/client.key
+client-cert=/legacy/client.crt
+client-cacert=/legacy/client-ca.crt
+cert-common-name=legacy.example.com
+`, nil, EgressIPHealthCheckTLSConfig{
+			PrivKey:        "/legacy/client.key",
+			Cert:           "/legacy/client.crt",
+			CACert:         "/legacy/client-ca.crt",
+			CertCommonName: "legacy.example.com",
+		}),
+		Entry("accepts the canonical section", `[egressip-healthcheck-tls]
+client-privkey=/canonical/client.key
+client-cert=/canonical/client.crt
+client-cacert=/canonical/client-ca.crt
+cert-common-name=canonical.example.com
+`, nil, EgressIPHealthCheckTLSConfig{
+			PrivKey:        "/canonical/client.key",
+			Cert:           "/canonical/client.crt",
+			CACert:         "/canonical/client-ca.crt",
+			CertCommonName: "canonical.example.com",
+		}),
+		Entry("lets canonical fields override legacy fields independently", `[ovnnorth]
+client-privkey=/legacy/client.key
+client-cert=/legacy/client.crt
+client-cacert=/legacy/client-ca.crt
+cert-common-name=legacy.example.com
+
+[egressip-healthcheck-tls]
+client-cert=/canonical/client.crt
+cert-common-name=canonical.example.com
+`, nil, EgressIPHealthCheckTLSConfig{
+			PrivKey:        "/legacy/client.key",
+			Cert:           "/canonical/client.crt",
+			CACert:         "/legacy/client-ca.crt",
+			CertCommonName: "canonical.example.com",
+		}),
+		Entry("lets historical CLI flags override canonical fields independently", `[egressip-healthcheck-tls]
+client-privkey=/canonical/client.key
+client-cert=/canonical/client.crt
+client-cacert=/canonical/client-ca.crt
+cert-common-name=canonical.example.com
+`, []string{
+			"--nb-client-cert=/cli/client.crt",
+			"--nb-cert-common-name=cli.example.com",
+		}, EgressIPHealthCheckTLSConfig{
+			PrivKey:        "/canonical/client.key",
+			Cert:           "/cli/client.crt",
+			CACert:         "/canonical/client-ca.crt",
+			CertCommonName: "cli.example.com",
+		}),
+	)
 
 	It("overrides config file and defaults with CLI legacy service-cluster-ip-range option", func() {
 		err := os.WriteFile(cfgFile.Name(), []byte(`[kubernetes]
@@ -1569,36 +1707,35 @@ udn-allowed-default-services= ns/svc, ns1/svc1
 		})
 	})
 
-	Describe("OvnDBAuth operations", func() {
-		It("configures client southbound DB auth to unix socket via external_ids", func() {
+	Describe("OvnDBConfig operations", func() {
+		It("configures ovn-controller to use the local southbound DB socket", func() {
 			fexec := ovntest.NewFakeExec()
 			expectedURL := "unix:/var/run/ovn/ovnsb_db.sock"
 			fexec.AddFakeCmdsNoOutputNoError([]string{
 				"ovs-vsctl --timeout=15 set Open_vSwitch . external_ids:ovn-remote=\"" + expectedURL + "\"",
 			})
 
-			cli := &OvnAuthConfig{RunDir: "/var/run/ovn/"}
-			a, err := buildOvnAuth(fexec, false, cli, &OvnAuthConfig{RunDir: "/var/run/ovn/"})
+			cli := &OvnDBConfig{RunDir: "/var/run/ovn/"}
+			a, err := buildOvnDBConfig(fexec, false, cli, &OvnDBConfig{RunDir: "/var/run/ovn/"})
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			gomega.Expect(a.northbound).To(gomega.BeFalse())
 			gomega.Expect(a.GetURL()).To(gomega.Equal(expectedURL))
 
-			err = a.SetDBAuth()
+			err = a.SetOVNRemote()
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			gomega.Expect(fexec.CalledMatchesExpected()).To(gomega.BeTrue(), fexec.ErrorDesc)
 		})
 
-		It("northbound SetDBAuth is a no-op", func() {
+		It("rejects configuring ovn-controller with the northbound DB", func() {
 			fexec := ovntest.NewFakeExec()
-			cli := &OvnAuthConfig{RunDir: "/var/run/ovn/"}
-			a, err := buildOvnAuth(fexec, true, cli, &OvnAuthConfig{RunDir: "/var/run/ovn/"})
+			cli := &OvnDBConfig{RunDir: "/var/run/ovn/"}
+			a, err := buildOvnDBConfig(fexec, true, cli, &OvnDBConfig{RunDir: "/var/run/ovn/"})
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			gomega.Expect(a.northbound).To(gomega.BeTrue())
 			gomega.Expect(a.GetURL()).To(gomega.Equal("unix:/var/run/ovn/ovnnb_db.sock"))
 
-			err = a.SetDBAuth()
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			gomega.Expect(fexec.CalledMatchesExpected()).To(gomega.BeTrue(), fexec.ErrorDesc)
+			err = a.SetOVNRemote()
+			gomega.Expect(err).To(gomega.MatchError("cannot configure ovn-controller with the northbound database"))
 		})
 	})
 
@@ -1861,6 +1998,7 @@ udn-allowed-default-services= ns/svc, ns1/svc1
 		It("has correct default OvnNorth values", func() {
 			gomega.Expect(OvnNorth.RunDir).To(gomega.Equal("/var/run/ovn/"))
 			gomega.Expect(OvnNorth.DbLocation).To(gomega.Equal("/etc/ovn/ovnnb_db.db"))
+			gomega.Expect(OvnNorth.GetURL()).To(gomega.Equal("unix:/var/run/ovn/ovnnb_db.sock"))
 		})
 
 		It("has correct default OvnSouth values", func() {
@@ -2151,5 +2289,112 @@ udn-allowed-default-services= ns/svc, ns1/svc1
 			err = validateManagedBGPConfig()
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 		})
+	})
+})
+
+var _ = Describe("completeOvnKubeNodeConfig", func() {
+	AfterEach(func() {
+		OvnKubeNode.KubeletCgroupPath = ""
+	})
+
+	DescribeTable("normalizes the kubelet cgroup path",
+		func(configured, expected string) {
+			OvnKubeNode.KubeletCgroupPath = configured
+
+			gomega.Expect(completeOvnKubeNodeConfig()).To(gomega.Succeed())
+			gomega.Expect(OvnKubeNode.KubeletCgroupPath).To(gomega.Equal(expected))
+		},
+		Entry("unset", "", ""),
+		Entry("relative path", "kubelet.slice/kubelet.service", "kubelet.slice/kubelet.service"),
+		Entry("leading slash is trimmed", "/podruntime/kubelet", "podruntime/kubelet"),
+		// a leftover leading slash would be counted as another level by the nftables
+		// match, producing a rule that never matches.
+		Entry("repeated leading slashes are trimmed", "//podruntime/kubelet", "podruntime/kubelet"),
+		Entry("duplicate separators are cleaned", "podruntime//kubelet", "podruntime/kubelet"),
+		Entry("trailing slash is cleaned", "podruntime/kubelet/", "podruntime/kubelet"),
+		Entry("single component", "kubelet.slice", "kubelet.slice"),
+	)
+
+	DescribeTable("rejects a kubelet cgroup path that cannot be matched safely",
+		func(configured, expectedError string) {
+			OvnKubeNode.KubeletCgroupPath = configured
+
+			gomega.Expect(completeOvnKubeNodeConfig()).To(gomega.MatchError(gomega.ContainSubstring(expectedError)))
+		},
+		// the cgroup root holds every host process, so matching on it would let all of
+		// them reach primary UDN pods.
+		Entry("cgroup root", "/", "must not be the cgroup root"),
+		Entry("cgroup root as dot", ".", "must not be the cgroup root"),
+		Entry("escapes further down", "kubelet.slice/../..", `must not contain ".."`),
+		// cleaning would resolve this to "/etc" and hide the escape, so ".." has to be
+		// rejected before the path is cleaned.
+		Entry("escape that cleaning would resolve", "../../etc", `must not contain ".."`),
+	)
+})
+
+var _ = Describe("kubelet cgroup path config", func() {
+	var app *cli.App
+
+	BeforeEach(func() {
+		gomega.Expect(PrepareTestConfig()).To(gomega.Succeed())
+		app = cli.NewApp()
+		app.Name = "test"
+		app.Flags = Flags
+	})
+
+	It("is read from the config file", func() {
+		cfgFile, err := os.CreateTemp("", "config-*.conf")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		defer os.Remove(cfgFile.Name())
+		_, err = cfgFile.WriteString("[ovnkubenode]\nkubelet-cgroup-path=/podruntime/kubelet\n")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(cfgFile.Close()).To(gomega.Succeed())
+
+		app.Action = func(ctx *cli.Context) error {
+			_, err := InitConfig(ctx, kexec.New(), nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(OvnKubeNode.KubeletCgroupPath).To(gomega.Equal("podruntime/kubelet"))
+			return nil
+		}
+		gomega.Expect(app.Run([]string{app.Name, "-config-file=" + cfgFile.Name()})).To(gomega.Succeed())
+	})
+
+	It("is read from the command line", func() {
+		app.Action = func(ctx *cli.Context) error {
+			_, err := InitConfig(ctx, kexec.New(), nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(OvnKubeNode.KubeletCgroupPath).To(gomega.Equal("kubelet.slice/kubelet.service"))
+			return nil
+		}
+		gomega.Expect(app.Run([]string{app.Name, "-kubelet-cgroup-path=kubelet.slice/kubelet.service"})).To(gomega.Succeed())
+	})
+
+	It("prefers the command line over the config file", func() {
+		cfgFile, err := os.CreateTemp("", "config-*.conf")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		defer os.Remove(cfgFile.Name())
+		_, err = cfgFile.WriteString("[ovnkubenode]\nkubelet-cgroup-path=from-file/kubelet\n")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(cfgFile.Close()).To(gomega.Succeed())
+
+		app.Action = func(ctx *cli.Context) error {
+			_, err := InitConfig(ctx, kexec.New(), nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(OvnKubeNode.KubeletCgroupPath).To(gomega.Equal("from-cli/kubelet"))
+			return nil
+		}
+		gomega.Expect(app.Run([]string{app.Name,
+			"-config-file=" + cfgFile.Name(),
+			"-kubelet-cgroup-path=from-cli/kubelet",
+		})).To(gomega.Succeed())
+	})
+
+	It("rejects the cgroup root", func() {
+		app.Action = func(ctx *cli.Context) error {
+			_, err := InitConfig(ctx, kexec.New(), nil)
+			gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("must not be the cgroup root")))
+			return nil
+		}
+		gomega.Expect(app.Run([]string{app.Name, "-kubelet-cgroup-path=/"})).To(gomega.Succeed())
 	})
 })

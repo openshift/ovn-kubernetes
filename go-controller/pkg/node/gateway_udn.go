@@ -9,6 +9,10 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -17,9 +21,10 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/util/wait"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
+	coreinformers "k8s.io/client-go/informers/core/v1"
 	listers "k8s.io/client-go/listers/core/v1"
-	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	utilnet "k8s.io/utils/net"
 	"k8s.io/utils/ptr"
@@ -28,7 +33,9 @@ import (
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
+	controllerutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controller"
 	uplinkv1alpha1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1"
+	uplinkinformers "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1/apis/informers/externalversions/uplink/v1alpha1"
 	uplinklisters "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1/apis/listers/uplink/v1alpha1"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/generator/udn"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kube"
@@ -69,8 +76,9 @@ const (
 type UserDefinedNetworkGateway struct {
 	// network information
 	util.NetInfo
-	// node that its programming things on
-	node          *corev1.Node
+	// node on which the gateway is programmed
+	nodeName      string
+	nodeInformer  coreinformers.NodeInformer
 	nodeLister    listers.NodeLister
 	kubeInterface kube.Interface
 	// vrf manager that creates and manages vrfs for all UDNs
@@ -100,18 +108,26 @@ type UserDefinedNetworkGateway struct {
 	// management port controller
 	mgmtPortController *managementport.UDNManagementPortController
 
-	ovsClient               libovsdbclient.Client
-	uplinkStateLister       uplinklisters.UplinkStateLister
-	uplinkGatewayController *UplinkGatewayController
+	ovsClient         libovsdbclient.Client
+	uplinkStateLister uplinklisters.UplinkStateLister
+	// uplinkStateController is this CUDN's level-driven Uplink reconciler. It
+	// retries transient failures and owns its informer handler lifecycle.
+	uplinkStateController              controllerutil.Controller
+	uplinkStateGatewayStatusController *UplinkStateGatewayStatusController
 	// openflowBridgeName selects the openflow manager target for this gateway.
 	// defaultOpenFlowBridgeSetName means the default bridge plus external gateway bridge.
 	openflowBridgeName string
 	// nextHops holds the default route next hops for this UDN gateway.
 	nextHops []net.IP
 
-	// reconcile channel to signal reconciliation of the gateway on network
-	// configuration changes
-	reconcile chan struct{}
+	// gatewayReconciler is fed advertised-state changes by the network manager.
+	// It coalesces events and retries until the latest configuration converges.
+	gatewayReconciler controllerutil.Reconciler
+
+	// operationMutex serializes initial setup, Uplink transitions, ordinary
+	// UDN reconciliation, and terminal cleanup for this network. Shared
+	// managers provide their own narrower synchronization across networks.
+	operationMutex sync.Mutex
 
 	// vrfTableId holds the route table ID corresponding to management port interface of the network
 	vrfTableId int
@@ -120,16 +136,43 @@ type UserDefinedNetworkGateway struct {
 	gwInterfaceName string
 	// gwInterfaceIndex holds the link index of the gateway interface for this network.
 	gwInterfaceIndex int
+	// uplinkGatewayCleanupRequired records that this gateway may own complete
+	// or partial dataplane programming that delNetwork must remove before this
+	// reusable gateway object can consume another resolved Uplink lifecycle.
+	uplinkGatewayCleanupRequired bool
+	// uplinkStateUID and uplinkFingerprint identify the UplinkState object and
+	// inputs associated with fully programmed dataplane state. They are recorded
+	// only after setup succeeds so retries never mistake partial programming for
+	// an unchanged, ready gateway, and kept across a failed teardown so that
+	// its failure is reported against the UplinkState this gateway handled.
+	uplinkStateUID    k8stypes.UID
+	uplinkFingerprint uplinkGatewayFingerprint
+	// uplinkGatewayPartial records that the dataplane no longer matches
+	// uplinkFingerprint, after a failed teardown or in-place update: the next
+	// reconcile rebuilds the gateway instead of matching the fingerprint.
+	uplinkGatewayPartial bool
 
 	// save BGP state at the start of reconciliation loop run to handle it consistently throughout the run
 	isNetworkAdvertisedToDefaultVRF bool
 	isNetworkAdvertised             bool
 }
 
-func NewUserDefinedNetworkGateway(netInfo util.NetInfo, node *corev1.Node, nodeLister listers.NodeLister,
+func NewUserDefinedNetworkGateway(netInfo util.NetInfo, nodeName string, nodeInformer coreinformers.NodeInformer,
 	kubeInterface kube.Interface, vrfManager *vrfmanager.Controller, ruleManager iprulemanager.Interface,
-	defaultNetworkGateway Gateway, ovsClient libovsdbclient.Client, uplinkStateLister uplinklisters.UplinkStateLister,
-	uplinkGatewayController *UplinkGatewayController) (*UserDefinedNetworkGateway, error) {
+	defaultNetworkGateway Gateway, ovsClient libovsdbclient.Client, uplinkStateInformer uplinkinformers.UplinkStateInformer,
+	uplinkStateGatewayStatusController *UplinkStateGatewayStatusController) (*UserDefinedNetworkGateway, error) {
+	if nodeInformer == nil {
+		return nil, fmt.Errorf("node informer has not been provided for network %s", netInfo.GetNetworkName())
+	}
+	if netInfo.Uplink() != "" {
+		if uplinkStateInformer == nil {
+			return nil, fmt.Errorf("UplinkState informer has not been provided for network %s", netInfo.GetNetworkName())
+		}
+		if uplinkStateGatewayStatusController == nil {
+			return nil, fmt.Errorf("UplinkState gateway status controller has not been provided for network %s", netInfo.GetNetworkName())
+		}
+	}
+
 	// Generate a per network conntrack mark and masquerade IPs to be used for egress traffic.
 	var (
 		v4MasqIPs *udn.MasqueradeIPs
@@ -175,27 +218,57 @@ func NewUserDefinedNetworkGateway(netInfo util.NetInfo, node *corev1.Node, nodeL
 		gwInterfaceIndex = 0
 	}
 
-	return &UserDefinedNetworkGateway{
-		NetInfo:                 netInfo,
-		node:                    node,
-		nodeLister:              nodeLister,
-		kubeInterface:           kubeInterface,
-		vrfManager:              vrfManager,
-		masqCTMark:              masqCTMark,
-		pktMark:                 pktMark,
-		v4MasqIPs:               v4MasqIPs,
-		v6MasqIPs:               v6MasqIPs,
-		gateway:                 gw,
-		ruleManager:             ruleManager,
-		ovsClient:               ovsClient,
-		uplinkStateLister:       uplinkStateLister,
-		uplinkGatewayController: uplinkGatewayController,
-		openflowBridgeName:      defaultOpenFlowBridgeSetName,
-		nextHops:                gw.nextHops,
-		reconcile:               make(chan struct{}, 1),
-		gwInterfaceName:         gwInterfaceName,
-		gwInterfaceIndex:        gwInterfaceIndex,
-	}, nil
+	var uplinkStateLister uplinklisters.UplinkStateLister
+	if uplinkStateInformer != nil {
+		uplinkStateLister = uplinkStateInformer.Lister()
+	}
+	udng := &UserDefinedNetworkGateway{
+		NetInfo:                            netInfo,
+		nodeName:                           nodeName,
+		nodeInformer:                       nodeInformer,
+		nodeLister:                         nodeInformer.Lister(),
+		kubeInterface:                      kubeInterface,
+		vrfManager:                         vrfManager,
+		masqCTMark:                         masqCTMark,
+		pktMark:                            pktMark,
+		v4MasqIPs:                          v4MasqIPs,
+		v6MasqIPs:                          v6MasqIPs,
+		gateway:                            gw,
+		ruleManager:                        ruleManager,
+		ovsClient:                          ovsClient,
+		uplinkStateLister:                  uplinkStateLister,
+		uplinkStateGatewayStatusController: uplinkStateGatewayStatusController,
+		openflowBridgeName:                 defaultOpenFlowBridgeSetName,
+		nextHops:                           gw.nextHops,
+		gwInterfaceName:                    gwInterfaceName,
+		gwInterfaceIndex:                   gwInterfaceIndex,
+	}
+	udng.gatewayReconciler = controllerutil.NewReconciler(
+		fmt.Sprintf("udn-%s-gateway-reconciler", udng.GetNetworkName()),
+		&controllerutil.ReconcilerConfig{
+			MaxAttempts: controllerutil.InfiniteAttempts,
+			Reconcile: func(_ context.Context, key string) error {
+				return udng.reconcileGateway(key)
+			},
+			Threadiness: 1,
+		},
+	)
+	if netInfo.Uplink() != "" {
+		uplinkStateConfig := &controllerutil.ControllerConfig[uplinkv1alpha1.UplinkState]{
+			MaxAttempts: controllerutil.InfiniteAttempts,
+			Informer:    uplinkStateInformer.Informer(),
+			Reconcile: func(_ context.Context, key string) error {
+				return udng.reconcileUplinkState(key)
+			},
+			ObjNeedsUpdate: udng.uplinkStateNeedsUpdate,
+			Threadiness:    1,
+		}
+		udng.uplinkStateController = controllerutil.NewController(
+			fmt.Sprintf("udn-%s-uplink-state-controller", udng.GetNetworkName()),
+			uplinkStateConfig,
+		)
+	}
+	return udng, nil
 }
 
 type resolvedUplinkGateway struct {
@@ -204,16 +277,110 @@ type resolvedUplinkGateway struct {
 	macAddress        net.HardwareAddr
 	ipAddresses       []*net.IPNet
 	defaultGateways   []net.IP
+	// hostFunction identifies the host PCI function backing the host
+	// interface; nil when the DPU-host could not resolve it.
+	hostFunction *uplinkv1alpha1.HostFunction
 }
 
-func (udng *UserDefinedNetworkGateway) ensureUplinkGateway() (*bridgeconfig.BridgeConfiguration, error) {
-	if udng.Uplink() == "" {
-		return nil, nil
+// uplinkGatewayFingerprint is comparable and identifies every UplinkState
+// configuration input consumed while programming a UDN gateway.
+type uplinkGatewayFingerprint struct {
+	hostInterfaceName string
+	bridgeName        string
+	macAddress        string
+	ipAddresses       string
+	defaultGateways   string
+	hasHostFunction   bool
+	hostPFID          int32
+	hasHostVF         bool
+	hostVFID          int32
+}
+
+// uplinkGatewayFingerprintFromState can identify invalid or unresolved input,
+// allowing a failed operation to report its observed configuration without
+// recording that configuration as successfully programmed.
+func uplinkGatewayFingerprintFromState(
+	state *uplinkv1alpha1.UplinkState,
+) uplinkGatewayFingerprint {
+	ipAddresses := make([]string, 0, len(state.Status.IPAddresses))
+	for _, ipAddress := range state.Status.IPAddresses {
+		ipAddresses = append(ipAddresses, string(ipAddress))
 	}
-	resolved, err := udng.resolveUplinkGateway(config.IsModeDPU() || config.IsModeFull())
-	if err != nil {
-		return nil, err
+	defaultGateways := make([]string, 0, len(state.Status.DefaultGateways))
+	for _, defaultGateway := range state.Status.DefaultGateways {
+		defaultGateways = append(defaultGateways, string(defaultGateway))
 	}
+	sort.Strings(ipAddresses)
+	sort.Strings(defaultGateways)
+	bridgeName := ""
+	if state.Status.OVSBridge != nil {
+		bridgeName = state.Status.OVSBridge.Name
+	}
+	fingerprint := uplinkGatewayFingerprint{
+		hostInterfaceName: string(state.Status.HostInterfaceName),
+		bridgeName:        bridgeName,
+		macAddress:        string(state.Status.MACAddress),
+		ipAddresses:       strings.Join(ipAddresses, ","),
+		defaultGateways:   strings.Join(defaultGateways, ","),
+	}
+	if state.Status.HostFunction != nil {
+		fingerprint.hasHostFunction = true
+		fingerprint.hostPFID = state.Status.HostFunction.PFID
+		if state.Status.HostFunction.VFID != nil {
+			fingerprint.hasHostVF = true
+			fingerprint.hostVFID = *state.Status.HostFunction.VFID
+		}
+	}
+	if config.IsModeDPUHost() {
+		// The bridge and host function are discovered and consumed by the DPU.
+		fingerprint.bridgeName = ""
+		fingerprint.hasHostFunction = false
+		fingerprint.hostPFID = 0
+		fingerprint.hasHostVF = false
+		fingerprint.hostVFID = 0
+	}
+	return fingerprint
+}
+
+func (udng *UserDefinedNetworkGateway) uplinkStateNeedsUpdate(
+	oldState, newState *uplinkv1alpha1.UplinkState,
+) bool {
+	if newState == nil || newState.Name != uplinkutil.StateName(udng.Uplink(), udng.nodeName) {
+		return false
+	}
+	return oldState == nil || !uplinkGatewayInputsEqual(oldState, newState)
+}
+
+// uplinkGatewayInputsEqual ignores the readiness conditions written by the
+// gateway status controller, preventing its status update from feeding back
+// into this UDN's UplinkState reconciler. All discovery-owned status remains
+// part of the comparison. This is intentionally broader than
+// uplinkGatewayFingerprint: discovery condition changes must trigger
+// level-driven reconciliation even when concrete gateway configuration is
+// unchanged.
+func uplinkGatewayInputsEqual(oldState, newState *uplinkv1alpha1.UplinkState) bool {
+	oldStatus := oldState.Status.DeepCopy()
+	newStatus := newState.Status.DeepCopy()
+	oldStatus.Conditions = gatewayInputConditions(oldStatus.Conditions)
+	newStatus.Conditions = gatewayInputConditions(newStatus.Conditions)
+	return reflect.DeepEqual(oldStatus, newStatus)
+}
+
+func gatewayInputConditions(conditions []metav1.Condition) []metav1.Condition {
+	inputs := make([]metav1.Condition, 0, len(conditions))
+	for _, condition := range conditions {
+		if condition.Type == uplinkv1alpha1.UplinkStateConditionGatewayReady ||
+			condition.Type == uplinkv1alpha1.UplinkStateConditionHostGatewayReady {
+			continue
+		}
+		inputs = append(inputs, condition)
+	}
+	return inputs
+}
+
+func (udng *UserDefinedNetworkGateway) configureResolvedUplinkGateway(
+	resolved *resolvedUplinkGateway,
+) (*bridgeconfig.BridgeConfiguration, error) {
 	udng.nextHops = resolved.defaultGateways
 
 	gwInterfaceName := uplinkGatewayInterfaceName(resolved)
@@ -242,17 +409,18 @@ func (udng *UserDefinedNetworkGateway) ensureUplinkGateway() (*bridgeconfig.Brid
 	}
 	if resolved.bridgeName == "" {
 		return nil, fmt.Errorf("uplink state for uplink %s on node %s has no OVS bridge",
-			udng.Uplink(), udng.node.Name)
+			udng.Uplink(), udng.nodeName)
 	}
 
 	bridge, err := bridgeconfig.NewUnmanagedBridgeConfiguration(
 		udng.ovsClient,
 		resolved.bridgeName,
 		resolved.hostInterfaceName,
-		udng.node.Name,
+		udng.nodeName,
 		physicalNetworkName(udng.NetInfo),
 		resolved.ipAddresses,
 		resolved.macAddress,
+		resolved.hostFunction,
 	)
 	if err != nil {
 		return nil, newUplinkGatewayError(
@@ -286,17 +454,17 @@ func configureUplinkStaticFDBEntry(bridge *bridgeconfig.BridgeConfiguration) err
 		config.Gateway.VLANID)
 }
 
-func (udng *UserDefinedNetworkGateway) resolveUplinkGateway(requireResolvedBridge bool) (*resolvedUplinkGateway, error) {
-	stateName := uplinkutil.StateName(udng.Uplink(), udng.node.Name)
-	state, err := uplinkutil.GetState(udng.uplinkStateLister, udng.Uplink(), udng.node.Name)
+func (udng *UserDefinedNetworkGateway) getUplinkState() (*uplinkv1alpha1.UplinkState, error) {
+	stateName := uplinkutil.StateName(udng.Uplink(), udng.nodeName)
+	state, err := uplinkutil.GetState(udng.uplinkStateLister, udng.Uplink(), udng.nodeName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("waiting for UplinkState %s for uplink %q on node %q",
-				stateName, udng.Uplink(), udng.node.Name)
+			return nil, fmt.Errorf("waiting for UplinkState %s for uplink %q on node %q: %w",
+				stateName, udng.Uplink(), udng.nodeName, err)
 		}
 		return nil, fmt.Errorf("failed to get UplinkState %s: %w", stateName, err)
 	}
-	return resolvedUplinkGatewayFromState(state, udng.Uplink(), udng.node.Name, requireResolvedBridge)
+	return state, nil
 }
 
 func configureUplinkGatewayRPFilter(resolved *resolvedUplinkGateway, ipv4Mode bool) error {
@@ -382,6 +550,7 @@ func parseResolvedUplinkGateway(state *uplinkv1alpha1.UplinkState) (*resolvedUpl
 		macAddress:        macAddress,
 		ipAddresses:       ipAddresses,
 		defaultGateways:   defaultGateways,
+		hostFunction:      state.Status.HostFunction.DeepCopy(),
 	}, nil
 }
 
@@ -442,26 +611,44 @@ func (udng *UserDefinedNetworkGateway) addMarkChain() error {
 	return nft.Run(context.TODO(), tx)
 }
 
-// AddNetwork will be responsible to create all plumbings
-// required by this UDN on the gateway side
-func (udng *UserDefinedNetworkGateway) AddNetwork() error {
-	var err error
+// Start creates the gateway plumbing required by this UDN and starts its
+// reconcilers.
+func (udng *UserDefinedNetworkGateway) Start() error {
 	if udng.Uplink() == "" {
-		err = udng.addNetwork()
-	} else {
-		err = udng.uplinkGatewayController.ReconcileNetwork(udng.NetInfo, udng.addNetwork)
-	}
-	if err != nil {
-		return err
+		udng.operationMutex.Lock()
+		err := udng.addNetworkWithResolvedUplink(nil)
+		udng.operationMutex.Unlock()
+		if err != nil {
+			return err
+		}
+		return controllerutil.Start(udng.gatewayReconciler)
 	}
 
-	// Run gateway reconciliation only after initial programming and its
-	// aggregate readiness update have both succeeded.
-	udng.run()
+	err := controllerutil.StartWithInitialSync(
+		func() error {
+			return udng.reconcileUplinkState(
+				uplinkutil.StateName(udng.Uplink(), udng.nodeName),
+			)
+		},
+		udng.uplinkStateController,
+		udng.gatewayReconciler,
+	)
+	if err != nil {
+		udng.operationMutex.Lock()
+		cleanupErr := udng.unconfigureUplinkGateway()
+		udng.operationMutex.Unlock()
+		if cleanupErr != nil {
+			cleanupErr = fmt.Errorf("failed to clean up gateway after initial programming failure: %w", cleanupErr)
+		}
+		return utilerrors.Join(err, cleanupErr)
+	}
+
 	return nil
 }
 
-func (udng *UserDefinedNetworkGateway) addNetwork() error {
+func (udng *UserDefinedNetworkGateway) addNetworkWithResolvedUplink(
+	resolved *resolvedUplinkGateway,
+) error {
 	if (config.IsModeDPU() || config.IsModeFull()) && udng.openflowManager == nil {
 		return fmt.Errorf("openflow manager has not been provided for network: %s", udng.NetInfo.GetNetworkName())
 	}
@@ -473,8 +660,7 @@ func (udng *UserDefinedNetworkGateway) addNetwork() error {
 			udng.GetNetworkName(), err)
 	}
 
-	// TBD-merge udng.node.Name, needs lower case?
-	udng.mgmtPortController, err = managementport.NewUDNManagementPortController(udng.nodeLister, udng.node.Name, nodeSubnets, udng.NetInfo)
+	udng.mgmtPortController, err = managementport.NewUDNManagementPortController(udng.nodeInformer, udng.nodeName, nodeSubnets, udng.NetInfo)
 	if err != nil {
 		return fmt.Errorf("could not create management port for network %s, UDN management port controller init failure: %v",
 			udng.GetNetworkName(), err)
@@ -487,10 +673,13 @@ func (udng *UserDefinedNetworkGateway) addNetwork() error {
 			udng.GetNetworkName(), err)
 	}
 
-	uplinkBridge, err := udng.ensureUplinkGateway()
-	if err != nil {
-		return fmt.Errorf("failed to resolve Uplink gateway for network %s: %w",
-			udng.GetNetworkName(), err)
+	var uplinkBridge *bridgeconfig.BridgeConfiguration
+	if resolved != nil {
+		uplinkBridge, err = udng.configureResolvedUplinkGateway(resolved)
+		if err != nil {
+			return fmt.Errorf("failed to configure Uplink gateway for network %s: %w",
+				udng.GetNetworkName(), err)
+		}
 	}
 
 	if config.IsModeDPU() {
@@ -514,7 +703,7 @@ func (udng *UserDefinedNetworkGateway) addNetwork() error {
 		udng.vrfTableId = vrfTableId
 
 		vrfDeviceName := util.GetNetworkVRFName(udng.NetInfo)
-		routes, err := udng.computeRoutesForUDN(mplink)
+		routes, err := udng.computeRoutesForUDN(mplink, nodeSubnets)
 		if err != nil {
 			return fmt.Errorf("failed to compute routes for network %s, err: %v", udng.GetNetworkName(), err)
 		}
@@ -534,7 +723,7 @@ func (udng *UserDefinedNetworkGateway) addNetwork() error {
 					udng.gwInterfaceName, udng.GetNetworkName(), err)
 			}
 		}
-		if err = udng.addUDNManagementPortIPs(mplink); err != nil {
+		if err = udng.addUDNManagementPortIPs(mplink, nodeSubnets); err != nil {
 			return fmt.Errorf("unable to add management port IP(s) for link %s, for network %s: %w", mplink.Attrs().Name, udng.GetNetworkName(), err)
 		}
 		if err = udng.vrfManager.AddVRFRoutes(vrfDeviceName, routes); err != nil {
@@ -543,17 +732,11 @@ func (udng *UserDefinedNetworkGateway) addNetwork() error {
 	}
 
 	if config.IsModeDPUHost() || config.IsModeFull() {
-		// create the iprules for this network
-		if err = udng.updateUDNVRFIPRules(); err != nil {
-			return fmt.Errorf("failed to update IP rules for network %s: %w", udng.GetNetworkName(), err)
+		if err = udng.applyAdvertisedRoutingState(); err != nil {
+			return err
 		}
-
 		if err = udng.updateAdvertisedUDNIsolationRules(); err != nil {
 			return fmt.Errorf("failed to update isolation rules for network %s: %w", udng.GetNetworkName(), err)
-		}
-
-		if err = udng.updateUDNVRFIPRoute(); err != nil {
-			return fmt.Errorf("failed to update ip routes for network %s: %w", udng.GetNetworkName(), err)
 		}
 	}
 
@@ -598,7 +781,7 @@ func (udng *UserDefinedNetworkGateway) addNetwork() error {
 			return true, nil
 		}
 		postFunc := func() error {
-			if err := udng.gateway.Reconcile(); err != nil {
+			if err := udng.gateway.ReconcileNetwork(udng.NetInfo); err != nil {
 				return fmt.Errorf("failed to reconcile flows on bridge for network %s; error: %v", udng.GetNetworkName(), err)
 			}
 			if udng.Uplink() != "" {
@@ -613,7 +796,7 @@ func (udng *UserDefinedNetworkGateway) addNetwork() error {
 			return newUplinkGatewayError(uplinkv1alpha1.UplinkStateReasonBridgeMappingFailed, err)
 		}
 	} else {
-		if err := udng.gateway.Reconcile(); err != nil {
+		if err := udng.gateway.ReconcileNetwork(udng.NetInfo); err != nil {
 			return fmt.Errorf("failed to reconcile flows on bridge for network %s; error: %v", udng.GetNetworkName(), err)
 		}
 	}
@@ -631,24 +814,214 @@ func (udng *UserDefinedNetworkGateway) GetNetworkRuleMetadata() string {
 	return fmt.Sprintf("%s-%d", udng.GetNetworkName(), udng.GetNetworkID())
 }
 
-// DelNetwork will be responsible to remove all plumbings used by this UDN on
-// the gateway side. It's considered invalid to call this instance after
-// DelNetwork has returned succesfully.
-func (udng *UserDefinedNetworkGateway) DelNetwork() error {
-	var err error
+// Cleanup removes all gateway plumbing used by this UDN. Stop must be called
+// before Cleanup so no reconciliation can race with terminal cleanup. It is
+// invalid to use this instance after Cleanup returns successfully.
+func (udng *UserDefinedNetworkGateway) Cleanup() error {
+	udng.operationMutex.Lock()
+	defer udng.operationMutex.Unlock()
+
 	if udng.Uplink() == "" {
-		err = udng.delNetwork()
-	} else {
-		err = udng.uplinkGatewayController.DeleteNetwork(udng.NetInfo, udng.delNetwork)
-	}
-	if err != nil {
-		return err
+		return udng.delNetwork()
 	}
 
-	// Close only after cleanup and the aggregate readiness update succeed so a
-	// status-update retry cannot close the channel twice.
-	close(udng.reconcile)
+	cleanupErr := udng.unconfigureUplinkGateway()
+	udng.uplinkStateGatewayStatusController.ReportNetworkDeleted(
+		udng.NetInfo, udng.uplinkStateUID, udng.uplinkFingerprint, cleanupErr)
+	return cleanupErr
+}
+
+// unconfigureUplinkGateway tears down the currently programmed UDN gateway but
+// keeps this object reusable by its reconcilers. This is the non-terminal
+// counterpart of Cleanup used while an Uplink temporarily no longer selects
+// the node or is being reconfigured.
+func (udng *UserDefinedNetworkGateway) unconfigureUplinkGateway() error {
+	if !udng.uplinkGatewayCleanupRequired {
+		return nil
+	}
+	udng.uplinkGatewayPartial = true
+	if err := udng.delNetwork(); err != nil {
+		return fmt.Errorf("failed to unconfigure Uplink gateway for network %s: %w", udng.GetNetworkName(), err)
+	}
+	udng.uplinkGatewayCleanupRequired = false
+	udng.uplinkGatewayPartial = false
+	udng.uplinkStateUID = ""
+	udng.uplinkFingerprint = uplinkGatewayFingerprint{}
 	return nil
+}
+
+// replaceUplinkGateway always unconfigures existing programming before applying
+// the resolved configuration. Call it only for initial programming, after the
+// resolved fingerprint changes, or to retry a partial replacement. Mark the
+// gateway as programmed before addNetwork starts so a partial add is cleaned up
+// on the next retry.
+func (udng *UserDefinedNetworkGateway) replaceUplinkGateway(
+	resolved *resolvedUplinkGateway,
+	stateUID k8stypes.UID,
+	fingerprint uplinkGatewayFingerprint,
+) error {
+	if err := udng.unconfigureUplinkGateway(); err != nil {
+		return err
+	}
+	udng.uplinkGatewayCleanupRequired = true
+	if err := udng.addNetworkWithResolvedUplink(resolved); err != nil {
+		return fmt.Errorf("failed to program Uplink gateway for network %s: %w", udng.GetNetworkName(), err)
+	}
+	udng.uplinkStateUID = stateUID
+	udng.uplinkFingerprint = fingerprint
+	return nil
+}
+
+// uplinkStatePending reports unavailable discovery input without scheduling a
+// retry. The informer will enqueue the gateway when that input changes.
+type uplinkStatePending struct{ error }
+
+// reconcileUplinkConfiguration reads the newest informer state and makes this
+// UDN's dataplane match it. The caller serializes it with all other operations
+// on this gateway.
+func (udng *UserDefinedNetworkGateway) reconcileUplinkConfiguration() (
+	k8stypes.UID,
+	uplinkGatewayFingerprint,
+	error,
+) {
+	state, err := udng.getUplinkState()
+	if err != nil {
+		unconfigureErr := udng.unconfigureUplinkGateway()
+		if unconfigureErr != nil {
+			return "", uplinkGatewayFingerprint{}, newUplinkGatewayError(
+				uplinkv1alpha1.UplinkStateReasonGatewayProgrammingFailed,
+				utilerrors.Join(err, unconfigureErr),
+			)
+		}
+		if apierrors.IsNotFound(err) {
+			return "", uplinkGatewayFingerprint{}, &uplinkStatePending{err}
+		}
+		return "", uplinkGatewayFingerprint{}, newUplinkGatewayError(
+			uplinkv1alpha1.UplinkStateReasonGatewayProgrammingFailed,
+			err,
+		)
+	}
+	observedFingerprint := uplinkGatewayFingerprintFromState(state)
+	resolved, err := resolvedUplinkGatewayFromState(
+		state, udng.Uplink(), udng.nodeName,
+		config.IsModeDPU() || config.IsModeFull())
+	if err != nil {
+		unconfigureErr := udng.unconfigureUplinkGateway()
+		if unconfigureErr != nil {
+			return state.UID, observedFingerprint, newUplinkGatewayError(
+				uplinkv1alpha1.UplinkStateReasonGatewayProgrammingFailed,
+				utilerrors.Join(err, unconfigureErr),
+			)
+		}
+		return state.UID, observedFingerprint, newUplinkGatewayError(
+			uplinkv1alpha1.UplinkStateReasonGatewayProgrammingFailed,
+			&uplinkStatePending{err},
+		)
+	}
+
+	programmed := udng.uplinkGatewayCleanupRequired && !udng.uplinkGatewayPartial
+	if programmed && udng.uplinkFingerprint == observedFingerprint {
+		// Readiness-only status changes must not disturb working dataplane.
+		udng.uplinkStateUID = state.UID
+		return state.UID, observedFingerprint, nil
+	}
+	if programmed &&
+		fingerprintsDifferOnlyInDefaultGateways(udng.uplinkFingerprint, observedFingerprint) {
+		return state.UID, observedFingerprint,
+			udng.updateUplinkDefaultGateways(resolved, state.UID, observedFingerprint)
+	}
+	return state.UID, observedFingerprint,
+		udng.replaceUplinkGateway(resolved, state.UID, observedFingerprint)
+}
+
+func fingerprintsDifferOnlyInDefaultGateways(a, b uplinkGatewayFingerprint) bool {
+	a.defaultGateways = b.defaultGateways
+	return a == b
+}
+
+// updateUplinkDefaultGateways follows a change of the published default
+// gateways without replacing the gateway: replacing it releases the gateway
+// interface from the network VRF, which drops a BGP session running over it.
+// The gateway router is programmed from UplinkState by the OVN side; on the
+// host only the managed default routes of the network VRF depend on the next
+// hops.
+func (udng *UserDefinedNetworkGateway) updateUplinkDefaultGateways(
+	resolved *resolvedUplinkGateway,
+	stateUID k8stypes.UID,
+	fingerprint uplinkGatewayFingerprint,
+) error {
+	udng.nextHops = resolved.defaultGateways
+	if config.IsModeDPUHost() || config.IsModeFull() {
+		// A family left without any gateway needs its managed default
+		// removed; updateUDNVRFIPRoute replaces the managed default of a
+		// family that still has one in place, or removes every managed
+		// default under VRF-Lite, including those a failed advertisement
+		// reconcile left behind. A failure leaves the routes half-changed,
+		// so the next reconcile rebuilds the gateway.
+		v4Gateways, v6Gateways := util.SplitIPsByIPFamily(resolved.defaultGateways)
+		hasV4Subnet, hasV6Subnet := udng.IPMode()
+		var orphaned []netlink.Route
+		if hasV4Subnet && len(v4Gateways) == 0 {
+			orphaned = append(orphaned, udng.managedDefaultRouteKey(false))
+		}
+		if hasV6Subnet && len(v6Gateways) == 0 {
+			orphaned = append(orphaned, udng.managedDefaultRouteKey(true))
+		}
+		var err error
+		if len(orphaned) > 0 {
+			err = udng.vrfManager.DeleteVRFRoutes(util.GetNetworkVRFName(udng.NetInfo), orphaned)
+		}
+		if err == nil {
+			err = udng.updateUDNVRFIPRoute()
+		}
+		if err != nil {
+			udng.uplinkGatewayPartial = true
+			return newUplinkGatewayError(uplinkv1alpha1.UplinkStateReasonGatewayProgrammingFailed, err)
+		}
+	}
+	udng.uplinkStateUID = stateUID
+	udng.uplinkFingerprint = fingerprint
+	return nil
+}
+
+// managedDefaultRouteKey returns the managed default route of the family as
+// the VRF manager tracks it, without a next hop: deleting it removes and
+// untracks the route via whichever gateway it was installed through, also
+// when the kernel no longer has it. The protocol keeps an unmanaged default
+// migrated into the VRF table by the enslavement out of the match.
+func (udng *UserDefinedNetworkGateway) managedDefaultRouteKey(isV6 bool) netlink.Route {
+	_, anyCIDR, _ := net.ParseCIDR("0.0.0.0/0")
+	if isV6 {
+		_, anyCIDR, _ = net.ParseCIDR("::/0")
+	}
+	return netlink.Route{
+		LinkIndex: udng.gwInterfaceIndex,
+		Dst:       anyCIDR,
+		Table:     udng.vrfTableId,
+		Protocol:  netlink.RouteProtocol(types.OVNKProtocol),
+	}
+}
+
+// reconcileUplinkState makes this CUDN's gateway match the newest informer
+// state. Missing or invalid discovery input waits for informer events; errors
+// programming or cleaning up the gateway retry. operationMutex serializes
+// each attempt with initial setup, advertised-state reconciliation, and cleanup.
+func (udng *UserDefinedNetworkGateway) reconcileUplinkState(key string) error {
+	if key != uplinkutil.StateName(udng.Uplink(), udng.nodeName) {
+		return nil
+	}
+
+	udng.operationMutex.Lock()
+	defer udng.operationMutex.Unlock()
+	observedUID, observedFingerprint, reconcileErr :=
+		udng.reconcileUplinkConfiguration()
+	udng.uplinkStateGatewayStatusController.ReportNetworkResult(
+		udng.NetInfo, observedUID, observedFingerprint, reconcileErr)
+	var pending *uplinkStatePending
+	if errors.As(reconcileErr, &pending) {
+		return nil
+	}
+	return reconcileErr
 }
 
 func (udng *UserDefinedNetworkGateway) delNetwork() error {
@@ -684,7 +1057,8 @@ func (udng *UserDefinedNetworkGateway) delNetwork() error {
 		}
 	}
 	if udng.openflowManager != nil || config.IsModeDPUHost() {
-		if err := udng.gateway.Reconcile(); err != nil {
+		// Network config already removed: regenerate the shared bridge flows without it.
+		if err := udng.gateway.ReconcileNetworkRemoval(); err != nil {
 			errs = append(errs, fmt.Errorf("failed to reconcile default gateway for network %s, err: %v", udng.GetNetworkName(), err))
 		}
 	}
@@ -751,8 +1125,15 @@ func addUDNMasqIPNeighbors(bridgeName string, v4MasqIPs, v6MasqIPs *udn.Masquera
 // delUDNMasqIPNeighbors removes the kernel neighbor entries previously added
 // by addUDNMasqIPNeighbors.
 func delUDNMasqIPNeighbors(bridgeName string, v4MasqIPs, v6MasqIPs *udn.MasqueradeIPs) error {
-	link, err := util.LinkSetUp(bridgeName)
+	link, err := util.GetNetLinkOps().LinkByName(bridgeName)
 	if err != nil {
+		if util.GetNetLinkOps().IsLinkNotFoundError(err) {
+			// Neighbor entries belong to the link: a link that is gone has
+			// none left to delete. In practice only an admin-owned Uplink
+			// bridge can be deleted under a running network.
+			klog.Infof("Link %s not found, no masquerade IP neighbor entries to delete", bridgeName)
+			return nil
+		}
 		return fmt.Errorf("unable to get link for %s: %v", bridgeName, err)
 	}
 	var errs []error
@@ -784,10 +1165,17 @@ func (udng *UserDefinedNetworkGateway) getLocalSubnets() ([]*net.IPNet, error) {
 
 	// fetch subnets which we will use to get management port IP(s)
 	if udng.TopologyType() == types.Layer3Topology {
-		networkLocalSubnets, err = util.ParseNodeHostSubnetAnnotation(udng.node, udng.GetNetworkName())
+		// The cluster manager may allocate subnets after gateway construction.
+		// Read the informer cache on every attempt to observe the assigned subnets.
+		var node *corev1.Node
+		node, err = udng.nodeLister.Get(udng.nodeName)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get node %s for network %s: %w", udng.nodeName, udng.GetNetworkName(), err)
+		}
+		networkLocalSubnets, err = util.ParseNodeHostSubnetAnnotation(node, udng.GetNetworkName())
 		if err != nil {
 			return nil, fmt.Errorf("waiting for node %s to start, no annotation found on node for network %s: %w",
-				udng.node.Name, udng.GetNetworkName(), err)
+				udng.nodeName, udng.GetNetworkName(), err)
 		}
 	} else if udng.TopologyType() == types.Layer2Topology {
 		// NOTE: We don't support L2 networks without subnets as primary UDNs
@@ -799,12 +1187,7 @@ func (udng *UserDefinedNetworkGateway) getLocalSubnets() ([]*net.IPNet, error) {
 	return networkLocalSubnets, nil
 }
 
-func (udng *UserDefinedNetworkGateway) addUDNManagementPortIPs(mpLink netlink.Link) error {
-	networkLocalSubnets, err := udng.getLocalSubnets()
-	if err != nil {
-		return err
-	}
-
+func (udng *UserDefinedNetworkGateway) addUDNManagementPortIPs(mpLink netlink.Link, networkLocalSubnets []*net.IPNet) error {
 	klog.V(5).Infof("Add management port IPs on interface %s for network %s subnets %+v",
 		mpLink.Attrs().Name, udng.GetNetworkName(), networkLocalSubnets)
 
@@ -852,7 +1235,7 @@ func (udng *UserDefinedNetworkGateway) useNoPrefixRouteManagementPortIPs() bool 
 
 // computeRoutesForUDN returns a list of routes programmed into a given UDN's VRF
 // when adding new routes please leave a sample comment on how that route looks like
-func (udng *UserDefinedNetworkGateway) computeRoutesForUDN(mpLink netlink.Link) ([]netlink.Route, error) {
+func (udng *UserDefinedNetworkGateway) computeRoutesForUDN(mpLink netlink.Link, networkLocalSubnets []*net.IPNet) ([]netlink.Route, error) {
 	networkMTU := udng.NetInfo.MTU()
 	if networkMTU == 0 {
 		networkMTU = config.Default.MTU
@@ -942,10 +1325,6 @@ func (udng *UserDefinedNetworkGateway) computeRoutesForUDN(mpLink netlink.Link) 
 	//   100.100.0.0/16 via 100.100.1.1 dev ovn-k8s-mp1
 	// Local-gateway no-overlay Layer3 uses the node-local subnet instead:
 	//   100.100.1.0/24 via 100.100.1.1 dev ovn-k8s-mp1
-	networkLocalSubnets, err := udng.getLocalSubnets()
-	if err != nil {
-		return nil, err
-	}
 	for _, localSubnet := range networkLocalSubnets {
 		gwIP := udng.GetNodeGatewayIP(localSubnet)
 		if gwIP == nil {
@@ -1202,46 +1581,56 @@ func generateIPRuleForUDNSubnet(udnIP *net.IPNet, isIPv6 bool, vrfTableId uint) 
 	}
 }
 
-func (udng *UserDefinedNetworkGateway) run() {
-	go func() {
-		for range udng.reconcile {
-			reconcile := udng.doReconcile
-			if udng.Uplink() != "" {
-				reconcile = func() error {
-					return udng.uplinkGatewayController.ReconcileNetwork(udng.NetInfo, udng.doReconcile)
-				}
-			}
-			err := retry.OnError(
-				wait.Backoff{
-					Duration: 10 * time.Millisecond,
-					Steps:    4,
-					Factor:   5.0,
-				},
-				func(error) bool {
-					select {
-					case _, open := <-udng.reconcile:
-						return open
-					default:
-						return true
-					}
-				},
-				reconcile,
-			)
-			if err != nil {
-				klog.Errorf("Failed to reconcile gateway for network %s: %v", udng.GetNetworkName(), err)
-			}
-		}
-	}()
-}
-
-func (udng *UserDefinedNetworkGateway) Reconcile() {
-	select {
-	case udng.reconcile <- struct{}{}:
-	default:
+// Stop prevents queued Uplink or network events from racing with terminal
+// cleanup and waits until both per-UDN reconcilers have exited.
+func (udng *UserDefinedNetworkGateway) Stop() {
+	controllers := make([]controllerutil.Reconciler, 0, 2)
+	if udng.gatewayReconciler != nil {
+		controllers = append(controllers, udng.gatewayReconciler)
 	}
+	if udng.uplinkStateController != nil {
+		controllers = append(controllers, udng.uplinkStateController)
+	}
+	controllerutil.Stop(controllers...)
+
+	// Taken only once the reconcilers above have drained, because they hold
+	// this mutex while they run and they are what publishes the controller.
+	udng.operationMutex.Lock()
+	defer udng.operationMutex.Unlock()
+	udng.mgmtPortController.Stop()
 }
 
-func (udng *UserDefinedNetworkGateway) doReconcile() error {
+// Reconcile signals reconcileAdvertisedState for advertised-state updates
+// (VRF, isolation, DEFAULT OpenFlow). It does not implement Gateway.Reconcile:
+// the signature has no error, and it must not be confused with the embedded
+// *gateway.Reconcile which resyncs services.
+func (udng *UserDefinedNetworkGateway) Reconcile() {
+	udng.gatewayReconciler.Reconcile(udng.GetNetworkName())
+}
+
+func (udng *UserDefinedNetworkGateway) reconcileGateway(_ string) error {
+	udng.operationMutex.Lock()
+	defer udng.operationMutex.Unlock()
+	if udng.Uplink() == "" {
+		return udng.reconcileAdvertisedState()
+	}
+	if udng.uplinkStateUID == "" || !udng.uplinkGatewayCleanupRequired || udng.uplinkGatewayPartial {
+		// Uplink reconciliation applies the latest advertisement when it
+		// programs the gateway. Do not retry or report success before then.
+		return nil
+	}
+	// Reconcile and report against the UplinkState configuration last handled by
+	// this gateway, not a newer informer object that has not been handled yet.
+	reconcileErr := udng.reconcileAdvertisedState()
+	udng.uplinkStateGatewayStatusController.ReportNetworkResult(
+		udng.NetInfo, udng.uplinkStateUID, udng.uplinkFingerprint, reconcileErr)
+	return reconcileErr
+}
+
+// reconcileAdvertisedState reapplies the mutable gateway state affected by
+// RouteAdvertisements. Initial ownership and cache registration remain in
+// addNetworkWithResolvedUplink.
+func (udng *UserDefinedNetworkGateway) reconcileAdvertisedState() error {
 	klog.Infof("Reconciling gateway with updates for UDN %s", udng.GetNetworkName())
 
 	if config.IsModeDPU() || config.IsModeFull() {
@@ -1274,13 +1663,8 @@ func (udng *UserDefinedNetworkGateway) doReconcile() error {
 		if err := udng.reconcileUplinkGatewayVRFSlave(vrfDeviceName); err != nil {
 			return err
 		}
-
-		if err := udng.updateUDNVRFIPRules(); err != nil {
-			return fmt.Errorf("error while updating ip rule for UDN %s: %s", udng.GetNetworkName(), err)
-		}
-
-		if err := udng.updateUDNVRFIPRoute(); err != nil {
-			return fmt.Errorf("error while updating ip route for UDN %s: %s", udng.GetNetworkName(), err)
+		if err := udng.applyAdvertisedRoutingState(); err != nil {
+			return err
 		}
 	}
 
@@ -1306,6 +1690,27 @@ func (udng *UserDefinedNetworkGateway) doReconcile() error {
 			return err
 		}
 	}
+	// Service mark rules depend on the same advertisement flags as routing.
+	// Requeue only this network's services so existing rules converge without
+	// waiting for an unrelated Service or EndpointSlice event.
+	if udng.gateway.servicesRetryFramework != nil {
+		if err := utilerrors.Join(udng.gateway.resyncNetworkServices(udng.NetInfo)...); err != nil {
+			return fmt.Errorf("failed to resync services for network %s: %w", udng.GetNetworkName(), err)
+		}
+	}
+	return nil
+}
+
+// applyAdvertisedRoutingState updates the host routing state that depends on
+// RouteAdvertisements. The caller must refresh the advertisement flags and
+// ensure the network VRF exists before calling it.
+func (udng *UserDefinedNetworkGateway) applyAdvertisedRoutingState() error {
+	if err := udng.updateUDNVRFIPRules(); err != nil {
+		return fmt.Errorf("failed to update IP rules for network %s: %w", udng.GetNetworkName(), err)
+	}
+	if err := udng.updateUDNVRFIPRoute(); err != nil {
+		return fmt.Errorf("failed to update IP routes for network %s: %w", udng.GetNetworkName(), err)
+	}
 	return nil
 }
 
@@ -1316,7 +1721,7 @@ func (udng *UserDefinedNetworkGateway) syncUplinkBridgeFlows() error {
 	}
 	if !found {
 		return newUplinkGatewayError(uplinkv1alpha1.UplinkStateReasonGatewayProgrammingFailed,
-			fmt.Errorf("uplink bridge %s not found", udng.openflowBridgeName))
+			fmt.Errorf("uplink bridge %s not found or failing its port check", udng.openflowBridgeName))
 	}
 	return nil
 }
@@ -1348,7 +1753,28 @@ func (udng *UserDefinedNetworkGateway) reconcileUplinkGatewayVRFSlave(vrfDeviceN
 	}
 
 	if udng.shouldEnslaveUplinkGatewayToVRF() {
-		if config.IPv6Mode {
+		// Remove the managed default routes before enslaving the Uplink
+		// gateway interface: enslavement preserves the interface's
+		// pre-existing routes into the VRF table, and a still-managed
+		// default route with the same key would otherwise clobber the
+		// preserved default route, or absorb its addition only to be
+		// removed right after. Managed default routes only exist on the
+		// host side, so this does not apply to DPU mode.
+		if config.IsModeDPUHost() || config.IsModeFull() {
+			if err := udng.removeManagedDefaultRoutesFromVRF(); err != nil {
+				return newUplinkGatewayError(
+					uplinkv1alpha1.UplinkStateReasonVRFAttachmentFailed,
+					fmt.Errorf("could not remove managed default routes from VRF %s for network %s: %w",
+						vrfDeviceName, udng.GetNetworkName(), err),
+				)
+			}
+		}
+		// Whenever the kernel supports IPv6, regardless of the cluster IP
+		// families: enslavement captures and restores routes of both
+		// families, and without this sysctl the kernel flushes the
+		// interface's IPv6 addresses on the master change, making any
+		// captured IPv6 route fail its restore.
+		if util.IsIPv6SysctlSupported() {
 			if err := util.SetIPv6KeepAddrOnDownForInterface(udng.gwInterfaceName); err != nil {
 				return newUplinkGatewayError(
 					uplinkv1alpha1.UplinkStateReasonVRFAttachmentFailed,
@@ -1414,7 +1840,7 @@ func (udng *UserDefinedNetworkGateway) updateUDNVRFIPRoute() error {
 	switch {
 	case udng.isNetworkAdvertised && !udng.isNetworkAdvertisedToDefaultVRF:
 		// Remove default route for networks advertised to non-default VRF
-		if err := udng.removeDefaultRouteFromVRF(); err != nil {
+		if err := udng.removeManagedDefaultRoutesFromVRF(); err != nil {
 			return fmt.Errorf("failed to remove default route from VRF %s for network %s: %v",
 				vrfName, udng.GetNetworkName(), err)
 		}
@@ -1438,13 +1864,48 @@ func (udng *UserDefinedNetworkGateway) updateUDNVRFIPRoute() error {
 	return nil
 }
 
-func (udng *UserDefinedNetworkGateway) removeDefaultRouteFromVRF() error {
+// removeManagedDefaultRoutesFromVRF removes the OVN-Kubernetes-managed
+// default routes from the network's VRF table. A managed default route only
+// belongs in the VRF while the network follows the default routing domain:
+//
+//   - The host's own default route (typically DHCP-provided, not ours) is the
+//     next hop OVN uses to leave via the gateway bridge.
+//   - Networks that follow the default routing domain get a managed *copy* of
+//     that route in their VRF table, so their traffic leaks into it.
+//   - Networks advertised to their own VRF with an Uplink instead have the
+//     Uplink interface's own default route *migrated* into the VRF table by
+//     the enslavement, unmanaged; the managed copy must be removed first so
+//     that it cannot clobber the migrated route.
+//
+// The routes to remove are matched in the kernel by the OVN-Kubernetes
+// protocol rather than recomputed from the current gateway interface, so that
+// a route installed for a previous gateway interface is removed as well.
+func (udng *UserDefinedNetworkGateway) removeManagedDefaultRoutesFromVRF() error {
 	vrfDeviceName := util.GetNetworkVRFName(udng.NetInfo)
-	defaultRoute, err := udng.getDefaultRoute()
+	filter := &netlink.Route{Table: udng.vrfTableId}
+	routes, err := util.GetNetLinkOps().RouteListFiltered(netlink.FAMILY_ALL, filter, netlink.RT_FILTER_TABLE)
 	if err != nil {
-		return fmt.Errorf("unable to get default route for network %s, err: %v", udng.GetNetworkName(), err)
+		return fmt.Errorf("unable to list routes of VRF table %d for network %s, err: %v",
+			udng.vrfTableId, udng.GetNetworkName(), err)
 	}
-	if err = udng.vrfManager.DeleteVRFRoutes(vrfDeviceName, defaultRoute); err != nil {
+	var managedDefaultRoutes []netlink.Route
+	for _, route := range routes {
+		if int(route.Protocol) != types.OVNKProtocol || len(route.Gw) == 0 || route.Dst != nil && route.Dst.IP != nil && !route.Dst.IP.IsUnspecified() {
+			continue
+		}
+		// The kernel reports a default route with a nil destination; the
+		// tracked routes carry the explicit any CIDR of their family.
+		_, anyCIDR, _ := net.ParseCIDR("0.0.0.0/0")
+		if utilnet.IsIPv6(route.Gw) {
+			_, anyCIDR, _ = net.ParseCIDR("::/0")
+		}
+		route.Dst = anyCIDR
+		managedDefaultRoutes = append(managedDefaultRoutes, route)
+	}
+	if len(managedDefaultRoutes) == 0 {
+		return nil
+	}
+	if err = udng.vrfManager.DeleteVRFRoutes(vrfDeviceName, managedDefaultRoutes); err != nil {
 		return fmt.Errorf("unable to delete routes for network %s, err: %v", udng.GetNetworkName(), err)
 	}
 	return nil
@@ -1537,6 +1998,6 @@ func (udng *UserDefinedNetworkGateway) deleteAdvertisedUDNIsolationRules() error
 }
 
 func (udng *UserDefinedNetworkGateway) updateAdvertisementStatus() {
-	udng.isNetworkAdvertised = util.IsPodNetworkAdvertisedAtNode(udng.NetInfo, udng.node.Name)
-	udng.isNetworkAdvertisedToDefaultVRF = util.IsPodNetworkAdvertisedAtNodeDefaultVRF(udng.NetInfo, udng.node.Name)
+	udng.isNetworkAdvertised = util.IsPodNetworkAdvertisedAtNode(udng.NetInfo, udng.nodeName)
+	udng.isNetworkAdvertisedToDefaultVRF = util.IsPodNetworkAdvertisedAtNodeDefaultVRF(udng.NetInfo, udng.nodeName)
 }

@@ -70,7 +70,7 @@ set_common_default_params() {
   KIND_CREATE=${KIND_CREATE:-true}
   KIND_IMAGE=${KIND_IMAGE:-kindest/node}
   KIND_CLUSTER_NAME=${KIND_CLUSTER_NAME:-ovn}
-  K8S_VERSION=${K8S_VERSION:-v1.36.1}
+  K8S_VERSION=${K8S_VERSION:-v1.37.0}
   KIND_SETTLE_DURATION=${KIND_SETTLE_DURATION:-30}
   KIND_CONFIG=${KIND_CONFIG:-${DIR}/kind.yaml.j2}
   KIND_LOCAL_REGISTRY=${KIND_LOCAL_REGISTRY:-false}
@@ -136,7 +136,6 @@ set_common_default_params() {
   # Feature params
   OVN_HYBRID_OVERLAY_ENABLE=${OVN_HYBRID_OVERLAY_ENABLE:-false}
   OVN_MULTICAST_ENABLE=${OVN_MULTICAST_ENABLE:-false}
-  OVN_HA=${OVN_HA:-false}
   OVN_GATEWAY_MODE=${OVN_GATEWAY_MODE:-shared}
   OVN_SECOND_BRIDGE=${OVN_SECOND_BRIDGE:-false}
   OVN_UPLINK_BRIDGE=${OVN_UPLINK_BRIDGE:-false}
@@ -152,6 +151,14 @@ set_common_default_params() {
   BGP_SERVER_NET_SUBNET_IPV4=${BGP_SERVER_NET_SUBNET_IPV4:-172.26.0.0/16}
   BGP_SERVER_NET_SUBNET_IPV6=${BGP_SERVER_NET_SUBNET_IPV6:-fc00:f853:ccd:e796::/64}
   BGP_SERVER_HOST_PORT=${BGP_SERVER_HOST_PORT:-18080}
+  # Names of the external BGP scaffolding: the docker network hosting the
+  # external server, the server container and the external FRR router
+  # container. Overridable so that multiple cluster environments (e.g. a kind
+  # cluster and the dpu-sim clusters) can each own a separate trio on the same
+  # machine instead of fighting over a machine-global singleton.
+  BGP_NET_NAME=${BGP_NET_NAME:-bgpnet}
+  BGP_SERVER_NAME=${BGP_SERVER_NAME:-bgpserver}
+  FRR_CONTAINER_NAME=${FRR_CONTAINER_NAME:-frr}
   OVN_OBSERV_ENABLE=${OVN_OBSERV_ENABLE:-false}
   OVN_EMPTY_LB_EVENTS=${OVN_EMPTY_LB_EVENTS:-false}
   OVN_NETWORK_QOS_ENABLE=${OVN_NETWORK_QOS_ENABLE:-false}
@@ -198,14 +205,10 @@ set_common_default_params() {
   fi
 
   KIND_NUM_MASTER=1
-  if [ "$OVN_HA" == true ]; then
-    KIND_NUM_MASTER=3
-    KIND_NUM_WORKER=${KIND_NUM_WORKER:-0}
-  else
-    KIND_NUM_WORKER=${KIND_NUM_WORKER:-2}
-  fi
+  KIND_NUM_WORKER=${KIND_NUM_WORKER:-2}
 
   ENABLE_MULTI_NET=${ENABLE_MULTI_NET:-false}
+  OVN_ENABLE_PERSISTENT_IPS=${OVN_ENABLE_PERSISTENT_IPS:-true}
   ENABLE_NETWORK_SEGMENTATION=${ENABLE_NETWORK_SEGMENTATION:-false}
   if [ "$ENABLE_NETWORK_SEGMENTATION" == true ] && [ "$ENABLE_MULTI_NET" != true ]; then
     echo "Network segmentation (UDN) requires multi-network to be enabled (-mne)"
@@ -462,6 +465,24 @@ docker_disable_ipv6() {
   done
 }
 
+kind_connect_extra_network() {
+  local network=$1 node=$2 endpoints index
+  local -a args=()
+  endpoints=$("$OCI_BIN" inspect "$node" | jq -c '.[0].NetworkSettings.Networks')
+  if jq -e --arg network "$network" 'has($network)' <<< "$endpoints" >/dev/null; then
+    return 0
+  fi
+  if [ "$OCI_BIN" = docker ]; then
+    # Docker 28+ can reorder endpoints on restart. Pin all extra networks
+    # to eth1 and above, leaving the primary Kind network as the only
+    # automatically named endpoint. Docker picks the lowest unused suffix,
+    # so the primary stays eth0 regardless of endpoint attachment order.
+    index=$(jq 'length' <<< "$endpoints")
+    args+=(--driver-opt "com.docker.network.endpoint.ifname=eth${index}")
+  fi
+  "$OCI_BIN" network connect "${args[@]}" "$network" "$node"
+}
+
 docker_create_second_interface() {
   echo "adding second interfaces to nodes"
 
@@ -470,7 +491,7 @@ docker_create_second_interface() {
 
   KIND_NODES=$(kind get nodes --name "${KIND_CLUSTER_NAME}")
   for n in $KIND_NODES; do
-    "$OCI_BIN" network connect xgw "$n"
+    kind_connect_extra_network xgw "$n"
   done
 }
 
@@ -548,7 +569,7 @@ docker_create_uplink_interface() {
   KIND_NODES=$(kind_get_nodes)
   for n in $KIND_NODES; do
     if [ -z "$(kind_uplink_network_value "$n" IPAddress)" ]; then
-      "$OCI_BIN" network connect "${OVN_UPLINK_NETWORK_NAME}" "$n"
+      kind_connect_extra_network "${OVN_UPLINK_NETWORK_NAME}" "$n"
     fi
   done
 }
@@ -556,12 +577,12 @@ docker_create_uplink_interface() {
 disable_bridge_netfilter() {
   echo "disabling bridge netfilter for KIND container bridge networks"
 
-  sudo modprobe br_netfilter || true
-  for sysctl_name in \
-    net.bridge.bridge-nf-call-iptables \
-    net.bridge.bridge-nf-call-ip6tables; do
-    if sysctl -n "${sysctl_name}" >/dev/null 2>&1; then
-      sudo sysctl -w "${sysctl_name}=0"
+  local key current
+  [ -e /proc/sys/net/bridge/bridge-nf-call-iptables ] || sudo modprobe br_netfilter || true
+  for key in bridge-nf-call-iptables bridge-nf-call-ip6tables; do
+    current=$(cat "/proc/sys/net/bridge/${key}" 2>/dev/null) || continue
+    if [ "${current}" != 0 ]; then
+      sudo sysctl -w "net.bridge.${key}=0"
     fi
   done
 }
@@ -697,10 +718,10 @@ configure_frr_uplink_peers() {
   fi
 
   echo "configuring external FRR for Uplink network ${OVN_UPLINK_NETWORK_NAME}"
-  "$OCI_BIN" network connect "${OVN_UPLINK_NETWORK_NAME}" frr || true
+  "$OCI_BIN" network connect "${OVN_UPLINK_NETWORK_NAME}" "${FRR_CONTAINER_NAME}" || true
 
   local attempts=0
-  while ! "$OCI_BIN" exec frr vtysh -c "show daemons" >/dev/null 2>&1; do
+  while ! "$OCI_BIN" exec "${FRR_CONTAINER_NAME}" vtysh -c "show daemons" >/dev/null 2>&1; do
     if (( ++attempts > 30 )); then
       echo "error: FRR daemons did not become ready for Uplink peering" >&2
       return 1
@@ -709,8 +730,8 @@ configure_frr_uplink_peers() {
   done
 
   local frr_uplink_ipv4 frr_uplink_ipv6
-  frr_uplink_ipv4=$(kind_uplink_network_value frr IPAddress)
-  frr_uplink_ipv6=$(kind_uplink_network_value frr GlobalIPv6Address)
+  frr_uplink_ipv4=$(kind_uplink_network_value "${FRR_CONTAINER_NAME}" IPAddress)
+  frr_uplink_ipv6=$(kind_uplink_network_value "${FRR_CONTAINER_NAME}" GlobalIPv6Address)
 
   local ipv4_neighbors=()
   local ipv6_neighbors=()
@@ -750,10 +771,10 @@ configure_frr_uplink_peers() {
     vtysh_cmds+=(-c "exit-address-family")
   fi
   vtysh_cmds+=(-c "end" -c "write memory")
-  "$OCI_BIN" exec frr vtysh "${vtysh_cmds[@]}"
+  "$OCI_BIN" exec "${FRR_CONTAINER_NAME}" vtysh "${vtysh_cmds[@]}"
 
-  "$OCI_BIN" exec frr ip route delete default || true
-  "$OCI_BIN" exec frr ip -6 route delete default || true
+  "$OCI_BIN" exec "${FRR_CONTAINER_NAME}" ip route delete default || true
+  "$OCI_BIN" exec "${FRR_CONTAINER_NAME}" ip -6 route delete default || true
   configure_frr_uplink_receive_config "${frr_uplink_ipv4}" "${frr_uplink_ipv6}"
 }
 
@@ -835,10 +856,10 @@ coredns_patch() {
   # 1. Github CI doesn´t offer IPv6 connectivity, so CoreDNS should be configured
   # to work in an offline environment:
   # https://github.com/coredns/coredns/issues/2494#issuecomment-457215452
-  # 2. Github CI adds following domains to resolv.conf search field:
-  # .net.
-  # CoreDNS should handle those domains and answer with NXDOMAIN instead of SERVFAIL
-  # otherwise pods stops trying to resolve the domain.
+  # 2. GitHub runners add cloud search domains: Azure uses *.internal.cloudapp.net,
+  # while AWS uses <region>.compute.internal or ec2.internal. Handle net and
+  # internal locally so search-expanded queries return NXDOMAIN instead of
+  # timing out upstream, allowing pods to continue to the cluster DNS name.
   # Get the current config
   original_coredns=$(kubectl get -oyaml -n=kube-system configmap/coredns)
   echo "Original CoreDNS config:"
@@ -846,7 +867,7 @@ coredns_patch() {
   # Patch it
   fixed_coredns=$(
     printf '%s' "${original_coredns}" | sed \
-      -e 's/^.*kubernetes cluster\.local/& net/' \
+      -e 's/^.*kubernetes cluster\.local/& net internal/' \
       -e '/^.*upstream$/d' \
       -e '/^.*fallthrough.*$/d' \
       -e 's/^\(.*forward \.\).*$/\1 '"$dns_server"' {/' \
@@ -972,9 +993,12 @@ install_metallb() {
     # Enable IPv6 forwarding in FRR
     $OCI_BIN exec frr sysctl -w net.ipv6.conf.all.forwarding=1
   fi
-  # Note: this image let's us use it also for creating load balancer backends that can send big packets
+  # External MetalLB client: needs iproute and nc. Prefer NETSHOOT_IMAGE when set
+  # so offline/mirrored environments can override the default.
+  NETSHOOT_IMAGE="${NETSHOOT_IMAGE:-ghcr.io/nicolaka/netshoot:v0.16}"
   $OCI_BIN rm -f lbclient
-  $OCI_BIN run  --cap-add NET_ADMIN --user 0  -d --network clientnet  --rm  --name lbclient  quay.io/itssurya/dev-images:metallb-lbservice
+  $OCI_BIN run --cap-add NET_ADMIN --user 0 -d --network clientnet --rm --name lbclient \
+    --entrypoint sleep "${NETSHOOT_IMAGE}" infinity
   popd
   delete_metallb_dir
 
@@ -1030,11 +1054,13 @@ install_metallb() {
 }
 
 install_plugins() {
-  git clone https://github.com/containernetworking/plugins.git
+  # pinned so CI doesn't chase upstream master; the dhcp plugin needs
+  # >= v1.6.0 (cniVersion 1.1.0 support)
+  git clone --depth 1 -b v1.9.1 https://github.com/containernetworking/plugins.git
   pushd plugins
   CGO_ENABLED=0 ./build_linux.sh
   KIND_NODES=$(kind_get_nodes)
-  # Opted for not overwritting the existing plugins
+  # Opted for not overwriting the existing plugins
   for node in $KIND_NODES; do
     for plugin in bandwidth bridge dhcp dummy firewall host-device ipvlan macvlan sbr static tuning vlan vrf; do
       $OCI_BIN cp ./bin/$plugin $node:/opt/cni/bin/
@@ -1085,7 +1111,7 @@ wait_for_ovn_daemonset() {
   timeout=$(calculate_timeout ${endtime})
   echo "Waiting for k8s to launch all ${ds} pods (timeout ${timeout})..."
   # `kubectl rollout status` errors on DaemonSets with updateStrategy=OnDelete
-  # (upgrade-ovn.sh sets ovs-node to OnDelete so helm upgrade doesn't roll
+  # (staged-upgrade-ovn.sh sets ovs-node to OnDelete so helm upgrade doesn't roll
   # OVS out from under still-running ovnkube-node pods). For OnDelete DSes
   # we can't observe rollout progress; just wait for pods to be Ready.
   local strategy
@@ -1103,8 +1129,10 @@ wait_for_ovn_daemonset() {
 # unless KIND_HELM_OVN_TIMEOUT is set. It will first wait for all DaemonSets to
 # complete with kubectl rollout. This command will block until all pods of the
 # DS are actually up. Next, it waits for ovnkube-control-plane pods to post
-# "Ready" when that deployment is part of the mode. Last, it will do the same
-# with all pods in the kube-system namespace.
+# "Ready" when that deployment is part of the mode. If the DNS name resolver
+# replaced the CoreDNS image, it then waits for that rollout to finish. Last,
+# it waits for every non-terminating pod in the kube-system namespace to be
+# Ready.
 kubectl_wait_pods() {
   # IPv6 cluster seems to take a little longer to come up, so extend the wait time.
   OVN_TIMEOUT=${KIND_HELM_OVN_TIMEOUT:-300}
@@ -1144,12 +1172,45 @@ kubectl_wait_pods() {
 
   restart_dpu_sim_multus_after_ovnk
 
-  timeout=$(calculate_timeout ${endtime})
-  if ! kubectl wait -n kube-system --for=condition=ready pods --all --timeout=${timeout}s ; then
+  if [ "${OVN_ENABLE_DNSNAMERESOLVER:-false}" == true ]; then
+    # Make sure the custom CoreDNS image rollout completed before checking the
+    # kube-system pods, so the check below covers the new replicas.
+    timeout=$(calculate_timeout "${endtime}")
+    echo "Waiting for the CoreDNS deployment rollout (timeout ${timeout})..."
+    kubectl -n kube-system rollout status deployment/coredns --timeout "${timeout}s"
+  fi
+
+  if ! kubectl_wait_namespace_pods_ready kube-system ${endtime}; then
     echo "some pods in the system are not running"
     kubectl get pods -A -o wide || true
     exit 1
   fi
+}
+
+# kubectl_wait_namespace_pods_ready waits until every non-terminating pod in the
+# namespace is Ready, giving up at the absolute endtime (in $SECONDS, see
+# calculate_timeout). `kubectl wait --all` is not used because it resolves the
+# pod list once and keeps waiting for a pod deleted mid-wait (e.g. a terminating
+# CoreDNS replica) until its timeout expires; instead the current pods are
+# checked once per poll.
+kubectl_wait_namespace_pods_ready() {
+  local namespace=$1
+  local endtime=$2
+  local pods
+
+  echo "Waiting for pods in ${namespace} to become ready (timeout $(calculate_timeout ${endtime}))..."
+  while true; do
+    pods=$(kubectl get pods -n ${namespace} -o go-template \
+      --template='{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}} {{end}}{{end}}')
+    if [ -n "${pods}" ] && \
+      kubectl wait -n ${namespace} --for=condition=ready --timeout=0 pod ${pods} >/dev/null 2>&1; then
+      return 0
+    fi
+    if [ $(( endtime - SECONDS )) -le 0 ]; then
+      return 1
+    fi
+    sleep 2
+  done
 }
 
 # calculate_timeout takes an absolute endtime in seconds (based on bash script runtime, see
@@ -1201,8 +1262,10 @@ install_kubevirt() {
     if [ "$(kubectl get kubevirts -n kubevirt kubevirt -ojsonpath='{.status.phase}')" != "Deployed" ]; then
       local kubevirt_release_url=$(get_kubevirt_release_url "$KUBEVIRT_VERSION")
       echo "Deploying Kubevirt from $kubevirt_release_url"
-      kubectl apply -f "${kubevirt_release_url}/kubevirt-operator.yaml"
-      kubectl apply -f "${kubevirt_release_url}/kubevirt-cr.yaml"
+      # Server-side apply avoids kubectl.kubernetes.io/last-applied-configuration.
+      # That annotation duplicates the KubeVirt CRD and exceeds the 256KiB annotation limit.
+      kubectl apply --server-side --force-conflicts -f "${kubevirt_release_url}/kubevirt-operator.yaml"
+      kubectl apply --server-side --force-conflicts -f "${kubevirt_release_url}/kubevirt-cr.yaml"
       if ! is_nested_virt_enabled; then
         kubectl -n kubevirt patch kubevirt kubevirt --type=merge --patch '{"spec":{"configuration":{"developerConfiguration":{"useEmulation":true}}}}'
       fi
@@ -1244,9 +1307,21 @@ install_kubevirt_ipam_controller() {
 
 install_multus() {
   local version="v4.1.3"
+  local image="ghcr.io/k8snetworkplumbingwg/multus-cni:${version}"
   echo "Installing multus-cni $version daemonset ..."
+  # Pull the image once on the host and load it into every kind node, instead
+  # of having each node pull ~180MB from ghcr.io independently. The daemonset
+  # pins the image tag and has no imagePullPolicy, so the kubelet default
+  # (IfNotPresent) uses the preloaded image.
+  if [ "$KIND_LOCAL_REGISTRY" != true ]; then
+    "$OCI_BIN" pull "$image"
+    install_image "$image"
+  fi
+  # The upstream 50Mi memory limit gets the thin plugin OOM-killed on newer
+  # (7.0+) kernels, so bump it.
   wget -qO- "https://raw.githubusercontent.com/k8snetworkplumbingwg/multus-cni/${version}/deployments/multus-daemonset.yml" |\
-    sed -e "s|multus-cni:snapshot|multus-cni:${version}|g" |\
+    sed -e "s|multus-cni:snapshot|multus-cni:${version}|g" \
+        -e 's|memory: "50Mi"|memory: "200Mi"|g' |\
     run_kubectl apply -f -
 }
 
@@ -1283,7 +1358,7 @@ docker_create_second_disconnected_interface() {
 
   KIND_NODES=$(kind_get_nodes)
   for n in $KIND_NODES; do
-    "$OCI_BIN" network connect "$bridge_name" "$n" || true
+    kind_connect_extra_network "$bridge_name" "$n"
   done
 }
 
@@ -1417,16 +1492,35 @@ refresh_ovn_pods() {
 install_image() {
   # If local registry is being used push image there for consumption by kind cluster
   if [ "$KIND_LOCAL_REGISTRY" == true ]; then
-    echo "${1} should already be avaliable in local registry, not loading"
+    echo "${1} should already be available in local registry, not loading"
   else
-    if [ "$OCI_BIN" == "podman" ]; then
-      # podman: cf https://github.com/kubernetes-sigs/kind/issues/2027
-      rm -f /tmp/image.tar
-      podman save -o /tmp/image.tar "${1}"
-      kind load image-archive /tmp/image.tar --name "${KIND_CLUSTER_NAME}"
-    else
-      kind load docker-image "${1}" --name "${KIND_CLUSTER_NAME}"
-    fi
+    # Write the archive under a unique temporary directory per invocation:
+    # podman save refuses to write to an existing file, and concurrent or
+    # aborted runs must not clash on a shared archive path. The subshell
+    # scopes the cleanup trap to this function call.
+    (
+      archive_dir=$(mktemp -d)
+      trap 'rm -rf "${archive_dir}"' EXIT
+      archive="${archive_dir}/image.tar"
+      if [ "$OCI_BIN" == "podman" ]; then
+        # podman: cf https://github.com/kubernetes-sigs/kind/issues/2027
+        podman save -o "${archive}" "${1}"
+        kind load image-archive "${archive}" --name "${KIND_CLUSTER_NAME}"
+      else
+        # docker: with the containerd image store (default since Docker 27), an
+        # archive of a pulled multi-arch image references every platform but only
+        # contains the host platform's blobs, and the "ctr images import
+        # --all-platforms" that kind runs fails on the missing digests. Save the
+        # host platform only (docker save --platform, Docker 28+) and load the
+        # archive; older docker lacks the flag and its classic image store
+        # produces single-platform archives anyway, so fall back to kind load.
+        if docker save --platform "linux/$(docker version -f '{{.Server.Arch}}')" -o "${archive}" "${1}" 2>/dev/null; then
+          kind load image-archive "${archive}" --name "${KIND_CLUSTER_NAME}"
+        else
+          kind load docker-image "${1}" --name "${KIND_CLUSTER_NAME}"
+        fi
+      fi
+    )
   fi
 }
 
@@ -1541,13 +1635,12 @@ get_kubevirt_release_url() {
 
 readonly FRR_K8S_VERSION=v0.0.0-20260603082256-b43efcb206be
 readonly FRR_K8S_GIT_REF=b43efcb206be
-readonly FRR_K8S_PATCHED_DEMO_FRR_IMAGE=quay.io/frrouting/frr:10.4.1
-readonly FRR_K8S_ALL_IN_ONE_FRR_IMAGE=quay.io/frrouting/frr:10.4.3
-readonly FRR_DEPLOYED_IMAGE=quay.io/frrouting/frr:10.6.0
+readonly FRR_K8S_OVNK_BGP_PATCH="${DIR}/frr-k8s/patches/0001-Improvements-to-the-demo.patch"
+readonly FRR_K8S_UPSTREAM_FRR_IMAGE=quay.io/frrouting/frr:10.4.3
+readonly FRR_DEPLOYED_IMAGE=quay.io/frrouting/frr:10.6.2
 # Override to test newer FRR builds in the in-cluster frr-k8s daemonset
 # without changing the pinned frr-k8s release.
 FRR_K8S_FRR_IMAGE=${FRR_K8S_FRR_IMAGE:-${FRR_DEPLOYED_IMAGE}}
-readonly FRR_EXTERNAL_DEMO_IMAGE=${FRR_DEPLOYED_IMAGE}
 readonly FRR_TMP_DIR=$(mktemp -d -u)
 
 clone_frr() {
@@ -1559,23 +1652,19 @@ clone_frr() {
     git checkout --detach "$FRR_K8S_GIT_REF"
     popd
 
-    # Download the patches
-    curl -Ls https://github.com/jcaamano/frr-k8s/archive/refs/heads/ovnk-bgp-v0.0.21.tar.gz | tar xzvf - frr-k8s-ovnk-bgp-v0.0.21/patches --strip-components 1
-
-    # Change into the cloned repo directory before applying patches
     pushd frr-k8s
-    # The OVN-K demo patch was authored before upstream bumped the demo
-    # image. Normalize that context before applying the patch; the image is
-    # bumped to FRR_EXTERNAL_DEMO_IMAGE below.
-    sed -i 's|quay.io/frrouting/frr:10.4.3|quay.io/frrouting/frr:9.1.0|g' hack/demo/demo.sh
-    git apply ../patches/*
+    if ! git apply "${FRR_K8S_OVNK_BGP_PATCH}"; then
+      echo "Failed to apply ${FRR_K8S_OVNK_BGP_PATCH} to frr-k8s ${FRR_K8S_GIT_REF}; refresh the patch." >&2
+      exit 1
+    fi
 
-    # The OVN-K demo patch changes the external demo router image to 10.4.1.
-    # Replace that patched image with the FRR version configured by this script.
+    # The local OVN-K demo patch is refreshed against FRR_K8S_GIT_REF and keeps
+    # the upstream demo image unchanged. Replace that exact pinned image with
+    # the FRR version configured by this script.
     replace_in_file_or_exit \
       hack/demo/demo.sh \
-      "${FRR_K8S_PATCHED_DEMO_FRR_IMAGE}" \
-      "${FRR_EXTERNAL_DEMO_IMAGE}"
+      "${FRR_K8S_UPSTREAM_FRR_IMAGE}" \
+      "${FRR_DEPLOYED_IMAGE}"
 
     popd
 
@@ -1594,13 +1683,11 @@ deploy_frr_external_container() {
   # apply the demo which will deploy an external FRR container that the cluster
   # can peer with acting as BGP (reflector) external gateway
   pushd "${FRR_TMP_DIR}"/frr-k8s/hack/demo || exit 1
-  # modify config template to configure neighbors as route reflector clients
-  # First check if IPv4 network already exists
+  # Add the configured BGP server network prefixes to the demo FRR config.
+  # The carried FRR-k8s patch already renders neighbors as route reflector
+  # clients.
   grep -q 'network '"${BGP_SERVER_NET_SUBNET_IPV4}" frr/frr.conf.tmpl || \
     sed -i '/address-family ipv4 unicast/a \ \ network '"${BGP_SERVER_NET_SUBNET_IPV4}"'' frr/frr.conf.tmpl
-
-  # Add route reflector client config
-  sed -i '/remote-as 64512/a \ neighbor {{ . }} route-reflector-client' frr/frr.conf.tmpl
 
   if [ "$PLATFORM_IPV6_SUPPORT" == true ]; then
     # Check if IPv6 address-family section exists
@@ -1614,14 +1701,12 @@ deploy_frr_external_container() {
       # Add network to existing IPv6 section
       sed -i '/address-family ipv6 unicast/a \ \ network '"${BGP_SERVER_NET_SUBNET_IPV6}"'' frr/frr.conf.tmpl
     fi
-
-    # Add route-reflector-client for IPv6 neighbors
-    sed -i '/neighbor fc00.*remote-as 64512/a \ neighbor {{ . }} route-reflector-client' frr/frr.conf.tmpl
   fi
   if [ "${OCI_BIN}" == "podman" ]; then
     # frr-k8s' demo script prefers docker when both docker and podman are
     # installed. Force its podman path, and avoid its host-network fallback
-    # because podman cannot later attach a host-network container to bgpnet.
+    # because podman cannot later attach a host-network container to the BGP
+    # server network.
     replace_in_file_or_exit \
       ./demo.sh \
       'CLI=docker' \
@@ -1636,20 +1721,22 @@ if [ "$CLI" = "podman" ]; then\
 fi\
 ' ./demo.sh
   fi
-  ./demo.sh
+  # The vendored demo patch reads the external FRR container name from
+  # FRR_CONTAINER_NAME.
+  FRR_CONTAINER_NAME="${FRR_CONTAINER_NAME}" ./demo.sh
   popd || exit 1
   if frr_k8s_remote_enabled && [ -n "${DPU_SIM_GATEWAY_NETWORK:-}" ]; then
     configure_dpu_sim_frr_gateway_peers
   fi
   if  [ "$PLATFORM_IPV6_SUPPORT" == true ]; then
     # Enable IPv6 forwarding in FRR
-    $OCI_BIN exec frr sysctl -w net.ipv6.conf.all.forwarding=1
+    $OCI_BIN exec "${FRR_CONTAINER_NAME}" sysctl -w net.ipv6.conf.all.forwarding=1
     # Enable keep_addr_on_down to preserve IPv6 addresses during VRF enslavement.
     # Without this, IPv6 global addresses are removed when interfaces are moved to a VRF,
     # causing FRR/zebra to fail creating FIB nexthop groups ("no fib nhg" bug).
     # See: https://docs.kernel.org/networking/vrf.html (section 4: Enslave L3 interfaces)
     #      https://github.com/FRRouting/frr/issues/1666
-    $OCI_BIN exec frr sysctl -w net.ipv6.conf.all.keep_addr_on_down=1
+    $OCI_BIN exec "${FRR_CONTAINER_NAME}" sysctl -w net.ipv6.conf.all.keep_addr_on_down=1
   fi
 
   if [ "$ENABLE_EVPN" == true ]; then
@@ -1660,7 +1747,7 @@ fi\
     # at install time so individual tests don't need to manage it.
     # Wait for FRR daemons to be ready ("Not all daemons are up, cannot write config").
     local attempts=0 daemon_status
-    while ! daemon_status=$($OCI_BIN exec frr vtysh -c "show daemons" 2>&1); do
+    while ! daemon_status=$($OCI_BIN exec "${FRR_CONTAINER_NAME}" vtysh -c "show daemons" 2>&1); do
       if (( ++attempts > 30 )); then
         echo "error: FRR daemons did not become ready after 30 attempts"
         echo "last daemon status: $daemon_status"
@@ -1669,14 +1756,14 @@ fi\
       sleep 1
     done
     local bgp_neighbors vtysh_cmds
-    bgp_neighbors=$($OCI_BIN exec frr vtysh -c "show running-config" | grep "^ neighbor.*remote-as" | awk '{print $2}')
+    bgp_neighbors=$($OCI_BIN exec "${FRR_CONTAINER_NAME}" vtysh -c "show running-config" | grep "^ neighbor.*remote-as" | awk '{print $2}')
     vtysh_cmds=(-c "configure terminal" -c "router bgp 64512" -c "address-family l2vpn evpn")
     for neighbor in $bgp_neighbors; do
       vtysh_cmds+=(-c "neighbor $neighbor activate")
       vtysh_cmds+=(-c "neighbor $neighbor route-reflector-client")
     done
     vtysh_cmds+=(-c "advertise-all-vni" -c "exit-address-family" -c "end" -c "write memory")
-    $OCI_BIN exec frr vtysh "${vtysh_cmds[@]}"
+    $OCI_BIN exec "${FRR_CONTAINER_NAME}" vtysh "${vtysh_cmds[@]}"
     echo "Global EVPN BGP config complete on external FRR"
   fi
 }
@@ -1704,42 +1791,42 @@ deploy_bgp_external_server() {
     ip_family="ipv4"
     ipv6_network=""
   fi
-  $OCI_BIN rm -f bgpserver
-  $OCI_BIN network rm -f bgpnet
-  $OCI_BIN network create --subnet="${BGP_SERVER_NET_SUBNET_IPV4}" ${ipv6_network} --driver bridge bgpnet
-  $OCI_BIN network connect bgpnet frr
-  $OCI_BIN run  --cap-add NET_ADMIN --user 0  -d --network bgpnet  --rm  --name bgpserver -p "${BGP_SERVER_HOST_PORT}:8080"  registry.k8s.io/e2e-test-images/agnhost:2.45 netexec
+  $OCI_BIN rm -f "${BGP_SERVER_NAME}"
+  $OCI_BIN network rm -f "${BGP_NET_NAME}"
+  $OCI_BIN network create --subnet="${BGP_SERVER_NET_SUBNET_IPV4}" ${ipv6_network} --driver bridge "${BGP_NET_NAME}"
+  $OCI_BIN network connect "${BGP_NET_NAME}" "${FRR_CONTAINER_NAME}"
+  $OCI_BIN run  --cap-add NET_ADMIN --user 0  -d --network "${BGP_NET_NAME}"  --rm  --name "${BGP_SERVER_NAME}" -p "${BGP_SERVER_HOST_PORT}:8080"  registry.k8s.io/e2e-test-images/agnhost:2.45 netexec
   # let's make the bgp external server have its default route towards FRR router so that we don't need to add routes during tests back to the pods in the
   # cluster for return traffic
   local bgp_network_frr_v4 bgp_network_frr_v6 kind_network_frr_v4 kind_network_frr_v6
-  bgp_network_frr_v4=$($OCI_BIN inspect -f '{{.NetworkSettings.Networks.bgpnet.IPAddress}}' frr)
+  bgp_network_frr_v4=$($OCI_BIN inspect -f "{{(index .NetworkSettings.Networks \"${BGP_NET_NAME}\").IPAddress}}" "${FRR_CONTAINER_NAME}")
   echo "FRR bgp network IPv4: ${bgp_network_frr_v4}"
-  $OCI_BIN exec bgpserver ip route replace default via "$bgp_network_frr_v4"
+  $OCI_BIN exec "${BGP_SERVER_NAME}" ip route replace default via "$bgp_network_frr_v4"
   if  [ "$PLATFORM_IPV6_SUPPORT" == true ] ; then
-    bgp_network_frr_v6=$($OCI_BIN inspect -f '{{.NetworkSettings.Networks.bgpnet.GlobalIPv6Address}}' frr)
+    bgp_network_frr_v6=$($OCI_BIN inspect -f "{{(index .NetworkSettings.Networks \"${BGP_NET_NAME}\").GlobalIPv6Address}}" "${FRR_CONTAINER_NAME}")
     echo "FRR bgp network IPv6: ${bgp_network_frr_v6}"
-    $OCI_BIN exec bgpserver ip -6 route replace default via "$bgp_network_frr_v6"
+    $OCI_BIN exec "${BGP_SERVER_NAME}" ip -6 route replace default via "$bgp_network_frr_v6"
   fi
   if [ "$ADVERTISED_UDN_ISOLATION_MODE" == "loose" ]; then
-    kind_network_frr_v4=$($OCI_BIN inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' frr)
+    kind_network_frr_v4=$($OCI_BIN inspect -f '{{with index .NetworkSettings.Networks "kind"}}{{.IPAddress}}{{end}}' "${FRR_CONTAINER_NAME}")
     echo "FRR kind network IPv4: ${kind_network_frr_v4}"
     # If UDN isolation is in loose disabled, we need to set the default gateway for the nodes in the cluster
     # to the FRR router so that cross-UDN traffic can be routed back to the pods in the cluster in the loose mode.
     echo "Setting default gateway for nodes in the cluster to FRR router IPv4: ${kind_network_frr_v4}"
     set_nodes_default_gw "$kind_network_frr_v4"
     if  [ "$PLATFORM_IPV6_SUPPORT" == true ] ; then
-      kind_network_frr_v6=$($OCI_BIN inspect -f '{{.NetworkSettings.Networks.kind.GlobalIPv6Address}}' frr)
+      kind_network_frr_v6=$($OCI_BIN inspect -f '{{with index .NetworkSettings.Networks "kind"}}{{.GlobalIPv6Address}}{{end}}' "${FRR_CONTAINER_NAME}")
       echo "FRR kind network IPv6: ${kind_network_frr_v6}"
       set_nodes_default_gw "$kind_network_frr_v6"
     fi
   else
-    # disable the default route to make sure the container only routes accross
+    # disable the default route to make sure the container only routes across
     # directly connected or learnt networks (doing this at the very end since
     # docker changes the routing table when a new network is connected)
-    $OCI_BIN exec frr ip route delete default
-    $OCI_BIN exec frr ip route
-    $OCI_BIN exec frr ip -6 route delete default
-    $OCI_BIN exec frr ip -6 route
+    $OCI_BIN exec "${FRR_CONTAINER_NAME}" ip route delete default
+    $OCI_BIN exec "${FRR_CONTAINER_NAME}" ip route
+    $OCI_BIN exec "${FRR_CONTAINER_NAME}" ip -6 route delete default
+    $OCI_BIN exec "${FRR_CONTAINER_NAME}" ip -6 route
   fi
 }
 
@@ -1760,14 +1847,14 @@ set_nodes_default_gw() {
 }
 
 destroy_bgp() {
-  if $OCI_BIN ps --format '{{.Names}}' | grep -Eq '^bgpserver$'; then
-      $OCI_BIN stop bgpserver
+  if $OCI_BIN ps --format '{{.Names}}' | grep -Fxq -- "${BGP_SERVER_NAME}"; then
+      $OCI_BIN stop "${BGP_SERVER_NAME}"
   fi
-  if $OCI_BIN ps --format '{{.Names}}' | grep -Eq '^frr$'; then
-      $OCI_BIN stop frr
+  if $OCI_BIN ps --format '{{.Names}}' | grep -Fxq -- "${FRR_CONTAINER_NAME}"; then
+      $OCI_BIN stop "${FRR_CONTAINER_NAME}"
   fi
-  if $OCI_BIN network ls --format '{{.Name}}' | grep -q '^bgpnet$'; then
-      $OCI_BIN network rm bgpnet
+  if $OCI_BIN network ls --format '{{.Name}}' | grep -Fxq -- "${BGP_NET_NAME}"; then
+      $OCI_BIN network rm "${BGP_NET_NAME}"
   fi
 }
 
@@ -1798,14 +1885,13 @@ install_frr_k8s() {
 
   # This BGP e2e setup uses two FRR containers:
   # 1. The external FRR test router from hack/demo/demo.sh. clone_frr()
-  #    patches that image to FRR_EXTERNAL_DEMO_IMAGE.
+  #    patches that image to FRR_DEPLOYED_IMAGE.
   # 2. The in-cluster frr-k8s daemonset from config/all-in-one/frr-k8s.yaml.
   #    Patch that manifest here because clone_frr() does not update it.
   #
   # In regular PR e2e jobs where nobody sets a custom FRR_K8S_FRR_IMAGE
-  # environment variable, FRR_EXTERNAL_DEMO_IMAGE and FRR_K8S_FRR_IMAGE both
-  # resolve to FRR_DEPLOYED_IMAGE, so both containers use the same FRR build.
-  # FRR_K8S_FRR_IMAGE remains overrideable for tests that intentionally need a
+  # environment variable, both containers use FRR_DEPLOYED_IMAGE.
+  # FRR_K8S_FRR_IMAGE remains overridable for tests that intentionally need a
   # different in-cluster daemonset image.
   #
   # Match the manifest's current upstream image exactly. If the pinned frr-k8s
@@ -1813,7 +1899,7 @@ install_frr_k8s() {
   # override must be reviewed before it changes what CI deploys.
   replace_in_file_or_exit \
     "${FRR_TMP_DIR}"/frr-k8s/config/all-in-one/frr-k8s.yaml \
-    "${FRR_K8S_ALL_IN_ONE_FRR_IMAGE}" \
+    "${FRR_K8S_UPSTREAM_FRR_IMAGE}" \
     "${FRR_K8S_FRR_IMAGE}"
 
   if [ "${bgp_port}" -ne 0 ]; then
@@ -1857,7 +1943,7 @@ wait_for_frr_k8s() {
 }
 
 apply_frr_k8s_receive_config() {
-  # apply a BGP peer configration with the external gateway that does not
+  # apply a BGP peer configuration with the external gateway that does not
   # exchange routes
   pushd "${FRR_TMP_DIR}"/frr-k8s/hack/demo/configs || exit 1
   sed 's/mode: all/mode: filtered/g' receive_all.yaml > receive_filtered.yaml
@@ -1879,7 +1965,7 @@ apply_frr_k8s_receive_config() {
   
   # frr-k8s webhook is declaring readiness before its endpoint is serving.
   # Let's do our own probing. Also will print logs in case of failure so we get
-  # insights on why this is hapenning. In remote mode the host API does not use
+  # insights on why this is happening. In remote mode the host API does not use
   # the DPU-cluster webhook service, so skip this probe.
   local r
   r=0
@@ -2228,11 +2314,9 @@ create_kind_cluster() {
   KIND_CONFIG_LCL=${DIR}/kind-${KIND_CLUSTER_NAME}.yaml
 
   ovn_ip_family=${IP_FAMILY} \
-  ovn_ha=${OVN_HA} \
   net_cidr="${KIND_CIDR}" \
   svc_cidr=${SVC_CIDR} \
   dns_domain=${KIND_DNS_DOMAIN} \
-  ovn_num_master=${KIND_NUM_MASTER} \
   ovn_num_worker=${KIND_NUM_WORKER} \
   kind_num_infra=${KIND_NUM_INFRA} \
   cluster_log_level=${KIND_CLUSTER_LOGLEVEL:-4} \

@@ -6,6 +6,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math/rand"
@@ -34,11 +35,13 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/kubernetes/test/e2e/framework"
@@ -353,27 +356,36 @@ func pokeEndpointViaPod(f *framework.Framework, namespace, podName, targetHost s
 	return stdOut
 }
 
-// pokeEndpointViaNode leverages a k8 node running the netexec command to send a "request" to a target running
-// netexec on the given target host / protocol / port.
-// Returns the response based on the provided "request".
-func pokeEndpointViaNode(nodeName, protocol, targetHost string, localPort, targetPort uint16, request string) string {
+func tryPokeEndpointViaNode(nodeName, protocol, targetHost string, localPort, targetPort uint16, request string) (string, error) {
 	ipPort := net.JoinHostPort("localhost", fmt.Sprintf("%d", localPort))
 	// we leverage the dial command from netexec, that is already supporting multiple protocols
-	curlCommand := []string{"curl", "-g", "-q", "-s", fmt.Sprintf("http://%s/dial?request=%s&protocol=%s&host=%s&port=%d&tries=1",
-		ipPort,
-		request,
-		protocol,
-		targetHost,
-		targetPort)}
+	// bound the connect and total time so a stalled probe (e.g. NodePort not yet
+	// programmed) can't block callers past their own poll deadline
+	curlCommand := []string{"curl", "-g", "-q", "-s", "--connect-timeout", "5", "--max-time", "10",
+		fmt.Sprintf("http://%s/dial?request=%s&protocol=%s&host=%s&port=%d&tries=1",
+			ipPort,
+			request,
+			protocol,
+			targetHost,
+			targetPort)}
 	res, err := infraprovider.Get().ExecK8NodeCommand(nodeName, curlCommand)
-	framework.ExpectNoError(err, "failed to run command within pod")
+	if err != nil {
+		return "", err
+	}
 	response, err := parseNetexecResponse(res)
 	if err != nil {
 		framework.Logf("FAILED Command was %s", curlCommand)
 		framework.Logf("FAILED Response was %v", res)
-		return ""
 	}
-	framework.ExpectNoError(err)
+	return response, err
+}
+
+// pokeEndpointViaNode leverages a k8 node running the netexec command to send a "request" to a target running
+// netexec on the given target host / protocol / port.
+// Returns the response based on the provided "request".
+func pokeEndpointViaNode(nodeName, protocol, targetHost string, localPort, targetPort uint16, request string) string {
+	response, err := tryPokeEndpointViaNode(nodeName, protocol, targetHost, localPort, targetPort, request)
+	framework.ExpectNoError(err, "failed to run command on node %q", nodeName)
 	return response
 }
 
@@ -826,7 +838,7 @@ func ExecCommandInContainerWithFullOutput(f *framework.Framework, namespace, pod
 		CaptureStderr:      true,
 		PreserveWhitespace: false,
 	}
-	return e2epod.ExecWithOptions(f, options)
+	return e2epod.Exec(f.TContext(context.TODO()), options)
 }
 
 func assertACLLogs(targetNodeName string, policyNameRegex string, expectedACLVerdict string, expectedACLSeverity string) (bool, error) {
@@ -871,27 +883,39 @@ func getExternalContainerInterfaceIPsOnNetwork(containerName, networkName string
 // getExternalContainerInterfaceIPs returns IPv4 and IPv6 addresses configured
 // on the given interface inside the given external container. This is useful
 // for manually-configured interfaces like VLAN interfaces.
+// ipAddrInfo and ipAddrJSON replicate the relevant fields of the JSON output
+// of "ip -j addr show": one ipAddrJSON per link, one ipAddrInfo per address.
+type ipAddrInfo struct {
+	Family    string `json:"family"`
+	Local     string `json:"local"`
+	PrefixLen int    `json:"prefixlen"`
+	Scope     string `json:"scope"`
+}
+
+type ipAddrJSON struct {
+	AddrInfo []ipAddrInfo `json:"addr_info"`
+}
+
+// parseIPAddrJSON decodes the output of "ip -j addr show".
+func parseIPAddrJSON(out string) ([]ipAddrJSON, error) {
+	var parsed []ipAddrJSON
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		return nil, fmt.Errorf("failed to parse ip -j addr output: %w", err)
+	}
+	return parsed, nil
+}
+
 func getExternalContainerInterfaceIPs(containerName, ifaceName string) ([]string, []string, error) {
 	container := infraapi.ExternalContainer{Name: containerName}
-
-	// Replicates the relevant fields from the json output by "ip -j addr show"
-	type addrInfo struct {
-		Family string `json:"family"`
-		Local  string `json:"local"`
-		Scope  string `json:"scope"`
-	}
-	type ipAddrJSON struct {
-		AddrInfo []addrInfo `json:"addr_info"`
-	}
 
 	out, err := infraprovider.Get().ExecExternalContainerCommand(
 		container, []string{"ip", "-j", "addr", "show", "dev", ifaceName})
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to exec on container %q: %w", containerName, err)
 	}
-	var parsed []ipAddrJSON
-	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
-		return nil, nil, fmt.Errorf("failed to parse ip -j output: %w", err)
+	parsed, err := parseIPAddrJSON(out)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	var v4, v6 []string
@@ -982,6 +1006,40 @@ func isDualStackCluster(nodes *v1.NodeList) bool {
 }
 
 // used to inject OVN specific test actions
+// networkStatusVRFName returns the VRF device name published in the given
+// network's (UDN or CUDN) status.vrfName field, empty when unset.
+func networkStatusVRFName(network *unstructured.Unstructured) (string, error) {
+	vrfName, _, err := unstructured.NestedString(network.Object, "status", "vrfName")
+	return vrfName, err
+}
+
+// waitForNetworkVRFName waits until the network CR reachable through the
+// given client publishes a non-empty status.vrfName and returns it.
+func waitForNetworkVRFName(client dynamic.ResourceInterface, networkName string, timeout, poll time.Duration) string {
+	ginkgo.GinkgoHelper()
+
+	var vrfName string
+	gomega.Eventually(func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		network, err := client.Get(ctx, networkName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		name, err := networkStatusVRFName(network)
+		if err != nil {
+			return err
+		}
+		if name == "" {
+			return fmt.Errorf("network %s has no VRF name in status", networkName)
+		}
+		vrfName = name
+		return nil
+	}).WithTimeout(timeout).WithPolling(poll).Should(gomega.Succeed(),
+		"expected network %s to publish its VRF name in status", networkName)
+	return vrfName
+}
+
 func wrappedTestFramework(basename string) *framework.Framework {
 	f := newPrivelegedTestFramework(basename)
 	ginkgo.JustAfterEach(func() {
@@ -1029,9 +1087,12 @@ func wrappedTestFramework(basename string) *framework.Framework {
 		nodes, err := f.ClientSet.CoreV1().Nodes().List(context.TODO(), metav1.ListOptions{})
 		framework.ExpectNoError(err)
 		for _, node := range nodes.Items {
-			// ensure e2e-dbs directory with test case exists
 			_, err = infraprovider.Get().ExecK8NodeCommand(node.Name, []string{"mkdir", "-p", logDir})
-			framework.ExpectNoError(err)
+			if errors.Is(err, infraapi.NotFound) {
+				framework.Logf("Skipping database collection for node %s: no backing container", node.Name)
+				continue
+			}
+			framework.ExpectNoError(err, "create database dump directory on node %s", node.Name)
 
 			// Loop through potential OVSDB db locations
 			for _, ovsdbLocation := range ovsdbLocations {
@@ -1308,6 +1369,15 @@ func isICMPNetworkPolicyBypassEnabled() bool {
 	ovnKubeNamespace := deploymentconfig.Get().OVNKubernetesNamespace()
 	val := getTemplateContainerEnv(ovnKubeNamespace, "daemonset/ovnkube-node", getNodeContainerName(), "OVN_ALLOW_ICMP_NETPOL")
 	return val == "true"
+}
+
+// isUnprivilegedMode reports whether ovnkube-node runs without privileged: true.
+// Kubelet probes to primary UDN pods are not supported in that mode, see
+// UDNKubeletProbesNotSupported.
+func isUnprivilegedMode() bool {
+	ovnKubeNamespace := deploymentconfig.Get().OVNKubernetesNamespace()
+	val := getTemplateContainerEnv(ovnKubeNamespace, "daemonset/ovnkube-node", getNodeContainerName(), "OVN_UNPRIVILEGED_MODE")
+	return val == "yes"
 }
 
 func isLocalGWModeEnabled() bool {
@@ -1602,8 +1672,8 @@ func waitForPodNotFoundInNamespace(ctx context.Context, c kubernetes.Interface, 
 	return nil
 }
 
-func isDefaultNetworkAdvertised() bool {
-	podNetworkValue, err := e2ekubectl.RunKubectl("default", "get", "ra", "default", "--template={{index .spec.advertisements 0}}")
+func isDefaultNetworkAdvertised(routeAdvertisementName string) bool {
+	podNetworkValue, err := e2ekubectl.RunKubectl("default", "get", "ra", routeAdvertisementName, "--template={{index .spec.advertisements 0}}")
 	if err != nil {
 		return false
 	}
@@ -1617,7 +1687,7 @@ func getAgnHostHTTPPortBindFullCMD(port uint16) []string {
 
 // getAgnHostHTTPPortBindCMDArgs returns the aruments for /agnhost binary
 func getAgnHostHTTPPortBindCMDArgs(port uint16) []string {
-	return []string{"netexec", fmt.Sprintf("--http-port=%d", port)}
+	return []string{"netexec", fmt.Sprintf("--http-port=%d", port), "--udp-port=-1"}
 }
 
 // executeFileTemplate executes `name` template from the provided `templates`
@@ -1895,12 +1965,13 @@ func firstSubnetOf(subnet string, subnetSize int) string {
 	return fmt.Sprintf("%s/%d", ipNet.IP, subnetSize)
 }
 
-// monitorTcpdumpOnNode creates a privileged host-network pod on the given node that runs
-// tcpdump on the specified interface with the provided filter. It blocks until ctx is
-// cancelled, then fetches the pod logs and deletes the monitor pod. Returns all captured
-// tcpdump output.
-func monitorTcpdumpOnNode(ctx context.Context, f *framework.Framework,
-	name, nodeName, nodeIface, options, filter string) (string, error) {
+// startTcpdumpMonitorPodOnNode creates a privileged host-network pod on the given node that
+// runs tcpdump on the specified interface with the provided filter, and waits up to
+// startupTimeout for the pod to be Running. Returning means the capture is active, so callers
+// can start generating traffic. It fails the spec if the pod cannot be created or does not
+// become Running within startupTimeout.
+func startTcpdumpMonitorPodOnNode(f *framework.Framework, startupTimeout time.Duration,
+	name, nodeName, nodeIface, options, filter string) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
@@ -1929,15 +2000,12 @@ func monitorTcpdumpOnNode(ctx context.Context, f *framework.Framework,
 		},
 	}
 
-	createdPod, err := f.ClientSet.CoreV1().Pods(f.Namespace.Name).Create(ctx, pod, metav1.CreateOptions{})
-	framework.ExpectNoError(err, "Failed to create traffic monitor pod")
-	err = e2epod.WaitForPodRunningInNamespace(ctx, f.ClientSet, createdPod)
-	framework.ExpectNoError(err, "Monitor pod failed to start")
+	// Bound pod creation and the readiness wait by a single startupTimeout budget.
+	startupCtx, cancel := context.WithTimeout(context.Background(), startupTimeout)
+	defer cancel()
 
-	<-ctx.Done()
-	logs, err := e2ekubectl.RunKubectl(f.Namespace.Name, "logs", name)
-	if err != nil {
-		return "", err
-	}
-	return logs, nil
+	_, err := f.ClientSet.CoreV1().Pods(f.Namespace.Name).Create(startupCtx, pod, metav1.CreateOptions{})
+	framework.ExpectNoError(err, "Failed to create traffic monitor pod")
+	err = e2epod.WaitTimeoutForPodRunningInNamespace(startupCtx, f.ClientSet, name, f.Namespace.Name, startupTimeout)
+	framework.ExpectNoError(err, fmt.Sprintf("traffic monitor pod %s did not become Running within %v", name, startupTimeout))
 }

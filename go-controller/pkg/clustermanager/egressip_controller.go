@@ -23,11 +23,13 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	utilnet "k8s.io/utils/net"
+	"k8s.io/utils/ptr"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/id"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
@@ -45,6 +47,30 @@ import (
 const (
 	egressIPReachabilityCheckInterval = 5 * time.Second
 )
+
+// DefaultEgressNodeSelector is the legacy node pool: nodes labeled
+// k8s.ovn.org/egress-assignable. It mirrors the CRD schema default for
+// egressNodeSelector. Used when Spec.EgressNodeSelector is nil so clusters
+// without CRD defaulting (feature-gate / API skew) keep legacy behavior.
+// An explicit empty selector ({}) is not nil and still means Everything via
+// LabelSelectorAsSelector.
+var DefaultEgressNodeSelector = &metav1.LabelSelector{
+	MatchExpressions: []metav1.LabelSelectorRequirement{
+		{
+			Key:      "k8s.ovn.org/egress-assignable",
+			Operator: metav1.LabelSelectorOpExists,
+		},
+	},
+}
+
+// egressNodeSelectorFromSpec compiles an EgressIP's egressNodeSelector.
+// A nil selector is treated as DefaultEgressNodeSelector.
+func egressNodeSelectorFromSpec(ls *metav1.LabelSelector) (labels.Selector, error) {
+	if ls == nil {
+		ls = DefaultEgressNodeSelector
+	}
+	return metav1.LabelSelectorAsSelector(ls)
+}
 
 type egressIPHealthcheckClientAllocator struct{}
 
@@ -102,16 +128,43 @@ func (e *egressIPDial) dial(ip net.IP, timeout time.Duration) bool {
 
 var hccAllocator healthcheckClientAllocator = &egressIPHealthcheckClientAllocator{}
 
+// MultiSelector is a set of compiled label selectors with OR-match semantics.
+type MultiSelector []labels.Selector
+
+// Matches reports whether the given labels match any selector in the set.
+func (ms MultiSelector) Matches(l labels.Set) bool {
+	for _, sel := range ms {
+		if sel.Matches(l) {
+			return true
+		}
+	}
+	return false
+}
+
 // egressNode is a cache helper used for egress IP assignment, representing an egress node
 type egressNode struct {
-	egressIPConfig     *util.ParsedNodeEgressIPConfiguration
-	mgmtIPs            []net.IP
-	allocations        map[string]string
-	healthClient       healthcheck.EgressIPHealthClient
-	isReady            bool
-	isReachable        bool
-	isEgressAssignable bool
-	name               string
+	egressIPConfig *util.ParsedNodeEgressIPConfiguration
+	mgmtIPs        []net.IP
+	allocations    map[string]string
+	healthClient   healthcheck.EgressIPHealthClient
+	isReady        bool
+	// isReachable is a three-state probe result:
+	//   nil   = unknown (not yet probed, or no longer a healthcheck candidate)
+	//   true  = last probe succeeded
+	//   false = last probe failed
+	isReachable *bool
+	// isHostCIDRsReady is true when the node's host-cidrs annotation is present,
+	// parseable, and contains at least one address.
+	isHostCIDRsReady bool
+	name             string
+	labels           labels.Set
+}
+
+// knownReachable reports whether the node has a confirmed successful probe.
+// nil (unknown) and false (failed) are both treated as not reachable for
+// assignment purposes.
+func (e *egressNode) knownReachable() bool {
+	return ptr.Deref(e.isReachable, false)
 }
 
 func (e *egressNode) getAllocationCountForEgressIP(name string) (count int) {
@@ -182,7 +235,7 @@ func ipStringToCloudPrivateIPConfigName(ipString string) (name string) {
 	return
 }
 
-func (eIPC *egressIPClusterController) executeCloudPrivateIPConfigOps(egressIPName string, ops map[string]*cloudPrivateIPConfigOp) error {
+func (eIPC *egressIPClusterController) executeCloudPrivateIPConfigOps(ctx context.Context, egressIPName string, ops map[string]*cloudPrivateIPConfigOp) error {
 	for egressIP, op := range ops {
 		cloudPrivateIPConfigName := ipStringToCloudPrivateIPConfigName(egressIP)
 		cloudPrivateIPConfig, err := eIPC.watchFactory.GetCloudPrivateIPConfig(cloudPrivateIPConfigName)
@@ -196,8 +249,9 @@ func (eIPC *egressIPClusterController) executeCloudPrivateIPConfigOps(egressIPNa
 			if !cloudPrivateIPConfig.GetDeletionTimestamp().IsZero() {
 				return fmt.Errorf("cloud update request failed, CloudPrivateIPConfig: %s is being deleted", cloudPrivateIPConfigName)
 			}
+			cloudPrivateIPConfig = cloudPrivateIPConfig.DeepCopy()
 			cloudPrivateIPConfig.Spec.Node = op.toAdd
-			if _, err := eIPC.kube.UpdateCloudPrivateIPConfig(cloudPrivateIPConfig); err != nil {
+			if _, err := eIPC.kube.UpdateCloudPrivateIPConfig(ctx, cloudPrivateIPConfig); err != nil {
 				eIPRef := corev1.ObjectReference{
 					Kind: "EgressIP",
 					Name: egressIPName,
@@ -233,7 +287,7 @@ func (eIPC *egressIPClusterController) executeCloudPrivateIPConfigOps(egressIPNa
 						eIPC.recorder.Eventf(&eIPRef, corev1.EventTypeWarning, "CloudAssignmentRetry",
 							"egress IP: %s previously failed on deleted node %s (reason: %s), will retry assignment",
 							egressIP, cloudPrivateIPConfig.Status.Node, assignedCondition.Message)
-						if err := eIPC.kube.DeleteCloudPrivateIPConfig(cloudPrivateIPConfigName); err != nil {
+						if err := eIPC.kube.DeleteCloudPrivateIPConfig(ctx, cloudPrivateIPConfigName); err != nil {
 							return fmt.Errorf("failed to delete failed CloudPrivateIPConfig: %s, err: %v", cloudPrivateIPConfigName, err)
 						}
 
@@ -251,7 +305,7 @@ func (eIPC *egressIPClusterController) executeCloudPrivateIPConfigOps(egressIPNa
 							cloudPrivateIPConfigName, cloudPrivateIPConfig.Spec.Node, assignedCondition.Message, op.toAdd)
 						cpicToUpdate := cloudPrivateIPConfig.DeepCopy()
 						cpicToUpdate.Spec.Node = op.toAdd
-						if _, err := eIPC.kube.UpdateCloudPrivateIPConfig(cpicToUpdate); err != nil {
+						if _, err := eIPC.kube.UpdateCloudPrivateIPConfig(ctx, cpicToUpdate); err != nil {
 							return fmt.Errorf("failed to update failed CloudPrivateIPConfig %s to node %s: %w", cloudPrivateIPConfigName, op.toAdd, err)
 						}
 						continue
@@ -276,7 +330,7 @@ func (eIPC *egressIPClusterController) executeCloudPrivateIPConfigOps(egressIPNa
 					Node: op.toAdd,
 				},
 			}
-			if _, err := eIPC.kube.CreateCloudPrivateIPConfig(&cloudPrivateIPConfig); err != nil {
+			if _, err := eIPC.kube.CreateCloudPrivateIPConfig(ctx, &cloudPrivateIPConfig); err != nil {
 				eIPRef := corev1.ObjectReference{
 					Kind: "EgressIP",
 					Name: egressIPName,
@@ -297,7 +351,7 @@ func (eIPC *egressIPClusterController) executeCloudPrivateIPConfigOps(egressIPNa
 					return fmt.Errorf("cloud deletion request failed for CloudPrivateIPConfig: %s, could not get item, err: %v", cloudPrivateIPConfigName, err)
 				}
 			}
-			if err := eIPC.kube.DeleteCloudPrivateIPConfig(cloudPrivateIPConfigName); err != nil {
+			if err := eIPC.kube.DeleteCloudPrivateIPConfig(ctx, cloudPrivateIPConfigName); err != nil {
 				eIPRef := corev1.ObjectReference{
 					Kind: "EgressIP",
 					Name: egressIPName,
@@ -316,7 +370,7 @@ func (eIPC *egressIPClusterController) executeCloudPrivateIPConfigOps(egressIPNa
 // about an update on the CloudPrivateIPConfig object represented by that egress
 // IP, cloudPrivateIPConfigOp is a helper used to determine that sort of
 // operations from toAssign/toRemove
-func (eIPC *egressIPClusterController) executeCloudPrivateIPConfigChange(egressIPName string, toAssign, toRemove []egressipv1.EgressIPStatusItem) error {
+func (eIPC *egressIPClusterController) executeCloudPrivateIPConfigChange(ctx context.Context, egressIPName string, toAssign, toRemove []egressipv1.EgressIPStatusItem) error {
 	eIPC.pendingCloudPrivateIPConfigsMutex.Lock()
 	defer eIPC.pendingCloudPrivateIPConfigsMutex.Unlock()
 	ops := make(map[string]*cloudPrivateIPConfigOp, len(toAssign)+len(toRemove))
@@ -367,7 +421,7 @@ func (eIPC *egressIPClusterController) executeCloudPrivateIPConfigChange(egressI
 			}
 		}
 	}
-	return eIPC.executeCloudPrivateIPConfigOps(egressIPName, ops)
+	return eIPC.executeCloudPrivateIPConfigOps(ctx, egressIPName, ops)
 }
 
 type egressIPClusterController struct {
@@ -412,6 +466,11 @@ type egressIPClusterController struct {
 	retryEgressIPs *objretry.RetryFramework
 	// retry framework for Cloud private IP config
 	retryCloudPrivateIPConfig *objretry.RetryFramework
+	// egressIPNodeSelectors caches each EgressIP's compiled egressNodeSelector.
+	// Updated by reconcileEgressIP; read by node event handlers and the
+	// reachability loop via getEgressIPNodeSelectors().
+	egressIPNodeSelectorsMu sync.RWMutex
+	egressIPNodeSelectors   map[string]labels.Selector
 	// egressNodes events factory handler
 	egressNodeHandler *factory.Handler
 	// egressIP events factory handler
@@ -442,6 +501,7 @@ func newEgressIPController(ovnClient *util.OVNClusterManagerClientset, wf *facto
 		egressIPTotalTimeout:              config.OVNKubernetesFeature.EgressIPReachabiltyTotalTimeout,
 		reachabilityCheckInterval:         egressIPReachabilityCheckInterval,
 		egressIPNodeHealthCheckPort:       config.OVNKubernetesFeature.EgressIPNodeHealthCheckPort,
+		egressIPNodeSelectors:             make(map[string]labels.Selector),
 		stopChan:                          make(chan struct{}),
 	}
 	eIPC.initRetryFramework()
@@ -533,13 +593,15 @@ type egressIPNodeStatus struct {
 	Name string
 }
 
-// getSortedEgressData returns a sorted slice of all egressNodes based on the
-// amount of allocations found in the cache
-func (eIPC *egressIPClusterController) getSortedEgressData() ([]*egressNode, map[string]egressIPNodeStatus) {
+// getSortedEgressData returns a sorted slice of all egressNodes whose labels
+// match the given selector and that are ready and reachable, sorted in
+// ascending order by the number of existing allocations. It also returns a map
+// of every currently allocated egress IP across all nodes.
+func (eIPC *egressIPClusterController) getSortedEgressData(selector labels.Selector) ([]*egressNode, map[string]egressIPNodeStatus) {
 	assignableNodes := []*egressNode{}
 	allAllocations := make(map[string]egressIPNodeStatus)
 	for _, eNode := range eIPC.nodeAllocator.cache {
-		if eNode.isEgressAssignable && eNode.isReady && eNode.isReachable {
+		if selector.Matches(eNode.labels) && eNode.isHostCIDRsReady && eNode.isReady && eNode.knownReachable() {
 			assignableNodes = append(assignableNodes, eNode)
 		}
 		for ip, eipName := range eNode.allocations {
@@ -552,7 +614,7 @@ func (eIPC *egressIPClusterController) getSortedEgressData() ([]*egressNode, map
 	return assignableNodes, allAllocations
 }
 
-func (eIPC *egressIPClusterController) initEgressNodeReachability(objs []interface{}) error {
+func (eIPC *egressIPClusterController) initEgressNodeReachability(ctx context.Context, objs []interface{}) error {
 	for _, obj := range objs {
 		node := obj.(*corev1.Node)
 		if err := eIPC.initEgressIPAllocator(node); err != nil {
@@ -564,7 +626,7 @@ func (eIPC *egressIPClusterController) initEgressNodeReachability(objs []interfa
 	// with existing assignments from EgressIP statuses. This prevents duplicate IP
 	// assignments when two EgressIPs have the same IP in their specs but only one has
 	// it assigned in status (e.g., after control-plane restart or during initial sync).
-	egressIPs, err := eIPC.kube.GetEgressIPs()
+	egressIPs, err := eIPC.kube.GetEgressIPs(ctx)
 	if err != nil {
 		return fmt.Errorf("unable to list EgressIPs, err: %v", err)
 	}
@@ -572,22 +634,56 @@ func (eIPC *egressIPClusterController) initEgressNodeReachability(objs []interfa
 		eIPC.ensureAllocatorEgressIPAssignments(egressIP)
 	}
 
+	// Prepopulate the selector cache so the reachability goroutine has selectors
+	// from its first tick. reconcileEgressIP keeps the cache current after
+	// WatchEgressIP starts.
+	eIPC.egressIPNodeSelectorsMu.Lock()
+	for _, eIP := range egressIPs {
+		sel, err := egressNodeSelectorFromSpec(eIP.Spec.EgressNodeSelector)
+		if err != nil {
+			klog.Warningf("Skipping invalid egressNodeSelector for EgressIP %s while prepopulating selector cache: %v", eIP.Name, err)
+			continue
+		}
+		eIPC.egressIPNodeSelectors[eIP.Name] = sel
+	}
+	eIPC.egressIPNodeSelectorsMu.Unlock()
+
 	go eIPC.checkEgressNodesReachability()
 	return nil
 }
 
-func (eIPC *egressIPClusterController) setNodeEgressAssignable(nodeName string, isAssignable bool) {
+// setEgressIPNodeSelector stores a compiled selector for the given EgressIP.
+func (eIPC *egressIPClusterController) setEgressIPNodeSelector(name string, sel labels.Selector) {
+	eIPC.egressIPNodeSelectorsMu.Lock()
+	defer eIPC.egressIPNodeSelectorsMu.Unlock()
+	eIPC.egressIPNodeSelectors[name] = sel
+}
+
+// deleteEgressIPNodeSelector removes the selector for the given EgressIP.
+func (eIPC *egressIPClusterController) deleteEgressIPNodeSelector(name string) {
+	eIPC.egressIPNodeSelectorsMu.Lock()
+	defer eIPC.egressIPNodeSelectorsMu.Unlock()
+	delete(eIPC.egressIPNodeSelectors, name)
+}
+
+// getEgressIPNodeSelectors returns a snapshot of all cached EgressIP selectors.
+func (eIPC *egressIPClusterController) getEgressIPNodeSelectors() MultiSelector {
+	eIPC.egressIPNodeSelectorsMu.RLock()
+	defer eIPC.egressIPNodeSelectorsMu.RUnlock()
+	ms := make(MultiSelector, 0, len(eIPC.egressIPNodeSelectors))
+	for _, sel := range eIPC.egressIPNodeSelectors {
+		ms = append(ms, sel)
+	}
+	return ms
+}
+
+func (eIPC *egressIPClusterController) isNodeHostCIDRsReady(nodeName string) bool {
 	eIPC.nodeAllocator.Lock()
 	defer eIPC.nodeAllocator.Unlock()
 	if eNode, exists := eIPC.nodeAllocator.cache[nodeName]; exists {
-		eNode.isEgressAssignable = isAssignable
-		// if the node is not assignable/ready/reachable anymore we need to
-		// empty all of it's allocations from our cache since we'll clear all
-		// assignments from this node later on, because of this.
-		if !isAssignable {
-			eNode.allocations = make(map[string]string)
-		}
+		return eNode.isHostCIDRsReady
 	}
+	return false
 }
 
 func (eIPC *egressIPClusterController) isEgressNodeReady(egressNode *corev1.Node) bool {
@@ -657,24 +753,40 @@ func (eIPC *egressIPClusterController) checkEgressNodesReachability() {
 }
 
 func checkEgressNodesReachabilityIterate(eIPC *egressIPClusterController) {
+	ctx := context.Background()
+	selectors := eIPC.getEgressIPNodeSelectors()
 	reAddOrDelete := map[string]bool{}
+	firstProbeFailed := []string{}
 	eIPC.nodeAllocator.Lock()
 	for _, eNode := range eIPC.nodeAllocator.cache {
-		if eNode.isEgressAssignable && eNode.isReady {
-			wasReachable := eNode.isReachable
+		// Only probe nodes that could actually host an EgressIP: they must
+		// match at least one EgressIP object's nodeSelector, have usable
+		// host-cidrs, and be ready. This mirrors the assignment gate in
+		// getSortedEgressData (which additionally requires isReachable,
+		// the value computed here).
+		if selectors.Matches(eNode.labels) && eNode.isHostCIDRsReady && eNode.isReady {
+			wasUnprobed := eNode.isReachable == nil
+			wasReachable := eNode.knownReachable()
 			isReachable := eIPC.isReachable(eNode.name, eNode.mgmtIPs, eNode.healthClient)
 			if wasReachable && !isReachable {
 				reAddOrDelete[eNode.name] = true
 			} else if !wasReachable && isReachable {
 				reAddOrDelete[eNode.name] = false
+			} else if wasUnprobed && !isReachable {
+				// First probe failed. assignEgressIPs deferred NoMatchingNodeFound
+				// while nil; re-enter incomplete-EIP reconcile so the event can fire.
+				firstProbeFailed = append(firstProbeFailed, eNode.name)
 			}
-			eNode.isReachable = isReachable
+			eNode.isReachable = ptr.To(isReachable)
 		} else {
-			// End connection (if there is one). This is important because
-			// it accounts for cases where node is not labelled with
-			// egress-assignable, so connection is no longer needed. Calling
-			// this on a already disconnected node is expected to be cheap.
+			// End connection (if there is one). Nodes that aren't egress
+			// candidates (no usable host-cidrs, or not matched by any
+			// EgressIP's nodeSelector) don't need probing. Calling Disconnect
+			// on an already disconnected node is expected to be cheap.
+			// Clear the cached probe result so a later selector match starts
+			// from unknown rather than a stale true/false.
 			eNode.healthClient.Disconnect()
+			eNode.isReachable = nil
 		}
 	}
 	eIPC.nodeAllocator.Unlock()
@@ -682,7 +794,7 @@ func checkEgressNodesReachabilityIterate(eIPC *egressIPClusterController) {
 		if shouldDelete {
 			metrics.RecordEgressIPUnreachableNode()
 			klog.Warningf("Node: %s is detected as unreachable, deleting it from egress assignment", nodeName)
-			if err := eIPC.deleteEgressNode(nodeName); err != nil {
+			if err := eIPC.deleteEgressNode(ctx, nodeName); err != nil {
 				klog.Errorf("Node: %s is detected as unreachable, but could not re-assign egress IPs, err: %v", nodeName, err)
 			}
 		} else {
@@ -699,6 +811,12 @@ func checkEgressNodesReachabilityIterate(eIPC *egressIPClusterController) {
 			eIPC.retryEgressNodes.RequestRetryObjs()
 		}
 	}
+	for _, nodeName := range firstProbeFailed {
+		klog.Infof("Node: %s first reachability probe failed, re-evaluating unassigned EgressIPs", nodeName)
+		if err := eIPC.addEgressNode(ctx, nodeName); err != nil {
+			klog.Errorf("Node: %s first reachability probe failed, but could not re-evaluate unassigned EgressIPs, err: %v", nodeName, err)
+		}
+	}
 }
 
 func (eIPC *egressIPClusterController) isReachable(nodeName string, mgmtIPs []net.IP, healthClient healthcheck.EgressIPHealthClient) bool {
@@ -713,13 +831,24 @@ func (eIPC *egressIPClusterController) isReachable(nodeName string, mgmtIPs []ne
 	return isReachableViaGRPC(mgmtIPs, healthClient, eIPC.egressIPNodeHealthCheckPort, eIPC.egressIPTotalTimeout)
 }
 
-func (eIPC *egressIPClusterController) isEgressNodeReachable(egressNode *corev1.Node) bool {
+// isEgressNodeReachable returns true if the node is known reachable in cache,
+// otherwise runs a live probe. The old bool cache read is knownReachable().
+func (eIPC *egressIPClusterController) isEgressNodeReachable(nodeName string) bool {
 	eIPC.nodeAllocator.Lock()
 	defer eIPC.nodeAllocator.Unlock()
-	if eNode, exists := eIPC.nodeAllocator.cache[egressNode.Name]; exists {
-		return eNode.isReachable || eIPC.isReachable(eNode.name, eNode.mgmtIPs, eNode.healthClient)
+	if eNode, exists := eIPC.nodeAllocator.cache[nodeName]; exists {
+		return eNode.knownReachable() || eIPC.isReachable(eNode.name, eNode.mgmtIPs, eNode.healthClient)
 	}
 	return false
+}
+
+// clearNodeEgressAllocations empties the node's allocation cache.
+func (eIPC *egressIPClusterController) clearNodeEgressAllocations(nodeName string) {
+	eIPC.nodeAllocator.Lock()
+	defer eIPC.nodeAllocator.Unlock()
+	if eNode, exists := eIPC.nodeAllocator.cache[nodeName]; exists {
+		eNode.allocations = make(map[string]string)
+	}
 }
 
 func (eIPC *egressIPClusterController) setNodeEgressReady(nodeName string, isReady bool) {
@@ -727,7 +856,6 @@ func (eIPC *egressIPClusterController) setNodeEgressReady(nodeName string, isRea
 	defer eIPC.nodeAllocator.Unlock()
 	if eNode, exists := eIPC.nodeAllocator.cache[nodeName]; exists {
 		eNode.isReady = isReady
-		// see setNodeEgressAssignable
 		if !isReady {
 			eNode.allocations = make(map[string]string)
 		}
@@ -738,8 +866,7 @@ func (eIPC *egressIPClusterController) setNodeEgressReachable(nodeName string, i
 	eIPC.nodeAllocator.Lock()
 	defer eIPC.nodeAllocator.Unlock()
 	if eNode, exists := eIPC.nodeAllocator.cache[nodeName]; exists {
-		eNode.isReachable = isReachable
-		// see setNodeEgressAssignable
+		eNode.isReachable = ptr.To(isReachable)
 		if !isReachable {
 			eNode.allocations = make(map[string]string)
 		}
@@ -749,9 +876,9 @@ func (eIPC *egressIPClusterController) setNodeEgressReachable(nodeName string, i
 // reconcileSecondaryHostNetworkEIPs is used to reconsider existing assigned EIPs that are assigned to secondary host
 // networks and will send a 'synthetic' reconcile for any EIPs which are hosted by an invalid network which is determined
 // from the nodes host-cidrs annotation
-func (eIPC *egressIPClusterController) reconcileSecondaryHostNetworkEIPs(node *corev1.Node) error {
+func (eIPC *egressIPClusterController) reconcileSecondaryHostNetworkEIPs(ctx context.Context, node *corev1.Node) error {
 	var errorAggregate []error
-	egressIPs, err := eIPC.kube.GetEgressIPs()
+	egressIPs, err := eIPC.kube.GetEgressIPs(ctx)
 	if err != nil {
 		return fmt.Errorf("unable to list EgressIPs, err: %v", err)
 	}
@@ -788,7 +915,7 @@ func (eIPC *egressIPClusterController) reconcileSecondaryHostNetworkEIPs(node *c
 	}
 	eIPC.nodeAllocator.Unlock()
 	for _, egressIP := range reconcileEgressIPs {
-		if err := eIPC.reconcileEgressIP(nil, egressIP); err != nil {
+		if err := eIPC.reconcileEgressIP(ctx, nil, egressIP); err != nil {
 			errorAggregate = append(errorAggregate, fmt.Errorf("re-assignment for EgressIP %s hosted by a "+
 				"secondary host network failed, unable to update object, err: %v", egressIP.Name, err))
 		}
@@ -799,7 +926,7 @@ func (eIPC *egressIPClusterController) reconcileSecondaryHostNetworkEIPs(node *c
 	return nil
 }
 
-func (eIPC *egressIPClusterController) addEgressNode(nodeName string) error {
+func (eIPC *egressIPClusterController) addEgressNode(ctx context.Context, nodeName string) error {
 	var errors []error
 	klog.V(5).Infof("Egress node: %s about to be initialized", nodeName)
 
@@ -807,7 +934,7 @@ func (eIPC *egressIPClusterController) addEgressNode(nodeName string) error {
 	// egress IPs which are missing an assignment. If there are, we need to send a
 	// synthetic update since reconcileEgressIP will then try to assign those IPs to
 	// this node (if possible)
-	egressIPs, err := eIPC.kube.GetEgressIPs()
+	egressIPs, err := eIPC.kube.GetEgressIPs(ctx)
 	if err != nil {
 		return fmt.Errorf("unable to list EgressIPs, err: %v", err)
 	}
@@ -820,7 +947,7 @@ func (eIPC *egressIPClusterController) addEgressNode(nodeName string) error {
 			// implementation will not trigger a watch event for updates on
 			// objects which have no semantic difference, hence: call the
 			// reconciliation function directly.
-			if err := eIPC.reconcileEgressIP(nil, &egressIP); err != nil {
+			if err := eIPC.reconcileEgressIP(ctx, nil, &egressIP); err != nil {
 				errors = append(errors, fmt.Errorf("synthetic update for EgressIP: %s failed, err: %v", egressIP.Name, err))
 			}
 		}
@@ -843,13 +970,13 @@ func (eIPC *egressIPClusterController) deleteNodeForEgress(node *corev1.Node) {
 	eIPC.nodeAllocator.Unlock()
 }
 
-func (eIPC *egressIPClusterController) deleteEgressNode(nodeName string) error {
+func (eIPC *egressIPClusterController) deleteEgressNode(ctx context.Context, nodeName string) error {
 	var errorAggregate []error
 	klog.V(5).Infof("Egress node: %s about to be removed", nodeName)
 	// Since the node has been labelled as "not usable" for egress IP
 	// assignments we need to find all egress IPs which have an assignment to
 	// it, and move them elsewhere.
-	egressIPs, err := eIPC.kube.GetEgressIPs()
+	egressIPs, err := eIPC.kube.GetEgressIPs(ctx)
 	if err != nil {
 		return fmt.Errorf("unable to list EgressIPs, err: %v", err)
 	}
@@ -864,7 +991,7 @@ func (eIPC *egressIPClusterController) deleteEgressNode(nodeName string) error {
 				// workqueue's delta FIFO implementation will not trigger a
 				// watch event for updates on objects which have no semantic
 				// difference, hence: call the reconciliation function directly.
-				if err := eIPC.reconcileEgressIP(nil, &egressIP); err != nil {
+				if err := eIPC.reconcileEgressIP(ctx, nil, &egressIP); err != nil {
 					errorAggregate = append(errorAggregate, fmt.Errorf("re-assignment for EgressIP: %s failed, unable to update object, err: %v", egressIP.Name, err))
 				}
 				break
@@ -877,6 +1004,15 @@ func (eIPC *egressIPClusterController) deleteEgressNode(nodeName string) error {
 	return nil
 }
 
+// initEgressIPAllocator upserts the node into the allocator cache with the
+// latest egress-IP configuration and management IPs derived from the node's
+// annotations.  It is called for every node in the cluster on every Add and
+// Update event — not only for nodes that carry a particular label — so that
+// annotation changes (written asynchronously by ovnkube-node or the
+// cloud-network-config-controller after the object is first observed) are
+// always reflected.  The function populates structural fields (egressIPConfig,
+// mgmtIPs, labels) and isHostCIDRsReady (derived from the host-cidrs annotation).
+// The health flags isReady and isReachable are left to the caller.
 func (eIPC *egressIPClusterController) initEgressIPAllocator(node *corev1.Node) (err error) {
 	parsedEgressIPConfig, err := util.GetNodeEIPConfig(node)
 	if err != nil {
@@ -890,19 +1026,32 @@ func (eIPC *egressIPClusterController) initEgressIPAllocator(node *corev1.Node) 
 	for i, subnet := range nodeSubnets {
 		mgmtIPs[i] = util.GetNodeManagementIfAddr(subnet).IP
 	}
+	// Derive isHostCIDRsReady from host-cidrs annotation (k8s.ovn.org/host-cidrs).
+	// Parse errors or empty CIDRs make the node ineligible for EgressIP assignment.
+	hostCIDRs, hostCIDRsErr := util.ParseNodeHostCIDRsDropNetMask(node)
+	isHostCIDRsReady := hostCIDRsErr == nil && hostCIDRs.Len() > 0
+	if hostCIDRsErr != nil {
+		klog.Warningf("Node %s is not egress-assignable: failed to parse host-cidrs: %v", node.Name, hostCIDRsErr)
+	} else if hostCIDRs.Len() == 0 {
+		klog.Warningf("Node %s is not egress-assignable: host-cidrs contains no host CIDRs", node.Name)
+	}
 	eIPC.nodeAllocator.Lock()
 	defer eIPC.nodeAllocator.Unlock()
 	if eNode, exists := eIPC.nodeAllocator.cache[node.Name]; !exists {
 		eIPC.nodeAllocator.cache[node.Name] = &egressNode{
-			name:           node.Name,
-			egressIPConfig: parsedEgressIPConfig,
-			mgmtIPs:        mgmtIPs,
-			allocations:    make(map[string]string),
-			healthClient:   hccAllocator.allocate(node.Name),
+			name:             node.Name,
+			egressIPConfig:   parsedEgressIPConfig,
+			mgmtIPs:          mgmtIPs,
+			allocations:      make(map[string]string),
+			healthClient:     hccAllocator.allocate(node.Name),
+			labels:           labels.Set(node.GetLabels()),
+			isHostCIDRsReady: isHostCIDRsReady,
 		}
 	} else {
 		eNode.egressIPConfig = parsedEgressIPConfig
 		eNode.mgmtIPs = mgmtIPs
+		eNode.labels = labels.Set(node.GetLabels())
+		eNode.isHostCIDRsReady = isHostCIDRsReady
 	}
 	return nil
 }
@@ -946,7 +1095,7 @@ func (eIPC *egressIPClusterController) addAllocatorEgressIPAssignments(name stri
 	}
 }
 
-func (eIPC *egressIPClusterController) reconcileEgressIP(old, new *egressipv1.EgressIP) (err error) {
+func (eIPC *egressIPClusterController) reconcileEgressIP(ctx context.Context, old, new *egressipv1.EgressIP) (err error) {
 	// Lock the assignment, this is needed because this function can end up
 	// being called from WatchEgressNodes and WatchEgressIP, i.e: two different
 	// go-routines and we need to make sure the assignment is safe.
@@ -972,6 +1121,14 @@ func (eIPC *egressIPClusterController) reconcileEgressIP(old, new *egressipv1.Eg
 		status = old.Status.Items
 		staleEgressIPs.Insert(old.Spec.EgressIPs...)
 	}
+	// Use the new EgressIP's selector for validation and assignment.
+	// If the selector changed, validateEgressIPStatus will detect nodes
+	// that no longer match and mark their assignments invalid. This will
+	// take care of the add and update cases.
+	// On delete (new == nil), leave selector nil so validateEgressIPStatus
+	// skips the selector check. Release is driven by empty validSpecIPs
+	// (newEIP is empty) against the old status.
+	var selector labels.Selector
 	if new != nil {
 		newEIP = new
 		name = newEIP.Name
@@ -983,8 +1140,23 @@ func (eIPC *egressIPClusterController) reconcileEgressIP(old, new *egressipv1.Eg
 				}
 			}
 		}
+		selector, err = egressNodeSelectorFromSpec(newEIP.Spec.EgressNodeSelector)
+		if err != nil {
+			// CRD structural schema does not guarantee LabelSelectorAsSelector
+			// succeeds. Return nil rather than an error: retry cannot fix a bad
+			// selector without user intervention, and an error would block
+			// deleteEgressNode when it reconciles EIPs on a departing node.
+			// Keep existing assignments; emit an event so the misconfig is visible.
+			klog.Errorf("EgressIP %s has invalid egressNodeSelector, skipping reconciliation: %v", name, err)
+			eIPRef := corev1.ObjectReference{Kind: "EgressIP", Name: name}
+			eIPC.recorder.Eventf(&eIPRef, corev1.EventTypeWarning, "InvalidEgressNodeSelector",
+				"egressNodeSelector on EgressIP %s is invalid: %v", name, err)
+			return nil
+		}
+		eIPC.setEgressIPNodeSelector(name, selector)
 	} else {
 		eIPC.deallocMark(name)
+		eIPC.deleteEgressIPNodeSelector(name)
 	}
 
 	// Validate the spec and use only the valid egress IPs when performing any
@@ -1000,7 +1172,7 @@ func (eIPC *egressIPClusterController) reconcileEgressIP(old, new *egressipv1.Eg
 	// anymore (specifically if ovnkube-cluster-manager has been crashing for a while).
 	// Any invalid status at this point in time needs to be removed and assigned
 	// to a valid node.
-	validStatus, invalidStatus := eIPC.validateEgressIPStatus(name, status)
+	validStatus, invalidStatus := eIPC.validateEgressIPStatus(name, status, selector)
 	for status := range validStatus {
 		// If the spec has changed and an egress IP has been removed by the
 		// user: we need to un-assign that egress IP
@@ -1070,7 +1242,7 @@ func (eIPC *egressIPClusterController) reconcileEgressIP(old, new *egressipv1.Eg
 			eIPC.deleteAllocatorEgressIPAssignments(statusToRemove)
 		}
 		if len(ipsToAssign) > 0 {
-			statusToAdd = eIPC.assignEgressIPs(name, ipsToAssign.UnsortedList())
+			statusToAdd = eIPC.assignEgressIPs(name, ipsToAssign.UnsortedList(), selector)
 			statusToKeep = append(statusToKeep, statusToAdd...)
 		}
 		// Add all assignments which are to be kept to the allocator cache,
@@ -1080,7 +1252,7 @@ func (eIPC *egressIPClusterController) reconcileEgressIP(old, new *egressipv1.Eg
 		// Update the object only on an ADD/UPDATE. If we are processing a
 		// DELETE, new will be nil and we should not update the object.
 		if len(statusToAdd) > 0 || (len(statusToRemove) > 0 && new != nil) {
-			if err := eIPC.patchEgressIP(name, eIPC.generateEgressIPPatches(name, new.Annotations, statusToKeep)...); err != nil {
+			if err := eIPC.patchEgressIP(ctx, name, eIPC.generateEgressIPPatches(name, new.Annotations, statusToKeep)...); err != nil {
 				return err
 			}
 		}
@@ -1108,7 +1280,7 @@ func (eIPC *egressIPClusterController) reconcileEgressIP(old, new *egressipv1.Eg
 			// Update the object only on an ADD/UPDATE. If we are processing a
 			// DELETE, new will be nil and we should not update the object.
 			if new != nil {
-				if err := eIPC.patchEgressIP(name, eIPC.generateEgressIPPatches(name, new.Annotations, statusToKeep)...); err != nil {
+				if err := eIPC.patchEgressIP(ctx, name, eIPC.generateEgressIPPatches(name, new.Annotations, statusToKeep)...); err != nil {
 					return err
 				}
 			}
@@ -1134,7 +1306,7 @@ func (eIPC *egressIPClusterController) reconcileEgressIP(old, new *egressipv1.Eg
 		// processing the answer from the requests we make here, and update OVN
 		// accordingly when we know what the outcome is.
 		if len(ipsToAssign) > 0 {
-			statusToAdd = eIPC.assignEgressIPs(name, ipsToAssign.UnsortedList())
+			statusToAdd = eIPC.assignEgressIPs(name, ipsToAssign.UnsortedList(), selector)
 			statusToKeep = append(statusToKeep, statusToAdd...)
 		}
 		// Same as above: Add all assignments which are to be kept to the
@@ -1146,7 +1318,7 @@ func (eIPC *egressIPClusterController) reconcileEgressIP(old, new *egressipv1.Eg
 		// Execute CloudPrivateIPConfig changes for assignments which need to be
 		// added/removed, assignments which don't change do not require any
 		// further setup.
-		if err := eIPC.executeCloudPrivateIPConfigChange(name, statusToAdd, statusToRemove); err != nil {
+		if err := eIPC.executeCloudPrivateIPConfigChange(ctx, name, statusToAdd, statusToRemove); err != nil {
 			return err
 		}
 	}
@@ -1162,7 +1334,7 @@ func (eIPC *egressIPClusterController) reconcileEgressIP(old, new *egressipv1.Eg
 // while the cluster manager was down, without the EgressIP status being
 // updated accordingly. This sync ensures the EgressIP status is consistent
 // with the CloudPrivateIPConfig objects currently present.
-func (eIPC *egressIPClusterController) syncCloudPrivateIPConfigs(objs []interface{}) error {
+func (eIPC *egressIPClusterController) syncCloudPrivateIPConfigs(ctx context.Context, objs []interface{}) error {
 	if !util.PlatformTypeIsEgressIPCloudProvider() {
 		return nil
 	}
@@ -1192,7 +1364,7 @@ func (eIPC *egressIPClusterController) syncCloudPrivateIPConfigs(objs []interfac
 		if cloudPrivateIPNotFound {
 			// There could be one or more stale entry found in egress ip object, remove it by patching egressip
 			// object with updated status.
-			err = eIPC.patchEgressIP(egressIP.Name, eIPC.generateEgressIPPatches(egressIP.Name, egressIP.Annotations, updatedStatus)...)
+			err = eIPC.patchEgressIP(ctx, egressIP.Name, eIPC.generateEgressIPPatches(egressIP.Name, egressIP.Annotations, updatedStatus)...)
 			if err != nil {
 				return fmt.Errorf("syncCloudPrivateIPConfigs unable to update EgressIP status: %w", err)
 			}
@@ -1231,18 +1403,39 @@ func (eIPC *egressIPClusterController) getCloudPrivateIPConfigMap(objs []interfa
 // time, this does not guarantee complete balance, but mostly complete.
 // For Egress IPs that are hosted by secondary host networks, there must be at least
 // one node that hosts the network and exposed via the nodes host-cidrs annotation.
-func (eIPC *egressIPClusterController) assignEgressIPs(name string, egressIPs []string) []egressipv1.EgressIPStatusItem {
+func (eIPC *egressIPClusterController) assignEgressIPs(name string, egressIPs []string, selector labels.Selector) []egressipv1.EgressIPStatusItem {
 	eIPC.nodeAllocator.Lock()
 	defer eIPC.nodeAllocator.Unlock()
 	assignments := []egressipv1.EgressIPStatusItem{}
-	assignableNodes, existingAllocations := eIPC.getSortedEgressData()
+	assignableNodes, existingAllocations := eIPC.getSortedEgressData(selector)
 	if len(assignableNodes) == 0 {
-		eIPRef := corev1.ObjectReference{
-			Kind: "EgressIP",
-			Name: name,
+		// No assignment either way. Gate NoMatchingNodeFound event: matching
+		// ready nodes may still be unprobed (isReachable == nil) because the
+		// periodic healthcheck only probes currently selected nodes. Skip the
+		// event then. Once checkEgressNodesReachabilityIterate probes
+		// successfully it queues a node retry (AddResource → addEgressNode →
+		// reconcile) which retries assignment. On first probe failure
+		// (nil → false) that iterate calls addEgressNode so this path runs
+		// again and can emit. Emit when every matching candidate has been
+		// probed and failed, or no matching ready host-cidrs-ready node exists.
+		unprobedMatching := false
+		for _, eNode := range eIPC.nodeAllocator.cache {
+			if eNode.isReachable == nil &&
+				selector.Matches(eNode.labels) &&
+				eNode.isHostCIDRsReady && eNode.isReady {
+				unprobedMatching = true
+				klog.V(4).Infof("EgressIP %s: matching node %s not probed yet, deferring NoMatchingNodeFound", name, eNode.name)
+				break
+			}
 		}
-		eIPC.recorder.Eventf(&eIPRef, corev1.EventTypeWarning, "NoMatchingNodeFound", "no assignable nodes for EgressIP: %s, please tag at least one node with label: %s", name, util.GetNodeEgressLabel())
-		klog.Errorf("No assignable nodes found for EgressIP: %s and requested IPs: %v", name, egressIPs)
+		if !unprobedMatching {
+			eIPRef := corev1.ObjectReference{
+				Kind: "EgressIP",
+				Name: name,
+			}
+			eIPC.recorder.Eventf(&eIPRef, corev1.EventTypeWarning, "NoMatchingNodeFound", "no assignable nodes for EgressIP: %s, ensure at least one node matches the egressNodeSelector", name)
+			klog.Errorf("No assignable nodes found for EgressIP: %s and requested IPs: %v, selector: %+v", name, egressIPs, selector)
+		}
 		return assignments
 	}
 	klog.V(5).Infof("Current assignments are: %+v", existingAllocations)
@@ -1466,7 +1659,14 @@ func (eIPC *egressIPClusterController) isEgressIPAddrConflict(egressIP net.IP) (
 		}
 		nodeHostAddrsSet, err := util.ParseNodeHostCIDRsDropNetMask(node)
 		if err != nil {
-			return false, "", fmt.Errorf("failed to parse node host cidrs for node %s: %v", node.Name, err)
+			// The annotation is the only source of this node's host addresses.
+			// If it is missing or unparseable there is nothing to compare the
+			// egress IP against, so skip the node rather than failing the check
+			// for every node. Such a node is also excluded from assignment, see
+			// the egress node event handler.
+			klog.Warningf("Skipping node %s for EgressIP conflict check, its host addresses are unknown: %v",
+				node.Name, err)
+			continue
 		}
 		if nodeHostAddrsSet.Has(egressIP.String()) {
 			return true, node.Name, nil
@@ -1479,7 +1679,7 @@ func (eIPC *egressIPClusterController) isEgressIPAddrConflict(egressIP net.IP) (
 // cache knows about all egress nodes. WatchEgressNodes is initialized before
 // any other egress IP handler, so the cache should be warm and correct once we
 // start going this.
-func (eIPC *egressIPClusterController) validateEgressIPStatus(name string, items []egressipv1.EgressIPStatusItem) (map[egressipv1.EgressIPStatusItem]string, map[egressipv1.EgressIPStatusItem]string) {
+func (eIPC *egressIPClusterController) validateEgressIPStatus(name string, items []egressipv1.EgressIPStatusItem, selector labels.Selector) (map[egressipv1.EgressIPStatusItem]string, map[egressipv1.EgressIPStatusItem]string) {
 	eIPC.nodeAllocator.Lock()
 	defer eIPC.nodeAllocator.Unlock()
 	valid, invalid := make(map[egressipv1.EgressIPStatusItem]string), make(map[egressipv1.EgressIPStatusItem]string)
@@ -1498,11 +1698,16 @@ func (eIPC *egressIPClusterController) validateEgressIPStatus(name string, items
 				klog.Errorf("Allocator error: EgressIP: %s has mistmach with status vs cache for node: %s with IP: %s", name, eIPStatus.Node, eIPStatus.EgressIP)
 				validAssignment = false
 			}
-			if !eNode.isEgressAssignable {
-				klog.Errorf("Allocator error: EgressIP: %s assigned to node: %s which does not have egress label, will attempt rebalancing", name, eIPStatus.Node)
+			// selector is nil on EgressIP delete; release is handled by empty validSpecIPs.
+			if selector != nil && !selector.Matches(eNode.labels) {
+				klog.Errorf("Allocator error: EgressIP: %s assigned to node: %s which does not match egressNodeSelector, will attempt rebalancing", name, eIPStatus.Node)
 				validAssignment = false
 			}
-			if !eNode.isReachable {
+			if !eNode.isHostCIDRsReady {
+				klog.Errorf("Allocator error: EgressIP: %s assigned to node: %s which does not have valid host-cidrs, will attempt rebalancing", name, eIPStatus.Node)
+				validAssignment = false
+			}
+			if !eNode.knownReachable() {
 				klog.Errorf("Allocator error: EgressIP: %s assigned to node: %s which is not reachable, will attempt rebalancing", name, eIPStatus.Node)
 				validAssignment = false
 			}
@@ -1539,7 +1744,7 @@ func (eIPC *egressIPClusterController) validateEgressIPStatus(name string, items
 	return valid, invalid
 }
 
-func (eIPC *egressIPClusterController) reconcileCloudPrivateIPConfig(old, new *ocpcloudnetworkapi.CloudPrivateIPConfig) error {
+func (eIPC *egressIPClusterController) reconcileCloudPrivateIPConfig(ctx context.Context, old, new *ocpcloudnetworkapi.CloudPrivateIPConfig) error {
 	oldCloudPrivateIPConfig, newCloudPrivateIPConfig := &ocpcloudnetworkapi.CloudPrivateIPConfig{}, &ocpcloudnetworkapi.CloudPrivateIPConfig{}
 	shouldDelete, shouldAdd := false, false
 	nodeToDelete := ""
@@ -1621,16 +1826,16 @@ func (eIPC *egressIPClusterController) reconcileCloudPrivateIPConfig(old, new *o
 					updatedStatus = append(updatedStatus, status)
 				}
 			}
-			if err := eIPC.patchEgressIP(egressIP.Name, eIPC.generateEgressIPPatches(egressIP.Name, egressIP.Annotations, updatedStatus)...); err != nil {
+			if err := eIPC.patchEgressIP(ctx, egressIP.Name, eIPC.generateEgressIPPatches(egressIP.Name, egressIP.Annotations, updatedStatus)...); err != nil {
 				return err
 			}
 		}
-		resyncEgressIPs, err := eIPC.removePendingOpsAndGetResyncs(egressIPName, egressIPString)
+		resyncEgressIPs, err := eIPC.removePendingOpsAndGetResyncs(ctx, egressIPName, egressIPString)
 		if err != nil {
 			return err
 		}
 		for _, resyncEgressIP := range resyncEgressIPs {
-			if err := eIPC.reconcileEgressIP(nil, resyncEgressIP); err != nil {
+			if err := eIPC.reconcileEgressIP(ctx, nil, resyncEgressIP); err != nil {
 				return fmt.Errorf("synthetic update for EgressIP: %s failed, err: %v", egressIP.Name, err)
 			}
 		}
@@ -1668,7 +1873,7 @@ func (eIPC *egressIPClusterController) reconcileCloudPrivateIPConfig(old, new *o
 		}
 		if !hasStatus {
 			statusToKeep := append(egressIP.Status.Items, statusItem)
-			if err := eIPC.patchEgressIP(egressIP.Name, eIPC.generateEgressIPPatches(egressIP.Name, egressIP.Annotations, statusToKeep)...); err != nil {
+			if err := eIPC.patchEgressIP(ctx, egressIP.Name, eIPC.generateEgressIPPatches(egressIP.Name, egressIP.Annotations, statusToKeep)...); err != nil {
 				return err
 			}
 		}
@@ -1732,7 +1937,7 @@ func cloudPrivateIPConfigNameToIPString(name string) string {
 // removePendingOps removes the existing pending CloudPrivateIPConfig operations
 // from the cache and returns the EgressIP object which can be re-synced given
 // the new assignment possibilities.
-func (eIPC *egressIPClusterController) removePendingOpsAndGetResyncs(egressIPName, egressIPAddr string) ([]*egressipv1.EgressIP, error) {
+func (eIPC *egressIPClusterController) removePendingOpsAndGetResyncs(ctx context.Context, egressIPName, egressIPAddr string) ([]*egressipv1.EgressIP, error) {
 	eIPC.pendingCloudPrivateIPConfigsMutex.Lock()
 	defer eIPC.pendingCloudPrivateIPConfigsMutex.Unlock()
 	ops, pending := eIPC.pendingCloudPrivateIPConfigsOps[egressIPName]
@@ -1757,7 +1962,7 @@ func (eIPC *egressIPClusterController) removePendingOpsAndGetResyncs(egressIPNam
 	// we process a final deletion for a CloudPrivateIPConfig: have a look
 	// at what other EgressIP objects have something un-assigned, and force
 	// a reconciliation on them by sending a synthetic update.
-	egressIPs, err := eIPC.kube.GetEgressIPs()
+	egressIPs, err := eIPC.kube.GetEgressIPs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("unable to list EgressIPs, err: %v", err)
 	}
@@ -1810,14 +2015,14 @@ type jsonPatchOperation struct {
 // object update which risks resetting the EgressIP object's fields to the state
 // they had when we started processing the change.
 // 2. Optional, add operation to its metadata.annotations field.
-func (eIPC *egressIPClusterController) patchEgressIP(name string, patches ...jsonPatchOperation) error {
+func (eIPC *egressIPClusterController) patchEgressIP(ctx context.Context, name string, patches ...jsonPatchOperation) error {
 	klog.Infof("Patching status on EgressIP %s: %v", name, patches)
 	op, err := json.Marshal(patches)
 	if err != nil {
 		return fmt.Errorf("error serializing patch operation: %+v, err: %v", patches, err)
 	}
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		return eIPC.kube.PatchEgressIP(name, op)
+		return eIPC.kube.PatchEgressIP(ctx, name, op)
 	})
 }
 
@@ -1871,7 +2076,7 @@ func (eIPC *egressIPClusterController) ensureAllocatorEgressIPAssignments(egress
 
 // syncEgressIPMarkAllocator iterates over all existing EgressIPs. It builds a mark cache of existing marks stored on each
 // EgressIP annotation or allocates and adds a new mark to an EgressIP if it doesn't exist.
-func (eIPC *egressIPClusterController) syncEgressIPMarkAllocator(egressIPs []interface{}) error {
+func (eIPC *egressIPClusterController) syncEgressIPMarkAllocator(ctx context.Context, egressIPs []interface{}) error {
 	// Reserve previously assigned marks. Note: the allocator cache is pre-populated with
 	// existing assignments from EgressIP statuses in initEgressNodeReachability, which runs
 	// before this sync function.
@@ -1908,7 +2113,7 @@ func (eIPC *egressIPClusterController) syncEgressIPMarkAllocator(egressIPs []int
 			// Mark range is limited so do not return an error in-order not to block pods attached to the CDN
 			klog.Errorf("Failed to sync mark allocator: unable to allocate for EgressIP %s: %v", egressIP.Name, err)
 		} else {
-			if err = eIPC.patchEgressIP(egressIP.Name, generateMarkPatchOp(mark)); err != nil {
+			if err = eIPC.patchEgressIP(ctx, egressIP.Name, generateMarkPatchOp(mark)); err != nil {
 				releaseMarkFn()
 				return fmt.Errorf("failed to patch EgressIP %s: %v", egressIP.Name, err)
 			}
@@ -1923,7 +2128,8 @@ var (
 )
 
 func getEgressIPMarkAllocator() id.Allocator {
-	return id.NewIDAllocator("eip_mark", eipMarkMax-eipMarkMin)
+	// the mark range is inclusive of both ends, see util.IsEgressIPMarkValid
+	return id.NewIDAllocator("eip_mark", eipMarkMax-eipMarkMin+1)
 }
 
 // getOrAllocMark allocates a new mark integer for name using round-robin strategy if none was already allocated for name otherwise

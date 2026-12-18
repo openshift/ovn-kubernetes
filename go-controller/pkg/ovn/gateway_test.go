@@ -9,6 +9,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -21,7 +22,6 @@ import (
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
-	nodecontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controllers/node"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	libovsdbutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
@@ -93,6 +93,12 @@ func generateGatewayInitExpectedNB(testData []libovsdbtest.TestData, expectedOVN
 		gatewayMTU, false, nodeIPsForClusterNodeIPAS...) // Default to no pod network advertised
 }
 
+// generateGatewayInitExpectedNBWithPodNetworkAdvertised appends to testData the
+// northbound rows gatewayInit is expected to produce for a node, so that callers
+// can assert on the whole database. The rows depend on the configured gateway
+// mode: pod egress leaves the cluster router by a default route to the gateway
+// router in shared mode, and by a per-node-subnet src-ip route to the
+// management port in local mode.
 func generateGatewayInitExpectedNBWithPodNetworkAdvertised(testData []libovsdbtest.TestData, expectedOVNClusterRouter *nbdb.LogicalRouter,
 	expectedNodeSwitch *nbdb.LogicalSwitch, nodeName string, clusterIPSubnets []*net.IPNet, hostSubnets []*net.IPNet,
 	l3GatewayConfig *util.L3GatewayConfig, joinLRPIPs, defLRPIPs []*net.IPNet, skipSnat bool, nodeMgmtPortIP,
@@ -149,14 +155,19 @@ func generateGatewayInitExpectedNBWithPodNetworkAdvertised(testData []libovsdbte
 
 	}
 	if config.Gateway.Mode == config.GatewayModeShared {
-		for i, hostSubnet := range hostSubnets {
-			joinLRPIP, _ := util.MatchFirstIPNetFamily(utilnet.IsIPv6CIDR(hostSubnet), joinLRPIPs)
-			ocrStaticRouteNamedUUID := fmt.Sprintf("subnet-static-route-ovn-cluster-router-%v-UUID", i)
+		// Pod egress is expressed as a single default route per IP family to
+		// the local gateway router, rather than one src-ip route per node
+		// subnet.
+		for i, joinLRPIP := range joinLRPIPs {
+			allIPs := "0.0.0.0/0"
+			if utilnet.IsIPv6CIDR(joinLRPIP) {
+				allIPs = "::/0"
+			}
+			ocrStaticRouteNamedUUID := fmt.Sprintf("default-static-route-ovn-cluster-router-%v-UUID", i)
 			expectedOVNClusterRouter.StaticRoutes = append(expectedOVNClusterRouter.StaticRoutes, ocrStaticRouteNamedUUID)
 			testData = append(testData, &nbdb.LogicalRouterStaticRoute{
 				UUID:     ocrStaticRouteNamedUUID,
-				Policy:   &nbdb.LogicalRouterStaticRoutePolicySrcIP,
-				IPPrefix: hostSubnet.String(),
+				IPPrefix: allIPs,
 				Nexthop:  joinLRPIP.IP.String(),
 			})
 		}
@@ -624,6 +635,116 @@ var _ = ginkgo.Describe("Gateway Init Operations", func() {
 					as.Addresses = nil
 				}
 			}
+			gomega.Eventually(fakeOvn.nbClient).Should(libovsdbtest.HaveData(expectedDatabaseState))
+		})
+
+		ginkgo.It("replaces a stale localnet port on the external switch when the interface ID changes", func() {
+			expectedOVNClusterRouter := &nbdb.LogicalRouter{
+				UUID: types.OVNClusterRouter + "-UUID",
+				Name: types.OVNClusterRouter,
+			}
+			expectedNodeSwitch := &nbdb.LogicalSwitch{
+				UUID: nodeName + "-UUID",
+				Name: nodeName,
+			}
+			expectedClusterLBGroup := &nbdb.LoadBalancerGroup{
+				UUID: types.ClusterLBGroupName + "-UUID",
+				Name: types.ClusterLBGroupName,
+			}
+			expectedSwitchLBGroup := &nbdb.LoadBalancerGroup{
+				UUID: types.ClusterSwitchLBGroupName + "-UUID",
+				Name: types.ClusterSwitchLBGroupName,
+			}
+			expectedRouterLBGroup := &nbdb.LoadBalancerGroup{
+				UUID: types.ClusterRouterLBGroupName + "-UUID",
+				Name: types.ClusterRouterLBGroupName,
+			}
+			// The external switch already carries the localnet port of the
+			// previous bridge; gatewayInit with a new interface ID must
+			// replace it rather than add a second localnet port.
+			staleLocalnetPort := &nbdb.LogicalSwitchPort{
+				UUID:      "OLD-INTERFACE-ID-UUID",
+				Name:      "OLD-INTERFACE-ID",
+				Type:      "localnet",
+				Addresses: []string{"unknown"},
+				Options: map[string]string{
+					"network_name": types.PhysicalNetworkName,
+				},
+			}
+			// The switch-to-router port already exists with stale content, so
+			// the transaction carries a delete, an update and an insert.
+			staleSwitchToRouterPort := &nbdb.LogicalSwitchPort{
+				UUID:      types.EXTSwitchToGWRouterPrefix + types.GWRouterPrefix + nodeName + "-UUID",
+				Name:      types.EXTSwitchToGWRouterPrefix + types.GWRouterPrefix + nodeName,
+				Type:      "router",
+				Addresses: []string{"00:11:22:33:44:55"},
+				Options: map[string]string{
+					libovsdbops.RouterPort: types.GWRouterToExtSwitchPrefix + types.GWRouterPrefix + nodeName,
+				},
+			}
+			externalSwitch := &nbdb.LogicalSwitch{
+				UUID:  types.ExternalSwitchPrefix + nodeName + "-UUID",
+				Name:  types.ExternalSwitchPrefix + nodeName,
+				Ports: []string{staleLocalnetPort.UUID, staleSwitchToRouterPort.UUID},
+			}
+			fakeOvn.startWithDBSetup(libovsdbtest.TestSetup{
+				NBData: []libovsdbtest.TestData{
+					&nbdb.LogicalSwitch{
+						UUID: types.OVNJoinSwitch + "-UUID",
+						Name: types.OVNJoinSwitch,
+					},
+					staleLocalnetPort,
+					staleSwitchToRouterPort,
+					externalSwitch,
+					expectedOVNClusterRouter,
+					expectedNodeSwitch,
+					expectedClusterLBGroup,
+					expectedSwitchLBGroup,
+					expectedRouterLBGroup,
+				},
+			})
+
+			clusterIPSubnets := ovntest.MustParseIPNets("10.128.0.0/14")
+			hostSubnets := ovntest.MustParseIPNets("10.130.0.0/23")
+			joinLRPIPs := ovntest.MustParseIPNets("100.64.0.3/16")
+			defLRPIPs := ovntest.MustParseIPNets("100.64.0.1/16")
+			l3GatewayConfig := &util.L3GatewayConfig{
+				Mode:           config.GatewayModeShared,
+				ChassisID:      "SYSTEM-ID",
+				BridgeID:       "BRIDGE-ID",
+				InterfaceID:    "INTERFACE-ID",
+				MACAddress:     ovntest.MustParseMAC("11:22:33:44:55:66"),
+				IPAddresses:    ovntest.MustParseIPNets("169.255.33.2/24"),
+				NextHops:       ovntest.MustParseIPs("169.255.33.1"),
+				NodePortEnable: true,
+			}
+			gwConfig := &GatewayConfig{
+				annoConfig:                 l3GatewayConfig,
+				hostSubnets:                hostSubnets,
+				clusterSubnets:             clusterIPSubnets,
+				gwRouterJoinCIDRs:          joinLRPIPs,
+				hostAddrs:                  nil,
+				externalIPs:                extractExternalIPs(l3GatewayConfig),
+				ovnClusterLRPToJoinIfAddrs: defLRPIPs,
+			}
+
+			var err error
+			fakeOvn.controller.defaultCOPPUUID, err = EnsureDefaultCOPP(fakeOvn.nbClient)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			err = newGatewayManager(fakeOvn, nodeName).gatewayInit(
+				nodeName,
+				gwConfig,
+				true,
+			)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			testData := []libovsdbtest.TestData{}
+			skipSnat := false
+			mgmtPortIP := ""
+			expectedDatabaseState := generateGatewayInitExpectedNB(testData, expectedOVNClusterRouter, expectedNodeSwitch,
+				nodeName, clusterIPSubnets, hostSubnets, l3GatewayConfig, joinLRPIPs, defLRPIPs, skipSnat, mgmtPortIP,
+				"1400")
 			gomega.Eventually(fakeOvn.nbClient).Should(libovsdbtest.HaveData(expectedDatabaseState))
 		})
 
@@ -1602,6 +1723,102 @@ var _ = ginkgo.Describe("Gateway Init Operations", func() {
 			expectedDatabaseState = append(expectedDatabaseState, ignoreRoute4)
 			gomega.Eventually(fakeOvn.nbClient).Should(libovsdbtest.HaveData(expectedDatabaseState))
 		})
+
+		ginkgo.It("replaces a per-node-subnet src-ip route with a default route", func() {
+			// Covers the upgrade from the per-node-subnet src-ip route to the
+			// simplified scheme, where a single default route to the gateway
+			// router carries pod egress for the whole zone.
+			joinLRPIPs := ovntest.MustParseIPNets("100.64.0.3/16")
+			hostSubnets := ovntest.MustParseIPNets("10.192.2.0/26")
+			staleRouteName := "staleSrcRoute-UUID"
+			staleRoute := &nbdb.LogicalRouterStaticRoute{
+				UUID:     staleRouteName,
+				Policy:   &nbdb.LogicalRouterStaticRoutePolicySrcIP,
+				IPPrefix: hostSubnets[0].String(),
+				Nexthop:  joinLRPIPs[0].IP.String(),
+			}
+			expectedOVNClusterRouter := &nbdb.LogicalRouter{
+				UUID:         types.OVNClusterRouter + "-UUID",
+				Name:         types.OVNClusterRouter,
+				StaticRoutes: []string{staleRouteName},
+			}
+			expectedNodeSwitch := &nbdb.LogicalSwitch{
+				UUID: nodeName + "-UUID",
+				Name: nodeName,
+			}
+			expectedClusterLBGroup := &nbdb.LoadBalancerGroup{
+				UUID: types.ClusterLBGroupName + "-UUID",
+				Name: types.ClusterLBGroupName,
+			}
+			expectedSwitchLBGroup := &nbdb.LoadBalancerGroup{
+				UUID: types.ClusterSwitchLBGroupName + "-UUID",
+				Name: types.ClusterSwitchLBGroupName,
+			}
+			expectedRouterLBGroup := &nbdb.LoadBalancerGroup{
+				UUID: types.ClusterRouterLBGroupName + "-UUID",
+				Name: types.ClusterRouterLBGroupName,
+			}
+			fakeOvn.startWithDBSetup(libovsdbtest.TestSetup{
+				NBData: []libovsdbtest.TestData{
+					&nbdb.LogicalSwitch{
+						UUID: types.OVNJoinSwitch + "-UUID",
+						Name: types.OVNJoinSwitch,
+					},
+					staleRoute,
+					expectedOVNClusterRouter,
+					expectedNodeSwitch,
+					expectedClusterLBGroup,
+					expectedSwitchLBGroup,
+					expectedRouterLBGroup,
+				},
+			})
+			clusterIPSubnets := ovntest.MustParseIPNets("10.192.0.0/16", "10.220.0.0/16")
+			defLRPIPs := ovntest.MustParseIPNets("100.64.0.1/16")
+			nodeName := "test-node"
+			l3GatewayConfig := &util.L3GatewayConfig{
+				Mode:           config.GatewayModeShared,
+				ChassisID:      "SYSTEM-ID",
+				BridgeID:       "BRIDGE-ID",
+				InterfaceID:    "INTERFACE-ID",
+				MACAddress:     ovntest.MustParseMAC("11:22:33:44:55:66"),
+				IPAddresses:    ovntest.MustParseIPNets("169.255.33.2/24"),
+				NextHops:       ovntest.MustParseIPs("169.255.33.1"),
+				NodePortEnable: true,
+			}
+			gwConfig := &GatewayConfig{
+				annoConfig:                 l3GatewayConfig,
+				hostSubnets:                hostSubnets,
+				clusterSubnets:             clusterIPSubnets,
+				gwRouterJoinCIDRs:          joinLRPIPs,
+				hostAddrs:                  nil,
+				externalIPs:                extractExternalIPs(l3GatewayConfig),
+				ovnClusterLRPToJoinIfAddrs: defLRPIPs,
+			}
+			config.Gateway.DisableSNATMultipleGWs = true
+
+			var err error
+			fakeOvn.controller.defaultCOPPUUID, err = EnsureDefaultCOPP(fakeOvn.nbClient)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to ensure the default COPP")
+
+			err = newGatewayManager(fakeOvn, nodeName).gatewayInit(
+				nodeName,
+				gwConfig,
+				true,
+			)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "gatewayInit failed for node %s", nodeName)
+
+			ginkgo.By("the node subnet src-ip route is replaced by a default route")
+			// generateGatewayInitExpectedNB adds the default route for shared
+			// gateway mode; the stale src-ip route must be gone.
+			expectedOVNClusterRouter.StaticRoutes = []string{}
+			expectedDatabaseState := generateGatewayInitExpectedNB([]libovsdbtest.TestData{},
+				expectedOVNClusterRouter, expectedNodeSwitch, nodeName, clusterIPSubnets, hostSubnets,
+				l3GatewayConfig, joinLRPIPs, defLRPIPs, true, "", "1400")
+			gomega.Eventually(fakeOvn.nbClient).WithTimeout(5*time.Second).
+				Should(libovsdbtest.HaveData(expectedDatabaseState),
+					"the stale %s src-ip route should have been replaced by a default route via %s",
+					hostSubnets[0], joinLRPIPs[0].IP)
+		})
 	})
 
 	ginkgo.Context("Gateway Create Operations Local Gateway Mode", func() {
@@ -2317,7 +2534,6 @@ func newGatewayManager(ovn *FakeOVN, nodeName string) *GatewayManager {
 		controller.nbClient,
 		controller.GetNetInfo(),
 		ovn.watcher,
-		nodecontroller.NewNodeAnnotationCache(),
 		ovn.addressSetManager,
 		WithLoadBalancerGroups(
 			controller.routerLoadBalancerGroupUUID,
@@ -2636,30 +2852,16 @@ var _ = ginkgo.Describe("GetNetworkScopedClusterSubnetSNATMatch", func() {
 	ginkgo.Context("when network is not advertised", func() {
 		ginkgo.It("returns empty match for Layer3 topology", func() {
 			netInfo.topology = types.Layer3Topology
-			match, err := GetNetworkScopedClusterSubnetSNATMatch(fakeOvn.nbClient, netInfo, nodeName, false, utilnet.IPv4, nil)
+			match, err := GetNetworkScopedClusterSubnetSNATMatch(fakeOvn.nbClient, netInfo, false, utilnet.IPv4, nil)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			gomega.Expect(match).To(gomega.BeEmpty())
 		})
 
 		ginkgo.It("returns empty match for Layer2 topology with transit router", func() {
-			originalValue := config.Layer2UsesTransitRouter
-			defer func() { config.Layer2UsesTransitRouter = originalValue }()
-			config.Layer2UsesTransitRouter = true
 			netInfo.topology = types.Layer2Topology
-			match, err := GetNetworkScopedClusterSubnetSNATMatch(fakeOvn.nbClient, netInfo, nodeName, false, utilnet.IPv4, nil)
+			match, err := GetNetworkScopedClusterSubnetSNATMatch(fakeOvn.nbClient, netInfo, false, utilnet.IPv4, nil)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			gomega.Expect(match).To(gomega.BeEmpty())
-		})
-
-		ginkgo.It("returns outport match for Layer2 topology without transit router", func() {
-			originalValue := config.Layer2UsesTransitRouter
-			defer func() { config.Layer2UsesTransitRouter = originalValue }()
-			config.Layer2UsesTransitRouter = false
-			netInfo.topology = types.Layer2Topology
-			match, err := GetNetworkScopedClusterSubnetSNATMatch(fakeOvn.nbClient, netInfo, nodeName, false, utilnet.IPv4, nil)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			expectedMatch := fmt.Sprintf("outport == %q", types.GWRouterToExtSwitchPrefix+netInfo.GetNetworkScopedGWRouterName(nodeName))
-			gomega.Expect(match).To(gomega.Equal(expectedMatch))
 		})
 	})
 
@@ -2677,7 +2879,7 @@ var _ = ginkgo.Describe("GetNetworkScopedClusterSubnetSNATMatch", func() {
 
 				ginkgo.It("returns empty match for Layer3 topology", func() {
 					netInfo.topology = types.Layer3Topology
-					match, err := GetNetworkScopedClusterSubnetSNATMatch(fakeOvn.nbClient, netInfo, nodeName, true, utilnet.IPv4, nil)
+					match, err := GetNetworkScopedClusterSubnetSNATMatch(fakeOvn.nbClient, netInfo, true, utilnet.IPv4, nil)
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 					gomega.Expect(match).To(gomega.BeEmpty())
 				})
@@ -2697,7 +2899,7 @@ var _ = ginkgo.Describe("GetNetworkScopedClusterSubnetSNATMatch", func() {
 				ginkgo.It("returns destination match for Layer3 topology", func() {
 					netInfo.topology = types.Layer3Topology
 					dbIDs := getClusterNodeIPsAddrSetDbIDsForTest()
-					match, err := GetNetworkScopedClusterSubnetSNATMatch(fakeOvn.nbClient, netInfo, nodeName, true, utilnet.IPv4, dbIDs)
+					match, err := GetNetworkScopedClusterSubnetSNATMatch(fakeOvn.nbClient, netInfo, true, utilnet.IPv4, dbIDs)
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 					as, err := addressSetFactory.GetAddressSet(dbIDs)
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -2721,7 +2923,7 @@ var _ = ginkgo.Describe("GetNetworkScopedClusterSubnetSNATMatch", func() {
 			ginkgo.It("returns destination match for Layer3 topology", func() {
 				netInfo.topology = types.Layer3Topology
 				dbIDs := getClusterNodeIPsAddrSetDbIDsForTest()
-				match, err := GetNetworkScopedClusterSubnetSNATMatch(fakeOvn.nbClient, netInfo, nodeName, true, utilnet.IPv4, dbIDs)
+				match, err := GetNetworkScopedClusterSubnetSNATMatch(fakeOvn.nbClient, netInfo, true, utilnet.IPv4, dbIDs)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				as, err := addressSetFactory.GetAddressSet(dbIDs)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -2731,32 +2933,14 @@ var _ = ginkgo.Describe("GetNetworkScopedClusterSubnetSNATMatch", func() {
 			})
 
 			ginkgo.It("returns destination match for Layer2 topology with transit router", func() {
-				originalValue := config.Layer2UsesTransitRouter
-				defer func() { config.Layer2UsesTransitRouter = originalValue }()
-				config.Layer2UsesTransitRouter = true
 				netInfo.topology = types.Layer2Topology
 				dbIDs := getClusterNodeIPsAddrSetDbIDsForTest()
-				match, err := GetNetworkScopedClusterSubnetSNATMatch(fakeOvn.nbClient, netInfo, nodeName, true, utilnet.IPv4, dbIDs)
+				match, err := GetNetworkScopedClusterSubnetSNATMatch(fakeOvn.nbClient, netInfo, true, utilnet.IPv4, dbIDs)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				as, err := addressSetFactory.GetAddressSet(dbIDs)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				v4Hash, _ := as.GetASHashNames()
 				expectedMatch := fmt.Sprintf("ip4.dst == $%s", v4Hash)
-				gomega.Expect(match).To(gomega.Equal(expectedMatch))
-			})
-
-			ginkgo.It("returns outport and destination match for Layer2 topology without transit router", func() {
-				originalValue := config.Layer2UsesTransitRouter
-				defer func() { config.Layer2UsesTransitRouter = originalValue }()
-				config.Layer2UsesTransitRouter = false
-				netInfo.topology = types.Layer2Topology
-				dbIDs := getClusterNodeIPsAddrSetDbIDsForTest()
-				match, err := GetNetworkScopedClusterSubnetSNATMatch(fakeOvn.nbClient, netInfo, nodeName, true, utilnet.IPv4, dbIDs)
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				as, err := addressSetFactory.GetAddressSet(dbIDs)
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				v4Hash, _ := as.GetASHashNames()
-				expectedMatch := fmt.Sprintf("outport == %q && ip4.dst == $%s", types.GWRouterToExtSwitchPrefix+netInfo.GetNetworkScopedGWRouterName(nodeName), v4Hash)
 				gomega.Expect(match).To(gomega.Equal(expectedMatch))
 			})
 		})
@@ -3151,6 +3335,75 @@ var _ = ginkgo.Describe("cleanupStalePodSNATs", func() {
 		}
 		gomega.Eventually(fakeOvn.nbClient).Should(libovsdbtest.HaveData(expectedDB))
 	})
+
+	ginkgo.DescribeTable("cleans up completed pod SNATs without local IPAM ownership", func(layer2 bool, replacementNode string) {
+		config.Gateway.DisableSNATMultipleGWs = true
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+		var netInfo util.NetInfo = &util.DefaultNetInfo{}
+		nadKey := types.DefaultNetworkName
+		podCIDR := "10.128.0.5/24"
+		if layer2 {
+			var err error
+			netInfo, err = util.ParseNADInfo(ovntest.GenerateNAD("bluenet", "rednad", "default",
+				types.Layer2Topology, "100.128.0.0/16", types.NetworkRolePrimary))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			nadKey = "default/rednad"
+			podCIDR = "100.128.0.5/24"
+		}
+		ips := ovntest.MustParseIPNets(podCIDR)
+		completed := ovntest.NewPod("default", "completed", testNode, ips[0].IP.String())
+		completed.UID = "completed"
+		completed.Status.Phase = corev1.PodSucceeded
+		var err error
+		completed.Annotations, err = util.MarshalPodAnnotation(nil, &util.PodAnnotation{
+			IPs: ips, MAC: util.IPAddrToHWAddr(ips[0].IP), Role: types.NetworkRolePrimary,
+		}, nadKey)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		pods := &corev1.PodList{Items: []corev1.Pod{*completed}}
+		if replacementNode != "" {
+			replacement := completed.DeepCopy()
+			replacement.Name, replacement.UID = "replacement", "replacement"
+			replacement.Spec.NodeName = replacementNode
+			replacement.Status.Phase = corev1.PodRunning
+			pods.Items = append(pods.Items, *replacement)
+		}
+		nat := &nbdb.NAT{
+			UUID: "pod-nat-UUID", Type: nbdb.NATTypeSNAT,
+			ExternalIP: "169.255.33.2", LogicalIP: ips[0].IP.String(),
+		}
+		router := &nbdb.LogicalRouter{
+			UUID: "gateway-UUID", Name: netInfo.GetNetworkScopedGWRouterName(testNode), Nat: []string{nat.UUID},
+		}
+		fakeOvn.startWithDBSetup(libovsdbtest.TestSetup{
+			NBData: []libovsdbtest.TestData{router, nat},
+		}, pods)
+		gomega.Expect(fakeOvn.controller.lsManager.GetSwitchSubnets(testNode)).To(gomega.BeEmpty())
+		gw := newGatewayManager(fakeOvn, testNode)
+		gw.netInfo, gw.gwRouterName = netInfo, router.Name
+		gw.getNetworkNameForNADKey = func(key string) string {
+			if key == nadKey {
+				return netInfo.GetNetworkName()
+			}
+			return ""
+		}
+		gomega.Expect(gw.cleanupStalePodSNATs(testNode, ovntest.MustParseIPNets("169.255.33.2/24"), nil)).To(gomega.Succeed())
+		expectedRouter := *router
+		expected := []libovsdbtest.TestData{&expectedRouter}
+		if replacementNode != "" && replacementNode != testNode {
+			expectedRouter.Nat = []string{}
+		} else {
+			expected = append(expected, nat)
+		}
+		gomega.Eventually(fakeOvn.nbClient).Should(libovsdbtest.HaveData(expected))
+	},
+		ginkgo.Entry("default network before pod sync", false, ""),
+		ginkgo.Entry("default network with local IP reuse", false, testNode),
+		ginkgo.Entry("default network with remote IP reuse", false, "other-node"),
+		ginkgo.Entry("Layer2 network", true, ""),
+		ginkgo.Entry("Layer2 network with local IP reuse", true, testNode),
+		ginkgo.Entry("Layer2 network with remote IP reuse", true, "other-node"),
+	)
 
 	ginkgo.It("deletes pod SNAT when DisableSNATMultipleGWs is false", func() {
 		gwRouterName := "GR_" + testNode

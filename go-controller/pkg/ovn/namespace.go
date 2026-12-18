@@ -4,6 +4,7 @@
 package ovn
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -12,28 +13,9 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
-	"github.com/ovn-kubernetes/libovsdb/ovsdb"
-
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	utilerrors "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util/errors"
 )
-
-// addLocalPodToNamespace returns the ops needed to add pod's IP to the
-// namespace's address set and port group.
-func (oc *DefaultNetworkController) addLocalPodToNamespace(ns string, portUUID string) ([]ovsdb.Operation, error) {
-	nsInfo, nsUnlock, err := oc.ensureNamespaceLocked(ns, true, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to ensure namespace locked: %v", err)
-	}
-
-	defer nsUnlock()
-
-	ops, err := oc.addLocalPodToNamespaceLocked(nsInfo, portUUID)
-	if err != nil {
-		return nil, err
-	}
-	return ops, nil
-}
 
 func isNamespaceMulticastEnabled(annotations map[string]string) bool {
 	return annotations[util.NsMulticastAnnotation] == "true"
@@ -58,10 +40,10 @@ func (oc *DefaultNetworkController) AddNamespace(ns *corev1.Namespace) error {
 
 // configureNamespace ensures internal structures are updated based on namespace
 // must be called with nsInfo lock
-func (oc *DefaultNetworkController) configureNamespace(nsInfo *namespaceInfo, ns *corev1.Namespace) error {
+func (oc *DefaultNetworkController) configureNamespace(ctx context.Context, nsInfo *namespaceInfo, ns *corev1.Namespace) error {
 	var errors []error
 
-	if err := oc.configureNamespaceCommon(nsInfo, ns); err != nil {
+	if err := oc.configureNamespaceCommon(ctx, nsInfo, ns); err != nil {
 		errors = append(errors, err)
 	}
 	return utilerrors.Join(errors...)

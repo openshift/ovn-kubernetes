@@ -21,7 +21,6 @@ var (
 			`[Feature:EgressQos]`,
 			`[Feature:ExternalGateway]`,
 			`[Feature:DisablePacketMTUCheck]`,
-			`[Feature:VirtualMachineSupport]`,
 			`[Feature:Interconnect]`,
 			`[Feature:Multicast]`,
 			`[Feature:MultiHoming]`,
@@ -112,6 +111,14 @@ var (
 			// Multiple host-networked external containers with different IP addresses
 			// are needed for these tests. Currently, this is not supported.
 			"e2e egress firewall policy validation with external containers",
+			// Pending to implement virt tests
+			"Kubevirt Virtual Machines with user defined networks and persistent ips",
+			"Kubevirt Virtual Machines IP family validation",
+			"Kubevirt Virtual Machines duplicate addresses validation",
+			"Kubevirt Virtual Machines with default pod network",
+			"Kubevirt Virtual Machines ipv4 subnet exhaustion",
+			"Kubevirt Virtual Machines with kubevirt VM using layer2 UDPN should configure IPv4 and IPv6 using DHCP and NDP",
+			"Kubevirt Virtual Machines with user defined networks with ipamless localnet",
 		},
 		// tests that rely on special configuration that we do not yet support
 		"[Disabled:SpecialConfig]": {},
@@ -143,6 +150,11 @@ var (
 		"[Serial]": {
 			"e2e egress IP validation",
 			"Status manager validation Should validate the egress firewall status when adding a new node zone",
+			"connectivity between client and server pods over localnet, when mac-security",
+		},
+
+		"[Suite:ovn-kubernetes/conformance/serial/virtualization]": {
+			".*Network Segmentation: MAC security.*over localnet.*",
 		},
 		// Tests that don't pass on disconnected, either due to requiring
 		// internet access for GitHub (e.g. many of the s2i builds), or

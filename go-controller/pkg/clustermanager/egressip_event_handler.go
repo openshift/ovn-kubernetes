@@ -4,12 +4,14 @@
 package clustermanager
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 
 	ocpcloudnetworkapi "github.com/openshift/api/cloudnetwork/v1"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	cache "k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
@@ -25,7 +27,7 @@ type egressIPClusterControllerEventHandler struct {
 	objretry.DefaultEventHandler
 	objType  reflect.Type
 	eIPC     *egressIPClusterController
-	syncFunc func([]interface{}) error
+	syncFunc func(context.Context, []interface{}) error
 }
 
 func (h *egressIPClusterControllerEventHandler) FilterOutResource(_ interface{}) bool {
@@ -36,7 +38,7 @@ func (h *egressIPClusterControllerEventHandler) FilterOutResource(_ interface{})
 
 // AddResource adds the specified object to the cluster according to its type and
 // returns the error, if any, yielded during object creation.
-func (h *egressIPClusterControllerEventHandler) AddResource(obj interface{}, _ bool) error {
+func (h *egressIPClusterControllerEventHandler) AddResource(ctx context.Context, obj interface{}, _ bool) error {
 	switch h.objType {
 	case factory.EgressNodeType:
 		node := obj.(*corev1.Node)
@@ -45,37 +47,45 @@ func (h *egressIPClusterControllerEventHandler) AddResource(obj interface{}, _ b
 			return nil
 		}
 
-		// Initialize the allocator on every update,
+		// Initialize the allocator on every add,
 		// ovnkube-node/cloud-network-config-controller will make sure to
 		// annotate the node with the egressIPConfig, but that might have
 		// happened after we processed the ADD for that object, hence keep
 		// retrying for all UPDATEs.
+		// Track all nodes in the allocator cache to avoid churn on label changes;
+		// selector filtering happens in getSortedEgressData at assignment time.
 		if err := h.eIPC.initEgressIPAllocator(node); err != nil {
 			klog.Warningf("Egress node initialization error: %v", err)
-		}
-		nodeEgressLabel := util.GetNodeEgressLabel()
-		nodeLabels := node.GetLabels()
-		_, hasEgressLabel := nodeLabels[nodeEgressLabel]
-		if hasEgressLabel {
-			h.eIPC.setNodeEgressAssignable(node.Name, true)
 		}
 		isReady := h.eIPC.isEgressNodeReady(node)
 		if isReady {
 			h.eIPC.setNodeEgressReady(node.Name, true)
 		}
-		isReachable := h.eIPC.isEgressNodeReachable(node)
-		if hasEgressLabel && isReachable && isReady {
+
+		// Probe reachability only for selector-matched nodes. Unselected nodes
+		// are left alone; the periodic loop / a later match will probe them.
+		selectors := h.eIPC.getEgressIPNodeSelectors()
+		nodeLabels := labels.Set(node.GetLabels())
+		if !selectors.Matches(nodeLabels) {
+			return nil
+		}
+		isReachable := h.eIPC.isEgressNodeReachable(node.Name)
+		if isReachable {
 			h.eIPC.setNodeEgressReachable(node.Name, true)
-			if err := h.eIPC.addEgressNode(node.Name); err != nil {
+		}
+		// Assignment still requires ready, reachable, and usable host-cidrs.
+		// isHostCIDRsReady was set by initEgressIPAllocator.
+		if isReachable && isReady && h.eIPC.isNodeHostCIDRsReady(node.Name) {
+			if err := h.eIPC.addEgressNode(ctx, node.Name); err != nil {
 				return err
 			}
 		}
 	case factory.EgressIPType:
 		eIP := obj.(*egressipv1.EgressIP)
-		return h.eIPC.reconcileEgressIP(nil, eIP)
+		return h.eIPC.reconcileEgressIP(ctx, nil, eIP)
 	case factory.CloudPrivateIPConfigType:
 		cloudPrivateIPConfig := obj.(*ocpcloudnetworkapi.CloudPrivateIPConfig)
-		return h.eIPC.reconcileCloudPrivateIPConfig(nil, cloudPrivateIPConfig)
+		return h.eIPC.reconcileCloudPrivateIPConfig(ctx, nil, cloudPrivateIPConfig)
 	default:
 		return fmt.Errorf("no add function for object type %s", h.objType)
 	}
@@ -84,13 +94,15 @@ func (h *egressIPClusterControllerEventHandler) AddResource(obj interface{}, _ b
 
 // UpdateResource updates the specified object in the cluster to its version in newObj according
 // to its type and returns the error, if any, yielded during the object update.
-// The inRetryCache boolean argument is to indicate if the given resource is in the retryCache or not.
-func (h *egressIPClusterControllerEventHandler) UpdateResource(oldObj, newObj interface{}, _ bool) error {
+// inRetryCache is true when retry is re-delivering a failed update; old/new may then
+// show no diff (e.g. both already missing host-cidrs), so the early-exit below must
+// not skip reconcile — same reason master gated unassignable cleanup on this flag.
+func (h *egressIPClusterControllerEventHandler) UpdateResource(ctx context.Context, oldObj, newObj interface{}, inRetryCache bool) error {
 	switch h.objType {
 	case factory.EgressIPType:
 		oldEIP := oldObj.(*egressipv1.EgressIP)
 		newEIP := newObj.(*egressipv1.EgressIP)
-		return h.eIPC.reconcileEgressIP(oldEIP, newEIP)
+		return h.eIPC.reconcileEgressIP(ctx, oldEIP, newEIP)
 	case factory.EgressNodeType:
 		oldNode := oldObj.(*corev1.Node)
 		newNode := newObj.(*corev1.Node)
@@ -100,77 +112,84 @@ func (h *egressIPClusterControllerEventHandler) UpdateResource(oldObj, newObj in
 			return nil
 		}
 
-		// Initialize the allocator on every update,
-		// ovnkube-node/cloud-network-config-controller will make sure to
-		// annotate the node with the egressIPConfig, but that might have
-		// happened after we processed the ADD for that object, hence keep
-		// retrying for all UPDATEs.
+		// Early exit if nothing egress-relevant changed (filters out heartbeats).
+		// inRetryCache bypasses the filter: a flat old/new diff on retry must still
+		// re-enter init + delete/add so unassignable cleanup can finish.
+		oldNodeLabels := labels.Set(oldNode.GetLabels())
+		newNodeLabels := labels.Set(newNode.GetLabels())
+		labelsChanged := !reflect.DeepEqual(oldNodeLabels, newNodeLabels)
+		isHostCIDRsAltered := util.NodeHostCIDRsAnnotationChanged(oldNode, newNode)
+		isCloudEgressIPConfigAltered := util.CloudEgressIPConfigAnnotationChanged(oldNode, newNode)
+		readinessChanged := h.eIPC.isEgressNodeReady(oldNode) != h.eIPC.isEgressNodeReady(newNode)
+		if !labelsChanged && !readinessChanged && !isHostCIDRsAltered && !isCloudEgressIPConfigAltered && !inRetryCache {
+			return nil
+		}
+		klog.V(5).Infof("Node %s egress-relevant update: labels=%t readiness=%t hostCIDRs=%t cloudConfig=%t",
+			newNode.Name, labelsChanged, readinessChanged, isHostCIDRsAltered, isCloudEgressIPConfigAltered)
+
+		// Update allocator cache (labels, mgmtIPs, egressIPConfig).
 		if err := h.eIPC.initEgressIPAllocator(newNode); err != nil {
 			klog.Warningf("Egress node initialization error: %v", err)
 		}
-		nodeEgressLabel := util.GetNodeEgressLabel()
-		oldLabels := oldNode.GetLabels()
-		newLabels := newNode.GetLabels()
-		_, oldHadEgressLabel := oldLabels[nodeEgressLabel]
-		_, newHasEgressLabel := newLabels[nodeEgressLabel]
-		// If the node is not labeled for egress assignment, just return
-		// directly, we don't really need to set the ready / reachable
-		// status on this node if the user doesn't care about using it.
-		if !oldHadEgressLabel && !newHasEgressLabel {
-			return nil
-		}
-		h.eIPC.setNodeEgressAssignable(newNode.Name, newHasEgressLabel)
-		if oldHadEgressLabel && !newHasEgressLabel {
-			klog.Infof("Node: %s has been un-labeled, deleting it from egress assignment", newNode.Name)
-			return h.eIPC.deleteEgressNode(oldNode.Name)
-		}
-		isOldReady := h.eIPC.isEgressNodeReady(oldNode)
+
+		// Record ready independently of selector matching so a node added or
+		// updated before any EIP selects it still has a fresh flag.
+		// isHostCIDRsReady is already updated by initEgressIPAllocator above.
+		// Reachability is a live probe — only run it for nodes that currently
+		// match a selector.
 		isNewReady := h.eIPC.isEgressNodeReady(newNode)
-		isNewReachable := h.eIPC.isEgressNodeReachable(newNode)
-		isHostCIDRsAltered := util.NodeHostCIDRsAnnotationChanged(oldNode, newNode)
-		isCloudEgressIPConfigAltered := util.CloudEgressIPConfigAnnotationChanged(oldNode, newNode)
 		h.eIPC.setNodeEgressReady(newNode.Name, isNewReady)
-		if !oldHadEgressLabel && newHasEgressLabel {
-			klog.Infof("Node: %s has been labeled, adding it for egress assignment", newNode.Name)
-			if isNewReady && isNewReachable {
-				h.eIPC.setNodeEgressReachable(newNode.Name, isNewReachable)
-				if err := h.eIPC.addEgressNode(newNode.Name); err != nil {
-					return err
-				}
-			} else {
-				klog.Warningf("Node: %s has been labeled, but node is not ready"+
-					" and reachable, cannot use it for egress assignment", newNode.Name)
-			}
+
+		selectors := h.eIPC.getEgressIPNodeSelectors()
+		oldMatchesSelector := selectors.Matches(oldNodeLabels)
+		newMatchesSelector := selectors.Matches(newNodeLabels)
+
+		// Neither old nor new matches any selector — no probe, no assignment.
+		if !oldMatchesSelector && !newMatchesSelector {
 			return nil
 		}
-		if isOldReady == isNewReady && !isHostCIDRsAltered && !isCloudEgressIPConfigAltered {
-			return nil
+
+		// Node stopped matching all selectors — remove from assignment.
+		if oldMatchesSelector && !newMatchesSelector {
+			klog.Infof("Node: %s no longer matches any EgressIP selector, deleting it from egress assignment", newNode.Name)
+			h.eIPC.clearNodeEgressAllocations(newNode.Name)
+			return h.eIPC.deleteEgressNode(ctx, newNode.Name)
 		}
-		if !isNewReady {
-			klog.Warningf("Node: %s is not ready, deleting it from egress assignment", newNode.Name)
-			if err := h.eIPC.deleteEgressNode(newNode.Name); err != nil {
-				return err
-			}
-		} else if isNewReady && isNewReachable {
-			// Build a log message that captures all reasons we are re-evaluating,
-			// so operators can correlate annotation changes with re-assignments even
-			// when multiple conditions change simultaneously.
-			switch {
-			case isCloudEgressIPConfigAltered && isHostCIDRsAltered:
-				klog.Infof("Node: %s cloud egress IP config annotation and host CIDRs changed, re-evaluating egress IP assignments", newNode.Name)
-			case isCloudEgressIPConfigAltered:
-				klog.Infof("Node: %s cloud egress IP config annotation changed, re-evaluating egress IP assignments", newNode.Name)
-			default:
-				klog.Infof("Node: %s is ready and reachable, adding it for egress assignment", newNode.Name)
-			}
+
+		// Node matches at least one selector: optionally probe reachability,
+		// then reconcile via deleteEgressNode + addEgressNode. This handles
+		// all cases uniformly:
+		// - node started matching (was unselected, now selected)
+		// - label change flipped which selectors match
+		// - readiness/host-cidrs/cloud-config changed
+		// The reconcile path (validateEgressIPStatus) re-checks all conditions
+		// and only reassigns as needed.
+		//
+		// Skip the live probe while the node is not ready — assignment still
+		// requires ready&&reachable, and a readiness flip re-enters this path
+		// and probes immediately (no periodic-tick wait).
+		var isNewReachable bool
+		if isNewReady {
+			isNewReachable = h.eIPC.isEgressNodeReachable(newNode.Name)
 			h.eIPC.setNodeEgressReachable(newNode.Name, isNewReachable)
-			if err := h.eIPC.addEgressNode(newNode.Name); err != nil {
+		}
+		if oldMatchesSelector {
+			// Was already matching — delete first to evict stale assignments.
+			if err := h.eIPC.deleteEgressNode(ctx, newNode.Name); err != nil {
 				return err
 			}
 		}
+		if isNewReady && isNewReachable {
+			if err := h.eIPC.addEgressNode(ctx, newNode.Name); err != nil {
+				return err
+			}
+		} else {
+			klog.V(5).Infof("Node: %s matches an EgressIP selector but is not ready/reachable, skipping assignment", newNode.Name)
+		}
+
 		if isHostCIDRsAltered {
-			// we only need to consider EIPs that are assigned to networks that aren't managed by OVN
-			if err := h.eIPC.reconcileSecondaryHostNetworkEIPs(newNode); err != nil {
+			// We only need to consider EIPs that are assigned to networks that aren't managed by OVN.
+			if err := h.eIPC.reconcileSecondaryHostNetworkEIPs(ctx, newNode); err != nil {
 				return fmt.Errorf("failed to reconsider egress IPs that are secondary host networks: %v", err)
 			}
 		}
@@ -178,7 +197,7 @@ func (h *egressIPClusterControllerEventHandler) UpdateResource(oldObj, newObj in
 	case factory.CloudPrivateIPConfigType:
 		oldCloudPrivateIPConfig := oldObj.(*ocpcloudnetworkapi.CloudPrivateIPConfig)
 		newCloudPrivateIPConfig := newObj.(*ocpcloudnetworkapi.CloudPrivateIPConfig)
-		return h.eIPC.reconcileCloudPrivateIPConfig(oldCloudPrivateIPConfig, newCloudPrivateIPConfig)
+		return h.eIPC.reconcileCloudPrivateIPConfig(ctx, oldCloudPrivateIPConfig, newCloudPrivateIPConfig)
 	default:
 		return fmt.Errorf("no update function for object type %s", h.objType)
 	}
@@ -186,11 +205,11 @@ func (h *egressIPClusterControllerEventHandler) UpdateResource(oldObj, newObj in
 
 // DeleteResource deletes the object from the cluster according to the delete logic of its resource type.
 // cachedObj is the internal cache entry for this object, used for now for pods and network policies.
-func (h *egressIPClusterControllerEventHandler) DeleteResource(obj, _ interface{}) error {
+func (h *egressIPClusterControllerEventHandler) DeleteResource(ctx context.Context, obj, _ interface{}) error {
 	switch h.objType {
 	case factory.EgressIPType:
 		eIP := obj.(*egressipv1.EgressIP)
-		return h.eIPC.reconcileEgressIP(eIP, nil)
+		return h.eIPC.reconcileEgressIP(ctx, eIP, nil)
 	case factory.EgressNodeType:
 		node := obj.(*corev1.Node)
 		// EgressIP is not supported on hybrid overlay nodes
@@ -198,25 +217,22 @@ func (h *egressIPClusterControllerEventHandler) DeleteResource(obj, _ interface{
 			return nil
 		}
 		h.eIPC.deleteNodeForEgress(node)
-		nodeEgressLabel := util.GetNodeEgressLabel()
-		nodeLabels := node.GetLabels()
-		_, hasEgressLabel := nodeLabels[nodeEgressLabel]
-		if hasEgressLabel {
-			if err := h.eIPC.deleteEgressNode(node.Name); err != nil {
-				return err
-			}
-		}
-		return nil
+		// Always reconcile EgressIPs assigned to this node, regardless of whether
+		// its current labels still match any selector. deleteEgressNode only acts
+		// on EgressIPs that have a status entry on this node (no-op otherwise), so
+		// gating on current labels buys nothing and could strand stale status when
+		// a node's labels diverged from its recorded assignments before deletion.
+		return h.eIPC.deleteEgressNode(ctx, node.Name)
 	case factory.CloudPrivateIPConfigType:
 		cloudPrivateIPConfig := obj.(*ocpcloudnetworkapi.CloudPrivateIPConfig)
-		return h.eIPC.reconcileCloudPrivateIPConfig(cloudPrivateIPConfig, nil)
+		return h.eIPC.reconcileCloudPrivateIPConfig(ctx, cloudPrivateIPConfig, nil)
 	default:
 		return fmt.Errorf("no delete function for object type %s", h.objType)
 	}
 }
 
-func (h *egressIPClusterControllerEventHandler) SyncFunc(objs []interface{}) error {
-	var syncFunc func([]interface{}) error
+func (h *egressIPClusterControllerEventHandler) SyncFunc(ctx context.Context, objs []interface{}) error {
+	var syncFunc func(context.Context, []interface{}) error
 
 	if h.syncFunc != nil {
 		// syncFunc was provided explicitly
@@ -237,7 +253,7 @@ func (h *egressIPClusterControllerEventHandler) SyncFunc(objs []interface{}) err
 	if syncFunc == nil {
 		return nil
 	}
-	return syncFunc(objs)
+	return syncFunc(ctx, objs)
 }
 
 // getResourceFromInformerCache returns the latest state of the object from the informers cache

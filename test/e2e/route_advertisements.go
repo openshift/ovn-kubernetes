@@ -44,6 +44,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
@@ -60,18 +61,34 @@ import (
 )
 
 const (
-	serverContainerName    = "bgpserver"
-	routerContainerName    = "frr"
-	echoClientPodName      = "echo-client-pod"
-	bgpExternalNetworkName = "bgpnet"
-	netexecPort            = 8080
+	echoClientPodName                       = "echo-client-pod"
+	netexecPort                             = 8080
+	defaultNetworkRouteAdvertisementNameEnv = "OVN_TEST_DEFAULT_NETWORK_RA_NAME"
 )
+
+// Names of the external BGP scaffolding deployed by contrib/kind.sh or
+// contrib/kind-helm.sh. Overridable so that suites can run against clusters
+// whose scaffolding uses non-default names (e.g. the dpu-sim environment,
+// which coexists with a regular kind cluster on the same machine).
+var (
+	bgpExternalServerContainerName = envOrDefault("OVN_TEST_BGP_SERVER_CONTAINER", "bgpserver")
+	routerContainerName            = envOrDefault("OVN_TEST_BGP_ROUTER_CONTAINER", "frr")
+	bgpExternalNetworkName         = envOrDefault("OVN_TEST_BGP_SERVER_NETWORK", "bgpnet")
+)
+
+func defaultNetworkRouteAdvertisementName() string {
+	if name := os.Getenv(defaultNetworkRouteAdvertisementNameEnv); name != "" {
+		return name
+	}
+	return "default"
+}
 
 var _ = ginkgo.Describe("BGP: When default podNetwork is advertised", feature.RouteAdvertisements, func() {
 	var serverContainerIPs []string
 	var frrContainerIPv4, frrContainerIPv6 string
 	var nodes *corev1.NodeList
 	f := wrappedTestFramework("pod2external-route-advertisements")
+	defaultNetworkRAName := defaultNetworkRouteAdvertisementName()
 
 	ginkgo.BeforeEach(func() {
 		serverContainerIPs = getBGPServerContainerIPs(f)
@@ -91,7 +108,7 @@ var _ = ginkgo.Describe("BGP: When default podNetwork is advertised", feature.Ro
 		var err error
 
 		ginkgo.BeforeEach(func() {
-			if !isDefaultNetworkAdvertised() {
+			if !isDefaultNetworkAdvertised(defaultNetworkRAName) {
 				e2eskipper.Skipf(
 					"skipping pod to external server tests when podNetwork is not advertised",
 				)
@@ -134,7 +151,7 @@ var _ = ginkgo.Describe("BGP: When default podNetwork is advertised", feature.Ro
 			bgpNetwork, err := infraprovider.Get().GetNetwork(bgpExternalNetworkName)
 			framework.ExpectNoError(err, "network %s must be available and precreated before test run", bgpExternalNetworkName)
 			externalServerV4CIDR, externalServerV6CIDR, err := bgpNetwork.IPv4IPv6Subnets()
-			framework.ExpectNoError(err, "must get bgpnet subnets")
+			framework.ExpectNoError(err, "must get %s subnets", bgpExternalNetworkName)
 			framework.Logf("the network cidrs to be imported are v4=%s and v6=%s", externalServerV4CIDR, externalServerV6CIDR)
 			for _, node := range nodes.Items {
 				if isIPv4Supported(f.ClientSet) {
@@ -166,7 +183,7 @@ var _ = ginkgo.Describe("BGP: When default podNetwork is advertised", feature.Ro
 			ginkgo.By("routes to the default pod network are advertised to external frr router")
 			// Get the first element in the advertisements array (assuming you want to check the first one)
 			gomega.Eventually(func() string {
-				podNetworkValue, err := e2ekubectl.RunKubectl("", "get", "ra", "default", "--template={{index .spec.advertisements 0}}")
+				podNetworkValue, err := e2ekubectl.RunKubectl("", "get", "ra", defaultNetworkRAName, "--template={{index .spec.advertisements 0}}")
 				if err != nil {
 					return ""
 				}
@@ -174,7 +191,7 @@ var _ = ginkgo.Describe("BGP: When default podNetwork is advertised", feature.Ro
 			}, 5*time.Second, time.Second).Should(gomega.Equal("PodNetwork"))
 
 			gomega.Eventually(func() string {
-				reason, err := e2ekubectl.RunKubectl("", "get", "ra", "default", "-o", "jsonpath={.status.conditions[?(@.type=='Accepted')].reason}")
+				reason, err := e2ekubectl.RunKubectl("", "get", "ra", defaultNetworkRAName, "-o", "jsonpath={.status.conditions[?(@.type=='Accepted')].reason}")
 				if err != nil {
 					return ""
 				}
@@ -253,7 +270,7 @@ var _ = ginkgo.Describe("BGP: When default podNetwork is advertised", feature.Ro
 			bgpNetwork, err := infraprovider.Get().GetNetwork(bgpExternalNetworkName)
 			framework.ExpectNoError(err, "network %s must be available and precreated before test run", bgpExternalNetworkName)
 			externalServerV4CIDR, externalServerV6CIDR, err := bgpNetwork.IPv4IPv6Subnets()
-			framework.ExpectNoError(err, "must get bgpnet subnets")
+			framework.ExpectNoError(err, "must get %s subnets", bgpExternalNetworkName)
 			framework.Logf("the network cidrs to be imported are v4=%s and v6=%s", externalServerV4CIDR, externalServerV6CIDR)
 			for _, node := range nodes.Items {
 				if isIPv4Supported(f.ClientSet) {
@@ -285,7 +302,7 @@ var _ = ginkgo.Describe("BGP: When default podNetwork is advertised", feature.Ro
 			ginkgo.By("routes to the default pod network are advertised to external frr router")
 			// Get the first element in the advertisements array (assuming you want to check the first one)
 			gomega.Eventually(func() string {
-				podNetworkValue, err := e2ekubectl.RunKubectl("", "get", "ra", "default", "--template={{index .spec.advertisements 0}}")
+				podNetworkValue, err := e2ekubectl.RunKubectl("", "get", "ra", defaultNetworkRAName, "--template={{index .spec.advertisements 0}}")
 				if err != nil {
 					return ""
 				}
@@ -293,7 +310,7 @@ var _ = ginkgo.Describe("BGP: When default podNetwork is advertised", feature.Ro
 			}, 5*time.Second, time.Second).Should(gomega.Equal("PodNetwork"))
 
 			gomega.Eventually(func() string {
-				reason, err := e2ekubectl.RunKubectl("", "get", "ra", "default", "-o", "jsonpath={.status.conditions[?(@.type=='Accepted')].reason}")
+				reason, err := e2ekubectl.RunKubectl("", "get", "ra", defaultNetworkRAName, "-o", "jsonpath={.status.conditions[?(@.type=='Accepted')].reason}")
 				if err != nil {
 					return ""
 				}
@@ -472,26 +489,17 @@ var _ = ginkgo.Describe("BGP: When default podNetwork is advertised", feature.Ro
 				return nil
 			}, 30*time.Second, 2*time.Second).Should(gomega.Succeed(), "With default network being advertised initially, pod to second node test failed")
 
-			// defer add default network RA back to restore to the original test setup
-			ra := &rav1.RouteAdvertisements{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "default",
-				},
-				Spec: rav1.RouteAdvertisementsSpec{
-					NetworkSelectors: apitypes.NetworkSelectors{
-						apitypes.NetworkSelector{
-							NetworkSelectionType: apitypes.DefaultNetwork,
-						},
-					},
-					NodeSelector:             metav1.LabelSelector{},
-					FRRConfigurationSelector: metav1.LabelSelector{},
-					Advertisements: []rav1.AdvertisementType{
-						rav1.PodNetwork,
-					},
-				},
-			}
 			raClient, err := raclientset.NewForConfig(f.ClientConfig())
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			originalRA, err := raClient.K8sV1().RouteAdvertisements().Get(context.TODO(), defaultNetworkRAName, metav1.GetOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			// Defer adding the original default-network RA back to restore the original
+			// test setup, including its FRR configuration selector.
+			ra := &rav1.RouteAdvertisements{
+				ObjectMeta: metav1.ObjectMeta{Name: originalRA.Name},
+				Spec:       originalRA.Spec,
+			}
 
 			defer func() {
 				ra, err = raClient.K8sV1().RouteAdvertisements().Create(context.TODO(), ra, metav1.CreateOptions{})
@@ -578,11 +586,11 @@ var _ = ginkgo.Describe("BGP: When default podNetwork is advertised", feature.Ro
 			}()
 
 			ginkgo.By("Delete route advertisement")
-			_, err = e2ekubectl.RunKubectl("", "delete", "ra", "default", "--ignore-not-found=true")
+			_, err = e2ekubectl.RunKubectl("", "delete", "ra", defaultNetworkRAName, "--ignore-not-found=true")
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 			// Make sure default RA is deleted
-			_, err = e2ekubectl.RunKubectl("", "get", "ra", "default")
+			_, err = e2ekubectl.RunKubectl("", "get", "ra", defaultNetworkRAName)
 			gomega.Expect(err).To(gomega.HaveOccurred())
 
 			ginkgo.By("After default network is toggled to unadvertised, run test towards the external agnhost echo server from client pod again, egressing packets should be SNATed to pod's host nodeIP")
@@ -781,10 +789,10 @@ var _ = ginkgo.Describe("BGP: Pod to external server when CUDN network is advert
 		serverContainerIPs = []string{}
 
 		bgpNetwork, err := infraprovider.Get().GetNetwork(bgpExternalNetworkName) // pre-created network
-		framework.ExpectNoError(err, "must get bgpnet network")
-		bgpServer := infraapi.ExternalContainer{Name: serverContainerName}
+		framework.ExpectNoError(err, "must get %s network", bgpExternalNetworkName)
+		bgpServer := infraapi.ExternalContainer{Name: bgpExternalServerContainerName}
 		networkInterface, err := infraprovider.Get().GetExternalContainerNetworkInterface(bgpServer, bgpNetwork)
-		framework.ExpectNoError(err, "container %s attached to network %s must contain network info", serverContainerName, bgpExternalNetworkName)
+		framework.ExpectNoError(err, "container %s attached to network %s must contain network info", bgpExternalServerContainerName, bgpExternalNetworkName)
 		if isIPv4Supported(f.ClientSet) && len(networkInterface.IPv4) > 0 {
 			serverContainerIPs = append(serverContainerIPs, networkInterface.IPv4)
 		}
@@ -808,8 +816,13 @@ var _ = ginkgo.Describe("BGP: Pod to external server when CUDN network is advert
 		gomega.Expect(len(nodes.Items)).To(gomega.BeNumerically(">", 2))
 	})
 
+	ginkgo.It("restores overlay pod SNAT on withdrawal and skips it again while another node is degraded",
+		feature.NetworkSegmentation, ginkgo.SpecTimeout(10*time.Minute), func(ctx ginkgo.SpecContext) {
+			testOverlaySNATRecovery(ctx, f, nodes.Items[:2], frrContainerIPv4, frrContainerIPv6)
+		})
+
 	ginkgo.DescribeTable("Route Advertisements",
-		func(cudnTemplate *udnv1.ClusterUserDefinedNetwork, ra *rav1.RouteAdvertisements) {
+		func(ctx ginkgo.SpecContext, cudnTemplate *udnv1.ClusterUserDefinedNetwork, ra *rav1.RouteAdvertisements) {
 			// set the exact selector
 			cudnTemplate.Spec.NamespaceSelector = metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
 				Key:      "kubernetes.io/metadata.name",
@@ -832,7 +845,7 @@ var _ = ginkgo.Describe("BGP: Pod to external server when CUDN network is advert
 			ginkgo.DeferCleanup(func() {
 				udnClient.K8sV1().ClusterUserDefinedNetworks().Delete(context.TODO(), cUDN.Name, metav1.DeleteOptions{})
 			})
-			gomega.Eventually(clusterUserDefinedNetworkReadyFunc(f.DynamicClient, cUDN.Name), 5*time.Second, time.Second).Should(gomega.Succeed())
+			gomega.Eventually(ctx, clusterUserDefinedNetworkReadyFunc(ctx, f.DynamicClient, cUDN.Name), 5*time.Second, time.Second).Should(gomega.Succeed())
 
 			ginkgo.DeferCleanup(func() {
 				ginkgo.By(fmt.Sprintf("delete pods in %s namespace to unblock CUDN CR & associate NAD deletion", f.Namespace.Name))
@@ -1286,7 +1299,7 @@ var _ = ginkgo.Describe("BGP: When an advertised CUDN network is dynamically all
 		gomega.Expect(len(nodes.Items)).To(gomega.BeNumerically(">", 2))
 	})
 
-	ginkgo.It("is accepted when the network is allocated on a subset of the nodes only", func() {
+	ginkgo.It("is accepted when the network is allocated on a subset of the nodes only", func(ctx ginkgo.SpecContext) {
 		ginkgo.By("create ClusterUserDefinedNetwork")
 		cudnTemplate := &udnv1.ClusterUserDefinedNetwork{
 			ObjectMeta: metav1.ObjectMeta{
@@ -1335,7 +1348,7 @@ var _ = ginkgo.Describe("BGP: When an advertised CUDN network is dynamically all
 		ginkgo.DeferCleanup(func() {
 			udnClient.K8sV1().ClusterUserDefinedNetworks().Delete(context.TODO(), cUDN.Name, metav1.DeleteOptions{})
 		})
-		gomega.Eventually(clusterUserDefinedNetworkReadyFunc(f.DynamicClient, cUDN.Name), 5*time.Second, time.Second).Should(gomega.Succeed())
+		gomega.Eventually(ctx, clusterUserDefinedNetworkReadyFunc(ctx, f.DynamicClient, cUDN.Name), 5*time.Second, time.Second).Should(gomega.Succeed())
 		netName := types.CUDNPrefix + cUDN.Name
 
 		ginkgo.DeferCleanup(func() {
@@ -1388,7 +1401,7 @@ var _ = ginkgo.Describe("BGP: When an advertised CUDN network is dynamically all
 		ginkgo.DeferCleanup(func() { raClient.K8sV1().RouteAdvertisements().Delete(context.TODO(), ra.Name, metav1.DeleteOptions{}) })
 
 		ginkgo.By("ensure the route advertisement is accepted although the network is not allocated on all nodes")
-		gomega.Eventually(routeAdvertisementsReadyFunc(*raClient, ra.Name), 30*time.Second, time.Second).Should(gomega.Succeed())
+		gomega.Eventually(routeAdvertisementsReadyFunc(ctx, *raClient, ra.Name), 30*time.Second, time.Second).Should(gomega.Succeed())
 
 		checkNodeAdvertisedInFRR := func(node corev1.Node) {
 			var podv4CIDR, podv6CIDR string
@@ -1417,7 +1430,7 @@ var _ = ginkgo.Describe("BGP: When an advertised CUDN network is dynamically all
 		framework.ExpectNoError(err)
 		checkNodeAdvertisedInFRR(otherNode)
 
-		gomega.Eventually(routeAdvertisementsReadyFunc(*raClient, ra.Name), 10*time.Second, time.Second).Should(gomega.Succeed(),
+		gomega.Eventually(routeAdvertisementsReadyFunc(ctx, *raClient, ra.Name), 10*time.Second, time.Second).Should(gomega.Succeed(),
 			"the route advertisement must remain accepted")
 	})
 })
@@ -1457,7 +1470,7 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 		var ra *rav1.RouteAdvertisements
 		var hostNetworkPort int
 		ginkgo.Context("", ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
-			ginkgo.BeforeAll(func() {
+			ginkgo.BeforeAll(func(ctx ginkgo.SpecContext) {
 				ginkgo.By("Configuring primary UDN namespaces")
 				var err error
 				// Create namespaces directly via the API instead of f.CreateNamespace()
@@ -1523,8 +1536,8 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 				ginkgo.By("Waiting for networks to be ready")
-				gomega.Eventually(clusterUserDefinedNetworkReadyFunc(f.DynamicClient, cudnA.Name), 5*time.Second, time.Second).Should(gomega.Succeed())
-				gomega.Eventually(clusterUserDefinedNetworkReadyFunc(f.DynamicClient, cudnB.Name), 5*time.Second, time.Second).Should(gomega.Succeed())
+				gomega.Eventually(ctx, clusterUserDefinedNetworkReadyFunc(ctx, f.DynamicClient, cudnA.Name), 5*time.Second, time.Second).Should(gomega.Succeed())
+				gomega.Eventually(ctx, clusterUserDefinedNetworkReadyFunc(ctx, f.DynamicClient, cudnB.Name), 5*time.Second, time.Second).Should(gomega.Succeed())
 
 				ginkgo.By("Selecting 3 schedulable nodes")
 				// bound the node list: network pods are only scheduled on the
@@ -2603,7 +2616,7 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 				),
 			).To(gomega.Succeed())
 			servers = append(servers, agnhostName)
-		case cudnAdvertisedEVPNUnmanagedSharedVTEP, cudnAdvertisedEVPNUnmanagedRandomVTEP:
+		case cudnAdvertisedEVPNUnmanagedSharedVTEP, cudnAdvertisedEVPNUnmanagedRandomVTEP, cudnAdvertisedEVPNOverlappingCIDRSharedVTEP:
 			ginkgo.By("Running an external EVPN network")
 
 			bridgeName := "br" + networkName
@@ -2620,6 +2633,11 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				bgpAlloc.VTEPSubnet = kindV4Subnet
 				vtepName = sharedNodeIPsVTEPName
+				// All networks sharing the same VTEP also share the same bridge and
+				// VXLAN interface on the external FRR; derive names from testName so
+				// every network in the test lands on the same device.
+				bridgeName = "br" + testName
+				vxlanName = "vx" + testName
 			}
 
 			macVRFContainer := infraapi.ExternalContainer{
@@ -2650,6 +2668,7 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 					macVRFNetworkName,
 					&ipVRFContainer,
 					ipVRFNetworkName,
+					networkType == cudnAdvertisedEVPNOverlappingCIDRSharedVTEP,
 				),
 			).To(gomega.Succeed())
 			if networkSpec.EVPN.MACVRF != nil {
@@ -3009,6 +3028,7 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 			var testPod *corev1.Pod
 			var vrfLiteNodeInterfaces map[string]infraapi.NetworkInterface
 			var networkSpec *udnv1.NetworkSpec
+			var testNetworkSpec *udnv1.NetworkSpec
 
 			expectedSNATSourceIP := func(family utilnet.IPFamily, node *corev1.Node) string {
 				ginkgo.GinkgoHelper()
@@ -3029,6 +3049,18 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 				}
 				gomega.Expect(expectedNodeIPs).NotTo(gomega.BeEmpty(), "Expected node %s to have an InternalIP for %v", node.Name, family)
 				return expectedNodeIPs[0]
+			}
+
+			getExternalServerIPForFamily := func(server string, family utilnet.IPFamily) string {
+				ginkgo.GinkgoHelper()
+				bgpServerNetwork, err := infraprovider.Get().GetNetwork(server)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				iface, err := infraprovider.Get().GetExternalContainerNetworkInterface(
+					infraapi.ExternalContainer{Name: server},
+					bgpServerNetwork,
+				)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				return getFirstIPStringOfFamily(family, []string{iface.IPv4, iface.IPv6})
 			}
 
 			getSameNode := func() string {
@@ -3059,6 +3091,7 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 				case networkSpec.Layer2 != nil:
 					networkSpec.Layer2.Subnets = matchL2SubnetsByIPFamilies(ipFamilySet, networkSpec.Layer2.Subnets...)
 				}
+				testNetworkSpec = networkSpec
 
 				testNamespace, externalServers, vrfLiteNodeInterfaces = configureNetworkWithInfra(
 					f,
@@ -3104,14 +3137,7 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 							ginkgo.By("Ensuring a request from the pod can reach the external servers without being SNATed")
 						}
 						for _, externalServer := range externalServers {
-							bgpServerNetwork, err := infraprovider.Get().GetNetwork(externalServer)
-							gomega.Expect(err).NotTo(gomega.HaveOccurred())
-							iface, err := infraprovider.Get().GetExternalContainerNetworkInterface(
-								infraapi.ExternalContainer{Name: externalServer},
-								bgpServerNetwork,
-							)
-							gomega.Expect(err).NotTo(gomega.HaveOccurred())
-							serverIP := getFirstIPStringOfFamily(family, []string{iface.IPv4, iface.IPv6})
+							serverIP := getExternalServerIPForFamily(externalServer, family)
 							gomega.Expect(serverIP).NotTo(gomega.BeEmpty())
 							framework.Logf("Checking request from pod reaches server %q", externalServer)
 							testPodToHostnameAndExpect(testPod, serverIP, externalServer)
@@ -3161,14 +3187,7 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 						}
 						ginkgo.By("Ensuring a request from the external servers can reach the pod")
 						for _, externalServer := range externalServers {
-							bgpServerNetwork, err := infraprovider.Get().GetNetwork(externalServer)
-							gomega.Expect(err).NotTo(gomega.HaveOccurred())
-							iface, err := infraprovider.Get().GetExternalContainerNetworkInterface(
-								infraapi.ExternalContainer{Name: externalServer},
-								bgpServerNetwork,
-							)
-							gomega.Expect(err).NotTo(gomega.HaveOccurred())
-							serverIP := getFirstIPStringOfFamily(family, []string{iface.IPv4, iface.IPv6})
+							serverIP := getExternalServerIPForFamily(externalServer, family)
 							gomega.Expect(serverIP).NotTo(gomega.BeEmpty())
 							podIP, err := getPodAnnotationIPsForPrimaryNetworkByIPFamily(
 								f.ClientSet,
@@ -3210,7 +3229,7 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 						bgpServerNetwork, err := infraprovider.Get().GetNetwork(bgpExternalNetworkName)
 						gomega.Expect(err).NotTo(gomega.HaveOccurred())
 						iface, err := infraprovider.Get().GetExternalContainerNetworkInterface(
-							infraapi.ExternalContainer{Name: serverContainerName},
+							infraapi.ExternalContainer{Name: bgpExternalServerContainerName},
 							bgpServerNetwork,
 						)
 						gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -3238,7 +3257,7 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 						gomega.Expect(err).NotTo(gomega.HaveOccurred())
 						gomega.Expect(podIP).ToNot(gomega.BeEmpty())
 						// using the external server setup for the default network
-						testContainerToClientIPNOK(serverContainerName, podIP)
+						testContainerToClientIPNOK(bgpExternalServerContainerName, podIP)
 					},
 					ginkgo.Entry("When the network is IPv4", utilnet.IPv4),
 					ginkgo.Entry("When the network is IPv6", utilnet.IPv6),
@@ -3355,6 +3374,23 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 						return nil
 					}
 
+					// overlappingSpecGen reuses the tested network's topology and subnets
+					// with fresh VNIs to prove VPN-level isolation with overlapping IP
+					// address space. Only appended to otherNetworksToTest when the outer
+					// tested network is cudnAdvertisedEVPNUnmanagedSharedVTEP, so
+					// testNetworkSpec is guaranteed to have an EVPN config here.
+					overlappingSpecGen := func(_ string, _ string, bgpAlloc allocators.BGPAllocation) *udnv1.NetworkSpec {
+						spec := testNetworkSpec.DeepCopy()
+						if spec.EVPN.MACVRF != nil {
+							spec.EVPN.MACVRF.VNI = int32(bgpAlloc.MACVRFVNI)
+						}
+						if spec.EVPN.IPVRF != nil {
+							spec.EVPN.IPVRF.VNI = int32(bgpAlloc.IPVRFVNI)
+						}
+						spec.EVPN.VTEP = ""
+						return spec
+					}
+
 					otherNetworksToTest := []ginkgo.TableEntry{
 						ginkgo.Entry("Default", defaultNetwork, nilNetworkSpecGen),
 						ginkgo.Entry("Layer 3 CUDN VRF-Lite", cudnAdvertisedVRFLite, layer3NetworkSpecGen),
@@ -3369,6 +3405,11 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 						ginkgo.Entry("Layer 3 CUDN EVPN IP-VRF random VTEP", feature.EVPN, cudnAdvertisedEVPNUnmanagedRandomVTEP, layer3IPVRFNetworkSpecGen),
 						ginkgo.Entry("Layer 2 CUDN EVPN MAC-VRF random VTEP", feature.EVPN, cudnAdvertisedEVPNUnmanagedRandomVTEP, layer2MACVRFNetworkSpecGen),
 						ginkgo.Entry("Layer 2 CUDN EVPN MAC-VRF and IP-VRF random VTEP", feature.EVPN, cudnAdvertisedEVPNUnmanagedRandomVTEP, layer2MACVRFIPVRFNetworkSpecGen),
+					}
+					if testedNetworkType == cudnAdvertisedEVPNUnmanagedSharedVTEP {
+						otherNetworksToTest = append(otherNetworksToTest,
+							ginkgo.Entry("CUDN EVPN overlapping subnet shared VTEP", feature.EVPN, cudnAdvertisedEVPNOverlappingCIDRSharedVTEP, overlappingSpecGen),
+						)
 					}
 
 					ginkgo.DescribeTableSubtree("Of type",
@@ -3386,7 +3427,7 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 
 								otherNetworkSpec := otherNetworkSpecGen(otherUDNIPv4, otherUDNIPv6, otherBGPAlloc)
 								switch {
-								case otherNetworkSpec == nil:
+								case otherNetworkSpec == nil && networkType == defaultNetwork:
 									otherNetworkName = "default"
 								case otherNetworkSpec.Layer3 != nil:
 									otherNetworkSpec.Layer3.Subnets = matchL3SubnetsByIPFamilies(ipFamilySet, otherNetworkSpec.Layer3.Subnets...)
@@ -3479,7 +3520,24 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 											)
 											gomega.Expect(err).NotTo(gomega.HaveOccurred())
 											gomega.Expect(otherPodIP).ToNot(gomega.BeEmpty())
-											testPodToClientIPNOK(testPod, otherPodIP)
+											testPodIP, err := getPodAnnotationIPsForPrimaryNetworkByIPFamily(
+												f.ClientSet,
+												testPod.Namespace,
+												testPod.Name,
+												testNetworkName,
+												family,
+											)
+											gomega.Expect(err).NotTo(gomega.HaveOccurred())
+											gomega.Expect(testPodIP).ToNot(gomega.BeEmpty())
+											if testPodIP == otherPodIP {
+												// Overlapping CUDNs assigned the same IP; verify the tested pod
+												// reaches itself (its own hostname), proving traffic stays within
+												// its own CUDN.
+												framework.Logf("Tested pod and other pod share IP %s; verifying hostname to confirm per-CUDN isolation", otherPodIP)
+												testPodToHostnameAndExpect(testPod, otherPodIP, testPod.Name)
+											} else {
+												testPodToClientIPNOK(testPod, otherPodIP)
+											}
 										},
 									)
 								}
@@ -3500,7 +3558,49 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 											)
 											gomega.Expect(err).NotTo(gomega.HaveOccurred())
 											gomega.Expect(testPodIP).ToNot(gomega.BeEmpty())
-											testPodToClientIPNOK(source, testPodIP)
+											sourcePodIP, err := getPodAnnotationIPsForPrimaryNetworkByIPFamily(
+												f.ClientSet,
+												source.Namespace,
+												source.Name,
+												otherNetworkName,
+												family,
+											)
+											gomega.Expect(err).NotTo(gomega.HaveOccurred())
+											gomega.Expect(sourcePodIP).ToNot(gomega.BeEmpty())
+											if sourcePodIP == testPodIP {
+												// Overlapping CUDNs assigned the same IP; verify the other pod
+												// reaches itself (its own hostname) to confirm per-CUDN isolation.
+												framework.Logf("Other pod %s and tested pod share IP %s; verifying hostname to confirm per-CUDN isolation", source.Name, testPodIP)
+												testPodToHostnameAndExpect(source, testPodIP, source.Name)
+											} else {
+												// Source pod has a different IP from the tested pod. In the
+												// overlapping CIDR case, the source's same-network peer may
+												// share the tested pod's IP. If so, when the source curls
+												// testPodIP, routing within the other network delivers the
+												// packet to that peer — not to the tested pod. Determine
+												// which pod is the peer and check its IP.
+												var peerPod *corev1.Pod
+												if source == otherPodSameNode {
+													peerPod = otherPodDiffNode
+												} else {
+													peerPod = otherPodSameNode
+												}
+												peerPodIP, err := getPodAnnotationIPsForPrimaryNetworkByIPFamily(
+													f.ClientSet,
+													peerPod.Namespace,
+													peerPod.Name,
+													otherNetworkName,
+													family,
+												)
+												gomega.Expect(err).NotTo(gomega.HaveOccurred())
+												gomega.Expect(peerPodIP).ToNot(gomega.BeEmpty())
+												if peerPodIP == testPodIP {
+													framework.Logf("Other network peer pod %s and tested pod share IP %s; verifying pod %s reaches its same-network peer, not the tested pod", peerPod.Name, testPodIP, source.Name)
+													testPodToHostnameAndExpect(source, testPodIP, peerPod.Name)
+												} else {
+													testPodToClientIPNOK(source, testPodIP)
+												}
+											}
 										},
 									)
 								}
@@ -3550,6 +3650,35 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 										},
 									)
 								}
+
+								if networkType == cudnAdvertisedEVPNOverlappingCIDRSharedVTEP &&
+									testNetworkSpec.EVPN != nil && testNetworkSpec.EVPN.MACVRF != nil {
+									// The outer "It can reach external servers on the same network" block already
+									// tests north-south connectivity for the tested network in isolation.
+									// This additional check runs within the "other network is set up" context,
+									// verifying that VNI isolation holds for north-south traffic: even when
+									// the other network shares the same VTEP IP and its MAC-VRF external server
+									// is reachable at the same IP (both networks derive container IPs from the
+									// shared CUDN subnet), the tested pod still reaches only its own external
+									// server (identified by hostname) rather than the other network's.
+									// Only the MAC-VRF server is checked here: it is the only one whose IP is
+									// shared between both networks (secondToLastIP of the CUDN subnet).
+									// IP-VRF containers are allocated from a separate per-network subnet
+									// (bgpAlloc.IPVRFSubnet6), so they have distinct IPs and there is no
+									// shared-IP VNI ambiguity to verify.
+									ginkgo.By("Ensuring the tested network pod reaches its own MAC-VRF external server at the shared IP (north-south VNI isolation)")
+									macVRFServerName := testNetworkName + "-macvrf-agnhost"
+									testForIPFamilies(
+										ipFamilySet,
+										func(family utilnet.IPFamily) {
+											ginkgo.GinkgoHelper()
+											serverIP := getExternalServerIPForFamily(macVRFServerName, family)
+											gomega.Expect(serverIP).NotTo(gomega.BeEmpty())
+											framework.Logf("Ensuring testPod reaches its external server %q at shared IP %s (IPv%v)", macVRFServerName, serverIP, family)
+											testPodToHostnameAndExpect(testPod, serverIP, macVRFServerName)
+										},
+									)
+								}
 							})
 						},
 						otherNetworksToTest,
@@ -3559,6 +3688,128 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 		},
 		networksToTest,
 	)
+
+	// The node annotation is shared by all EVPN networks on that node, so this
+	// test must not overlap other tests that configure or depend on those networks.
+	ginkgo.It("withdraws and restores VTEP advertisements after an invalid node annotation", feature.EVPN, ginkgo.Serial, func() {
+		// configureNetworkWithInfra provisions only IPv4 VTEPs, including for
+		// dual-stack tenant networks; IPv6 VTEP coverage needs infrastructure support.
+		if !ipFamilySet.Has(utilnet.IPv4) {
+			e2eskipper.Skipf("IPv6 VTEPs are not supported")
+		}
+		ctx := context.Background()
+		nodes, err := e2enode.GetReadySchedulableNodes(ctx, f.ClientSet)
+		framework.ExpectNoError(err, "listing nodes for VTEP withdrawal test")
+		if len(nodes.Items) < 2 {
+			e2eskipper.Skipf("VTEP withdrawal test requires two schedulable nodes")
+		}
+		bgpAlloc, err := allocators.AllocateBGP(f, ictx)
+		framework.ExpectNoError(err, "allocating BGP test infrastructure")
+		spec := layer3IPVRFNetworkSpecGen(bgpAlloc.UDNSubnet, bgpAlloc.UDNSubnet6, bgpAlloc)
+		spec.Layer3.Subnets = matchL3SubnetsByIPFamilies(ipFamilySet, spec.Layer3.Subnets...)
+		namespace, _, _ := configureNetworkWithInfra(f, ictx, testBaseName, ipFamilySet,
+			testNetworkName, cudnAdvertisedEVPNUnmanagedRandomVTEP, spec, bgpAlloc)
+		// Keep the network active on both nodes with dynamic UDN allocation.
+		for _, node := range nodes.Items[:2] {
+			e2epod.CreateExecPodOrFail(ctx, f.ClientSet, namespace.Name, "vtep-"+node.Name, func(p *corev1.Pod) {
+				p.Spec.NodeName = node.Name
+			})
+		}
+		raClient, err := raclientset.NewForConfig(f.ClientConfig())
+		framework.ExpectNoError(err, "creating the RouteAdvertisements client")
+		expectRAAccepted := func(description string) {
+			ginkgo.GinkgoHelper()
+			pollCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			gomega.Eventually(pollCtx, routeAdvertisementsReadyFunc(pollCtx, *raClient, testNetworkName)).
+				WithPolling(polling).Should(gomega.Succeed(), description)
+		}
+		expectRAAccepted("waiting for initial RouteAdvertisements acceptance")
+		vtepName := testNetworkName + "-vtep"
+		var original string
+		prefixes := make([]string, 2)
+		gomega.Eventually(func() error {
+			for i, node := range nodes.Items[:2] {
+				current, err := f.ClientSet.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
+				if err != nil {
+					return fmt.Errorf("reading node %s for VTEP prefixes: %w", node.Name, err)
+				}
+				vteps, err := ovnutil.ParseNodeVTEPs(current)
+				if err != nil {
+					return fmt.Errorf("parsing node %s VTEP annotation: %w", node.Name, err)
+				}
+				ips := vteps[vtepName].IPs
+				if len(ips) != 1 || !utilnet.IsIPv4String(ips[0]) {
+					return fmt.Errorf("node %s has no single IPv4 VTEP for %s: %v", node.Name, vtepName, ips)
+				}
+				prefixes[i] = ips[0] + "/32"
+				if i == 0 {
+					original = current.Annotations[ovnutil.OVNNodeVTEPs]
+				}
+			}
+			return nil
+		}, timeout, polling).Should(gomega.Succeed(), "reading both node VTEP prefixes")
+		gomega.Expect(prefixes[0]).NotTo(gomega.Equal(prefixes[1]), "test nodes must have distinct VTEP addresses")
+		checkRoutes := func(targetPresent bool) error {
+			for i, prefix := range prefixes {
+				output, err := infraprovider.Get().ExecExternalContainerCommand(
+					infraapi.ExternalContainer{Name: routerContainerName},
+					[]string{"vtysh", "-c", "show bgp ipv4 unicast " + prefix + " json"})
+				if err != nil {
+					return fmt.Errorf("querying external FRR for VTEP prefix %s: %w", prefix, err)
+				}
+				var route struct {
+					Prefix string            `json:"prefix"`
+					Paths  []json.RawMessage `json:"paths"`
+				}
+				if err := json.Unmarshal([]byte(output), &route); err != nil {
+					return fmt.Errorf("decoding FRR route %s: %w", prefix, err)
+				}
+				present := route.Prefix == prefix && len(route.Paths) > 0
+				if present != (i == 1 || targetPresent) {
+					return fmt.Errorf("unexpected external FRR route for %s: %s", prefix, output)
+				}
+			}
+			return nil
+		}
+		ginkgo.By("observing both nodes' VTEP host routes on external FRR")
+		gomega.Eventually(func() error { return checkRoutes(true) }, timeout, polling).Should(gomega.Succeed(), "waiting for both VTEP routes in external FRR")
+		patchAnnotation := func(value string) error {
+			patch, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{
+				"annotations": map[string]string{ovnutil.OVNNodeVTEPs: value},
+			}})
+			if err != nil {
+				return fmt.Errorf("encoding VTEP annotation patch: %w", err)
+			}
+			_, err = f.ClientSet.CoreV1().Nodes().Patch(ctx, nodes.Items[0].Name, k8stypes.MergePatchType, patch, metav1.PatchOptions{}, "status")
+			if err != nil {
+				return fmt.Errorf("patching node %s VTEP annotation: %w", nodes.Items[0].Name, err)
+			}
+			return nil
+		}
+		ginkgo.DeferCleanup(func() {
+			gomega.Eventually(func() error { return patchAnnotation(original) }, timeout, polling).Should(gomega.Succeed(), "restoring the original annotation during cleanup")
+		})
+		ginkgo.By("applying malformed JSON so node-side repair cannot race withdrawal")
+		framework.ExpectNoError(patchAnnotation("not-json"), "injecting a malformed VTEP annotation")
+		gomega.Eventually(func() error {
+			ra, err := raClient.K8sV1().RouteAdvertisements().Get(ctx, testNetworkName, metav1.GetOptions{})
+			if err != nil {
+				return fmt.Errorf("reading RouteAdvertisements %s after annotation update: %w", testNetworkName, err)
+			}
+			condition := meta.FindStatusCondition(ra.Status.Conditions, "Accepted")
+			if condition == nil || condition.Status != metav1.ConditionFalse ||
+				!strings.Contains(condition.Message, nodes.Items[0].Name) || !strings.Contains(condition.Message, ovnutil.OVNNodeVTEPs) {
+				return fmt.Errorf("waiting for RA to reject node %s: %v", nodes.Items[0].Name, condition)
+			}
+			return checkRoutes(false)
+		}, timeout, polling).Should(gomega.Succeed(), "waiting for RA rejection and route withdrawal")
+		gomega.Consistently(func() error { return checkRoutes(false) }, 5*time.Second, polling).Should(gomega.Succeed(), "the rejected VTEP route must stay withdrawn while the other node remains advertised")
+		ginkgo.By("restoring the annotation and observing the VTEP route return")
+		framework.ExpectNoError(patchAnnotation(original), "restoring the valid VTEP annotation")
+		expectRAAccepted("waiting for RouteAdvertisements acceptance after restoration")
+		gomega.Eventually(func() error { return checkRoutes(true) }, timeout, polling).Should(gomega.Succeed(), "waiting for both VTEP routes to return")
+	})
 
 	ginkgo.DescribeTable("Validates BUM suppression is in effect for L2 EVPN networks",
 		func(bumTestBaseName string, networkSpecGen func(string, string, allocators.BGPAllocation) *udnv1.NetworkSpec) {
@@ -3908,9 +4159,9 @@ func ndpBroadcastNSFilter(targetIP net.IP) string {
 
 // routeAdvertisementsReadyFunc returns a function that checks for the
 // Accepted condition in the provided RouteAdvertisements
-func routeAdvertisementsReadyFunc(c raclientset.Clientset, name string) func() error {
+func routeAdvertisementsReadyFunc(ctx context.Context, c raclientset.Clientset, name string) func() error {
 	return func() error {
-		ra, err := c.K8sV1().RouteAdvertisements().Get(context.Background(), name, metav1.GetOptions{})
+		ra, err := c.K8sV1().RouteAdvertisements().Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			return err
 		}
@@ -4204,13 +4455,14 @@ func runBGPNetworkAndServerWithFRRVRF(
 type networkType string
 
 const (
-	defaultNetwork                        networkType = "DEFAULT"
-	udn                                   networkType = "UDN"
-	cudn                                  networkType = "CUDN"
-	cudnAdvertised                        networkType = "CUDN_ADVERTISED"
-	cudnAdvertisedVRFLite                 networkType = "CUDN_ADVERTISED_VRFLITE"
-	cudnAdvertisedEVPNUnmanagedSharedVTEP networkType = "CUDN_ADVERTISED_EVPN_UNMANAGED_SHARED_VTEP"
-	cudnAdvertisedEVPNUnmanagedRandomVTEP networkType = "CUDN_ADVERTISED_EVPN_UNMANAGED_RANDOM_VTEP"
+	defaultNetwork                              networkType = "DEFAULT"
+	udn                                         networkType = "UDN"
+	cudn                                        networkType = "CUDN"
+	cudnAdvertised                              networkType = "CUDN_ADVERTISED"
+	cudnAdvertisedVRFLite                       networkType = "CUDN_ADVERTISED_VRFLITE"
+	cudnAdvertisedEVPNUnmanagedSharedVTEP       networkType = "CUDN_ADVERTISED_EVPN_UNMANAGED_SHARED_VTEP"
+	cudnAdvertisedEVPNUnmanagedRandomVTEP       networkType = "CUDN_ADVERTISED_EVPN_UNMANAGED_RANDOM_VTEP"
+	cudnAdvertisedEVPNOverlappingCIDRSharedVTEP networkType = "CUDN_ADVERTISED_EVPN_OVERLAPPING_CIDR_SHARED_VTEP"
 )
 
 // createNamespaceWithPrimaryNetworkOfType helper function configures a
@@ -4233,7 +4485,7 @@ func createNamespaceWithPrimaryNetworkOfType(
 	case cudnAdvertised:
 		networkLabels = map[string]string{"advertise": networkName}
 		frrConfigurationLabels = map[string]string{"name": "receive-all"}
-	case cudnAdvertisedVRFLite, cudnAdvertisedEVPNUnmanagedSharedVTEP, cudnAdvertisedEVPNUnmanagedRandomVTEP:
+	case cudnAdvertisedVRFLite, cudnAdvertisedEVPNUnmanagedSharedVTEP, cudnAdvertisedEVPNUnmanagedRandomVTEP, cudnAdvertisedEVPNOverlappingCIDRSharedVTEP:
 		targetVRF = networkName
 		networkLabels = map[string]string{"advertise": networkName}
 		frrConfigurationLabels = map[string]string{"network": networkName}
@@ -4259,7 +4511,7 @@ func createNamespaceWithPrimaryNetworkOfType(
 	}
 
 	err = createUserDefinedNetwork(
-		f,
+		context.Background(), f,
 		ictx,
 		namespace,
 		networkName,
@@ -4277,7 +4529,7 @@ func createNamespaceWithPrimaryNetworkOfType(
 	}
 
 	err = createRouteAdvertisements(
-		f,
+		context.Background(), f,
 		ictx,
 		networkName,
 		targetVRF,
@@ -4292,6 +4544,7 @@ func createNamespaceWithPrimaryNetworkOfType(
 }
 
 func createUserDefinedNetwork(
+	ctx context.Context,
 	f *framework.Framework,
 	ictx infraapi.Context,
 	namespace *corev1.Namespace,
@@ -4357,21 +4610,23 @@ func createUserDefinedNetwork(
 	ok := unstructuredObj.GetObjectKind()
 	ok.SetGroupVersionKind(gvk)
 
-	_, err = client.Create(context.Background(), unstructuredObj, metav1.CreateOptions{})
+	_, err = client.Create(ctx, unstructuredObj, metav1.CreateOptions{})
 	if err != nil {
-		return fmt.Errorf("failed to convert network to unstructured: %w", err)
+		return fmt.Errorf("failed to create network %s: %w", name, err)
 	}
 	ictx.AddCleanUpFn(func() error {
-		return client.Delete(context.Background(), name, metav1.DeleteOptions{})
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		return client.Delete(ctx, name, metav1.DeleteOptions{})
 	})
 	var lastReadyErr error
 	if err := wait.PollUntilContextTimeout(
-		context.Background(),
+		ctx,
 		time.Second,
 		30*time.Second,
 		true,
 		func(ctx context.Context) (bool, error) {
-			lastReadyErr = networkReadyFunc(client, name)()
+			lastReadyErr = networkReadyFunc(ctx, client, name)()
 			return lastReadyErr == nil, nil
 		},
 	); err != nil {
@@ -4385,6 +4640,7 @@ func createUserDefinedNetwork(
 }
 
 func createRouteAdvertisements(
+	ctx context.Context,
 	f *framework.Framework,
 	ictx infraapi.Context,
 	name string,
@@ -4422,21 +4678,28 @@ func createRouteAdvertisements(
 	if err != nil {
 		return fmt.Errorf("failed to create RouteAdvertisements client: %w", err)
 	}
-	_, err = raClient.K8sV1().RouteAdvertisements().Create(context.TODO(), ra, metav1.CreateOptions{})
+	_, err = raClient.K8sV1().RouteAdvertisements().Create(ctx, ra, metav1.CreateOptions{})
 	if err != nil {
 		return fmt.Errorf("failed to create RouteAdvertisements: %w", err)
 	}
 	ictx.AddCleanUpFn(func() error {
-		return raClient.K8sV1().RouteAdvertisements().Delete(context.Background(), name, metav1.DeleteOptions{})
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		err := raClient.K8sV1().RouteAdvertisements().Delete(ctx, name, metav1.DeleteOptions{})
+		if apierrors.IsNotFound(err) {
+			// tolerate tests that delete the RouteAdvertisements themselves
+			return nil
+		}
+		return err
 	})
 	var lastReadyErr error
 	if err := wait.PollUntilContextTimeout(
-		context.Background(),
+		ctx,
 		time.Second,
 		30*time.Second,
 		true,
 		func(ctx context.Context) (bool, error) {
-			lastReadyErr = routeAdvertisementsReadyFunc(*raClient, name)()
+			lastReadyErr = routeAdvertisementsReadyFunc(ctx, *raClient, name)()
 			return lastReadyErr == nil, nil
 		},
 	); err != nil {
@@ -4452,10 +4715,10 @@ func createRouteAdvertisements(
 // getBGPServerContainerIPs retrieves the IP addresses of the BGP server container.
 func getBGPServerContainerIPs(f *framework.Framework) (serverContainerIPs []string) {
 	bgpNetwork, err := infraprovider.Get().GetNetwork(bgpExternalNetworkName) // pre-created network
-	framework.ExpectNoError(err, "must get bgpnet network")
-	bgpServer := infraapi.ExternalContainer{Name: serverContainerName}
+	framework.ExpectNoError(err, "must get %s network", bgpExternalNetworkName)
+	bgpServer := infraapi.ExternalContainer{Name: bgpExternalServerContainerName}
 	networkInterface, err := infraprovider.Get().GetExternalContainerNetworkInterface(bgpServer, bgpNetwork)
-	framework.ExpectNoError(err, "container %s attached to network %s must contain network info", serverContainerName, bgpExternalNetworkName)
+	framework.ExpectNoError(err, "container %s attached to network %s must contain network info", bgpExternalServerContainerName, bgpExternalNetworkName)
 	if isIPv4Supported(f.ClientSet) && len(networkInterface.IPv4) > 0 {
 		serverContainerIPs = append(serverContainerIPs, networkInterface.IPv4)
 	}
@@ -4547,7 +4810,7 @@ func checkRouteInFRR(node corev1.Node, podCIDR, routerContainerName string, isIP
 	}, 30*time.Second).Should(gomega.BeTrue(), "route for %s via %s not found on %s", podCIDR, nodeIP[0], routerContainerName)
 }
 
-func hasRouteInCUDNVRF(node corev1.Node, cudnName, cidr, nextHop string) (bool, error) {
+func hasRouteInCUDNVRF(node corev1.Node, cudnName, cidr string, nextHops ...string) (bool, error) {
 	if len(cudnName) > 15 {
 		return false, fmt.Errorf("CUDN name %q is too long to be used as the Linux VRF device name", cudnName)
 	}
@@ -4566,7 +4829,7 @@ func hasRouteInCUDNVRF(node corev1.Node, cudnName, cidr, nextHop string) (bool, 
 		return false, fmt.Errorf("failed to parse routes from CUDN VRF %s on node %s: %w; output: %s", cudnName, node.Name, err, out)
 	}
 	framework.Logf("Routes in CUDN VRF %s on node %s for %s: %s", cudnName, node.Name, cidr, out)
-	return hasBGPRoute(routes, cidr, nextHop), nil
+	return hasBGPRoute(routes, cidr, nextHops...), nil
 }
 
 type kernelRoute struct {
@@ -4580,22 +4843,24 @@ type kernelRouteNexthop struct {
 	Gateway string `json:"gateway"`
 }
 
-func hasBGPRoute(routes []kernelRoute, cidr, nextHop string) bool {
+func hasBGPRoute(routes []kernelRoute, cidr string, nextHops ...string) bool {
 	for _, route := range routes {
-		if route.Dst == cidr && route.Protocol == "bgp" && routeHasGateway(route, nextHop) {
+		if route.Dst == cidr && route.Protocol == "bgp" && routeHasGateway(route, nextHops...) {
 			return true
 		}
 	}
 	return false
 }
 
-func routeHasGateway(route kernelRoute, nextHop string) bool {
-	if route.Gateway == nextHop {
-		return true
-	}
-	for _, nexthop := range route.Nexthops {
-		if nexthop.Gateway == nextHop {
+func routeHasGateway(route kernelRoute, nextHops ...string) bool {
+	for _, nextHop := range nextHops {
+		if route.Gateway == nextHop {
 			return true
+		}
+		for _, nexthop := range route.Nexthops {
+			if nexthop.Gateway == nextHop {
+				return true
+			}
 		}
 	}
 	return false

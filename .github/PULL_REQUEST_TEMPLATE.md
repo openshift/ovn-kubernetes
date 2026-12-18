@@ -2,7 +2,10 @@
 Please make sure you've read and understood our contributing guidelines;
 https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/CONTRIBUTING.md
 
-** Make sure all your commits include a signature generated with `git commit -s` **
+**Make sure all your commits include a DCO sign-off added with `git commit -s`.**
+
+**If this PR fixes a security vulnerability, do not open it here.** Follow the
+private reporting process in SECURITY.md instead.
 
 All changes must adhere to this template to make it easy for reviewers
 and preserve rationale/history behind every change
@@ -17,6 +20,18 @@ Usage: `Fixes #<issue number>`, or `Fixes (paste link of issue)`.
 _If PR is about `failing-tests or flakes`, please post the related issues/tests in a comment and do not use `Fixes`_*
 -->
 Fixes #
+
+## Release Notes
+<!--
+REQUIRED. Add a short, user-facing release note in the block below describing any
+user-visible change (new/changed/removed flags or APIs, behavior changes,
+deprecations, etc.).
+Write `NONE` if this PR has no user-facing impact (tests, refactors, CI,
+internal-only changes) — `NONE` is a valid entry.
+-->
+```release-note
+NONE
+```
 
 ## Additional Information for reviewers
 <!--

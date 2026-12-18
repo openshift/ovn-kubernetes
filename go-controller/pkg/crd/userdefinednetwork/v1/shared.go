@@ -104,6 +104,7 @@ type Layer3Subnet struct {
 // +kubebuilder:validation:XValidation:rule="has(self.ipam) && has(self.ipam.mode) && self.ipam.mode != 'Enabled' || has(self.subnets)", message="Subnets is required with ipam.mode is Enabled or unset"
 // +kubebuilder:validation:XValidation:rule="!has(self.ipam) || !has(self.ipam.mode) || self.ipam.mode != 'Disabled' || !has(self.subnets)", message="Subnets must be unset when ipam.mode is Disabled"
 // +kubebuilder:validation:XValidation:rule="!has(self.ipam) || !has(self.ipam.mode) || self.ipam.mode != 'Disabled' || self.role == 'Secondary'", message="Disabled ipam.mode is only supported for Secondary network"
+// +kubebuilder:validation:XValidation:rule="!has(self.ipam) || !has(self.ipam.mode) || self.ipam.mode != 'DHCP'", message="DHCP ipam.mode is not supported for Layer2 topology, use Localnet topology instead"
 // +kubebuilder:validation:XValidation:rule="!has(self.joinSubnets) || has(self.role) && self.role == 'Primary'", message="JoinSubnets is only supported for Primary network"
 // +kubebuilder:validation:XValidation:rule="!has(self.subnets) || !has(self.mtu) || !self.subnets.exists_one(i, isCIDR(i) && cidr(i).ip().family() == 6) || self.mtu >= 1280", message="MTU should be greater than or equal to 1280 when IPv6 subnet is used"
 // +kubebuilder:validation:XValidation:rule="!has(self.defaultGatewayIPs) || has(self.role) && self.role == 'Primary'", message="defaultGatewayIPs is only supported for Primary network"
@@ -119,6 +120,8 @@ type Layer3Subnet struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.infrastructureSubnets) || !has(self.reservedSubnets) || self.infrastructureSubnets.all(infra, !self.reservedSubnets.exists(reserved, cidr(infra).containsCIDR(reserved) || cidr(reserved).containsCIDR(infra)))", message="infrastructureSubnets and reservedSubnets must not overlap"
 // +kubebuilder:validation:XValidation:rule="!has(self.infrastructureSubnets) || self.infrastructureSubnets.all(s, isCIDR(s) && cidr(s) == cidr(s).masked())", message="infrastructureSubnets must be a masked network address (no host bits set)"
 // +kubebuilder:validation:XValidation:rule="!has(self.reservedSubnets) || self.reservedSubnets.all(s, isCIDR(s) && cidr(s) == cidr(s).masked())", message="reservedSubnets must be a masked network address (no host bits set)"
+// +kubebuilder:validation:XValidation:rule="!has(self.macSecurity) || self.macSecurity.mode != 'Disabled' || self.role == 'Secondary'", message="macSecurity.mode Disabled is only supported for Secondary networks"
+// +kubebuilder:validation:XValidation:rule="!has(self.macSecurity) || self.macSecurity.mode != 'Disabled' || (has(self.ipam) && has(self.ipam.mode) && self.ipam.mode == 'Disabled')", message="macSecurity.mode Disabled requires ipam.mode to be Disabled"
 type Layer2Config struct {
 	// Role describes the network role in the pod.
 	//
@@ -199,6 +202,11 @@ type Layer2Config struct {
 	// IPAM section contains IPAM-related configuration for the network.
 	// +optional
 	IPAM *IPAMConfig `json:"ipam,omitempty"`
+
+	// macSecurity configures MAC spoof protection on the network's logical switch ports.
+	//
+	// +optional
+	MACSecurity *MACSecurityConfig `json:"macSecurity,omitempty"`
 }
 
 // +kubebuilder:validation:XValidation:rule="!has(self.lifecycle) || self.lifecycle != 'Persistent' || !has(self.mode) || self.mode == 'Enabled'", message="lifecycle Persistent is only supported when ipam.mode is Enabled"
@@ -207,6 +215,10 @@ type IPAMConfig struct {
 	// Mode controls how much of the IP configuration will be managed by OVN.
 	// `Enabled` means OVN-Kubernetes will apply IP configuration to the SDN infrastructure and it will also assign IPs
 	// from the selected subnet to the individual pods.
+	// `DHCP` delegates IP assignment to a DHCP server reachable on the physical network; OVN-Kubernetes
+	// does not allocate addresses. Lease acquisition depends on the workload type: regular pods use the
+	// DHCP CNI plugin on the node, while KubeVirt virtual machines run a DHCP client inside the guest OS.
+	// Only supported for Localnet Secondary networks, and currently only for IPv4.
 	// `Disabled` means OVN-Kubernetes will only assign MAC addresses and provide layer 2 communication, letting users
 	// configure IP addresses for the pods.
 	// `Disabled` is only available for Secondary networks.
@@ -226,12 +238,13 @@ type IPAMConfig struct {
 	Lifecycle NetworkIPAMLifecycle `json:"lifecycle,omitempty"`
 }
 
-// +kubebuilder:validation:Enum=Enabled;Disabled
+// +kubebuilder:validation:Enum=Enabled;Disabled;DHCP
 type IPAMMode string
 
 const (
 	IPAMEnabled  IPAMMode = "Enabled"
 	IPAMDisabled IPAMMode = "Disabled"
+	IPAMDHCP     IPAMMode = "DHCP"
 )
 
 type NetworkRole string
@@ -262,3 +275,24 @@ type IP string
 // +kubebuilder:validation:MaxItems=2
 // +kubebuilder:validation:XValidation:rule="size(self) != 2 || !isIP(self[0]) || !isIP(self[1]) || ip(self[0]).family() != ip(self[1]).family()", message="When 2 IPs are set, they must be from different IP families"
 type DualStackIPs []IP
+
+// +kubebuilder:validation:Enum=Enabled;Disabled
+type MACSecurityMode string
+
+const (
+	MACSecurityEnabled  MACSecurityMode = "Enabled"
+	MACSecurityDisabled MACSecurityMode = "Disabled"
+)
+
+// MACSecurityConfig configures MAC spoof protection behavior.
+type MACSecurityConfig struct {
+	// mode controls the MAC spoof protection enforcement posture.
+	// `Enabled` (default) restricts traffic to assigned addresses.
+	// `Disabled` removes all MAC spoof protection restrictions and enables unknown MAC address
+	// handling for nested virtualization and NFV use cases.
+	// Only `Disabled` requires ipam.mode to be Disabled.
+	//
+	// +kubebuilder:validation:Required
+	// +required
+	Mode MACSecurityMode `json:"mode"`
+}

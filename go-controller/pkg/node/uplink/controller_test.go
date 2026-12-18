@@ -7,12 +7,14 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/k8snetworkplumbingwg/sriovnet"
 	"github.com/onsi/gomega"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -21,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/ptr"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	controllerutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controller"
@@ -80,7 +83,9 @@ func TestIsDefaultRoute(t *testing.T) {
 
 func TestNodeNeedsUpdate(t *testing.T) {
 	g := gomega.NewWithT(t)
-	controller := &Controller{nodeName: "node-a"}
+	controller := &Controller{
+		nodeName: "node-a",
+	}
 	localNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}}
 	remoteNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}}
 
@@ -269,13 +274,17 @@ func newDPUBridgeResolverHarness(t *testing.T) defaultOVSBridgeResolver {
 		&vswitchd.Port{UUID: "pf0hpf-port-uuid", Name: "pf0hpf", Interfaces: []string{"pf0hpf-iface-uuid"}},
 		&vswitchd.Interface{UUID: "pf0hpf-iface-uuid", Name: "pf0hpf", Type: "system"},
 
-		&vswitchd.Bridge{UUID: "br-vm-uuid", Name: "br-vm", Ports: []string{"p1-port-uuid", "pf0vf0-port-uuid", "pf0vf7-port-uuid"}},
+		&vswitchd.Bridge{UUID: "br-vm-uuid", Name: "br-vm", Ports: []string{"p1-port-uuid", "pf0vf0-port-uuid", "pf0vf7-port-uuid", "pf0vf5-port-uuid", "pf0vf6-port-uuid"}},
 		&vswitchd.Port{UUID: "p1-port-uuid", Name: "p1", Interfaces: []string{"p1-iface-uuid"}},
 		&vswitchd.Interface{UUID: "p1-iface-uuid", Name: "p1", Type: "system"},
 		&vswitchd.Port{UUID: "pf0vf0-port-uuid", Name: "pf0vf0", Interfaces: []string{"pf0vf0-iface-uuid"}},
 		&vswitchd.Interface{UUID: "pf0vf0-iface-uuid", Name: "pf0vf0", Type: "system"},
 		&vswitchd.Port{UUID: "pf0vf7-port-uuid", Name: "pf0vf7", Interfaces: []string{"pf0vf7-iface-uuid"}},
 		&vswitchd.Interface{UUID: "pf0vf7-iface-uuid", Name: "pf0vf7", Type: "system"},
+		&vswitchd.Port{UUID: "pf0vf5-port-uuid", Name: "pf0vf5", Interfaces: []string{"pf0vf5-iface-uuid"}},
+		&vswitchd.Interface{UUID: "pf0vf5-iface-uuid", Name: "pf0vf5", Type: "system"},
+		&vswitchd.Port{UUID: "pf0vf6-port-uuid", Name: "pf0vf6", Interfaces: []string{"pf0vf6-iface-uuid"}},
+		&vswitchd.Interface{UUID: "pf0vf6-iface-uuid", Name: "pf0vf6", Type: "system"},
 	}
 	ovsClient, testCtx, err := libovsdbtest.NewOVSTestHarness(libovsdbtest.TestSetup{OVSData: ovsData})
 	g.Expect(err).NotTo(gomega.HaveOccurred())
@@ -298,20 +307,43 @@ func newDPUBridgeResolverHarness(t *testing.T) defaultOVSBridgeResolver {
 		Return(sriovnet.PortFlavour(sriovnet.PORT_FLAVOUR_PCI_PF), nil).Maybe()
 	sriovOps.On("GetDevlinkPortFunctionMacAddress", "pf0hpf").
 		Return(ovntest.MustParseMAC(dpuHostPFMAC), nil).Maybe()
-	for rep, mac := range map[string]string{"pf0vf0": dpuHostVF0MAC, "pf0vf7": dpuHostVF7MAC} {
+	for rep, mac := range map[string]string{"pf0vf0": dpuHostVF0MAC, "pf0vf7": dpuHostVF7MAC, "pf1vf0": dpuHostPF1VF0MAC} {
 		sriovOps.On("GetRepresentorPortFlavour", rep).
 			Return(sriovnet.PortFlavour(sriovnet.PORT_FLAVOUR_PCI_VF), nil).Maybe()
 		sriovOps.On("GetDevlinkPortFunctionMacAddress", rep).
 			Return(ovntest.MustParseMAC(mac), nil).Maybe()
 	}
+	sriovOps.On("GetVfRepresentorDPU", "0", "0").Return("pf0vf0", nil).Maybe()
+	sriovOps.On("GetVfRepresentorDPU", "0", "7").Return("pf0vf7", nil).Maybe()
+	// pf0vf5 and pf0vf6 model hardware that leaves representor function MACs
+	// unset: devlink reports all zeroes for one and an error for the other.
+	sriovOps.On("GetVfRepresentorDPU", "0", "5").Return("pf0vf5", nil).Maybe()
+	sriovOps.On("GetVfRepresentorDPU", "0", "6").Return("pf0vf6", nil).Maybe()
+	sriovOps.On("GetRepresentorPortFlavour", "pf0vf5").
+		Return(sriovnet.PortFlavour(sriovnet.PORT_FLAVOUR_PCI_VF), nil).Maybe()
+	sriovOps.On("GetDevlinkPortFunctionMacAddress", "pf0vf5").
+		Return(net.HardwareAddr{0, 0, 0, 0, 0, 0}, nil).Maybe()
+	sriovOps.On("GetRepresentorPortFlavour", "pf0vf6").
+		Return(sriovnet.PortFlavour(sriovnet.PORT_FLAVOUR_PCI_VF), nil).Maybe()
+	sriovOps.On("GetDevlinkPortFunctionMacAddress", "pf0vf6").
+		Return(nil, fmt.Errorf("devlink port has no function attributes")).Maybe()
+	sriovOps.On("GetPfRepresentorDPU", "0").Return("pf0hpf", nil).Maybe()
+	// VF9 does not exist; PF1 VF0 has a representor not attached to any
+	// bridge; PF1 itself has no representor.
+	sriovOps.On("GetVfRepresentorDPU", "0", "9").
+		Return("", fmt.Errorf("vf representor not found")).Maybe()
+	sriovOps.On("GetVfRepresentorDPU", "1", "0").Return("pf1vf0", nil).Maybe()
+	sriovOps.On("GetPfRepresentorDPU", "1").
+		Return("", fmt.Errorf("pf representor not found")).Maybe()
 
 	return defaultOVSBridgeResolver{ovsClient: ovsClient}
 }
 
 const (
-	dpuHostPFMAC  = "00:73:58:6d:a1:b3"
-	dpuHostVF0MAC = "00:07:3d:f2:76:4a"
-	dpuHostVF7MAC = "00:07:3d:f2:76:51"
+	dpuHostPFMAC     = "00:73:58:6d:a1:b3"
+	dpuHostVF0MAC    = "00:07:3d:f2:76:4a"
+	dpuHostVF7MAC    = "00:07:3d:f2:76:51"
+	dpuHostPF1VF0MAC = "00:07:3d:f2:76:60"
 )
 
 func TestResolveByHostMACSucceeds(t *testing.T) {
@@ -417,6 +449,104 @@ func TestResolveByHostMACReportsBridgeNotFound(t *testing.T) {
 		"the total miss must surface as BridgeNotFound")
 }
 
+func TestResolveByHostFunctionSucceeds(t *testing.T) {
+	tests := []struct {
+		name           string
+		details        *uplinkv1alpha1.HostFunction
+		hostMAC        string
+		expectedBridge string
+		description    string
+	}{
+		{
+			name:           "VF representor",
+			details:        &uplinkv1alpha1.HostFunction{PFID: 0, VFID: ptr.To(int32(0))},
+			hostMAC:        dpuHostVF0MAC,
+			expectedBridge: "br-vm",
+			description:    "the VF0 representor pf0vf0 is attached to br-vm",
+		},
+		{
+			name:           "correct VF on a shared bridge",
+			details:        &uplinkv1alpha1.HostFunction{PFID: 0, VFID: ptr.To(int32(7))},
+			hostMAC:        dpuHostVF7MAC,
+			expectedBridge: "br-vm",
+			description:    "pf0vf7 shares br-vm with pf0vf0 and the physical port p1",
+		},
+		{
+			name:           "PF representor",
+			details:        &uplinkv1alpha1.HostFunction{PFID: 0},
+			hostMAC:        dpuHostPFMAC,
+			expectedBridge: "br-host",
+			description:    "the PF representor pf0hpf is attached to br-host",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+			config.OvnKubeNode.Mode = ovntypes.NodeModeDPU
+
+			resolver := newDPUBridgeResolverHarness(t)
+
+			bridgeName, err := resolver.ResolveByHostFunction(
+				tt.details, ovntest.MustParseMAC(tt.hostMAC), "node-a")
+			g.Expect(err).NotTo(gomega.HaveOccurred(), "resolving the %s host function must succeed", tt.name)
+			g.Expect(bridgeName).To(gomega.Equal(tt.expectedBridge), tt.description)
+		})
+	}
+}
+
+func TestResolveByHostFunctionReportsBridgeNotFound(t *testing.T) {
+	tests := []struct {
+		name        string
+		details     *uplinkv1alpha1.HostFunction
+		hostMAC     string
+		description string
+	}{
+		{
+			name:        "VF representor lookup fails",
+			details:     &uplinkv1alpha1.HostFunction{PFID: 0, VFID: ptr.To(int32(9))},
+			hostMAC:     dpuHostVF0MAC,
+			description: "a VF with no DPU representor must not resolve to a bridge",
+		},
+		{
+			name:        "PF representor lookup fails",
+			details:     &uplinkv1alpha1.HostFunction{PFID: 1},
+			hostMAC:     dpuHostPFMAC,
+			description: "a PF with no DPU representor must not resolve to a bridge",
+		},
+		{
+			name:        "representor not attached to a bridge",
+			details:     &uplinkv1alpha1.HostFunction{PFID: 1, VFID: ptr.To(int32(0))},
+			hostMAC:     dpuHostPF1VF0MAC,
+			description: "a representor outside any OVS bridge must not resolve to a bridge",
+		},
+		{
+			// The indices resolve an existing representor, but its host-side
+			// peer is not the published MAC: they identify some other host
+			// function, e.g. a VF of a second, non-DPU SR-IOV NIC.
+			name:        "representor peer MAC does not match the published MAC",
+			details:     &uplinkv1alpha1.HostFunction{PFID: 0, VFID: ptr.To(int32(0))},
+			hostMAC:     dpuHostVF7MAC,
+			description: "a representor peering with a different host MAC must not resolve to a bridge",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+			config.OvnKubeNode.Mode = ovntypes.NodeModeDPU
+
+			resolver := newDPUBridgeResolverHarness(t)
+
+			_, err := resolver.ResolveByHostFunction(
+				tt.details, ovntest.MustParseMAC(tt.hostMAC), "node-a")
+			g.Expect(err).To(gomega.HaveOccurred(), tt.description)
+			g.Expect(discoveryReason(err)).To(gomega.Equal(uplinkv1alpha1.UplinkStateReasonBridgeNotFound),
+				"the failure must surface as BridgeNotFound")
+		})
+	}
+}
+
 func TestBridgeUplinkIgnoresHostRepresentorsOnDPU(t *testing.T) {
 	g := gomega.NewWithT(t)
 	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
@@ -515,7 +645,7 @@ func TestNodeUplinkControllerPublishesResolvedState(t *testing.T) {
 		newUplinkState("br-blue.node-a", "br-blue", "node-a"),
 	)
 
-	g.Expect(controller.reconcileUplinkState("br-blue.node-a")).To(gomega.Succeed())
+	g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(gomega.Succeed())
 
 	state := getUplinkState(g, client, "br-blue.node-a")
 	g.Expect(state.Status.Type).To(gomega.Equal(uplinkv1alpha1.UplinkTypeOVSBridge))
@@ -568,7 +698,7 @@ func TestNodeUplinkControllerRejectsDefaultGatewayBridge(t *testing.T) {
 				state,
 			)
 
-			g.Expect(controller.reconcileUplinkState("br-blue.node-a")).To(
+			g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(
 				gomega.MatchError(gomega.ContainSubstring("default shared gateway bridge br-default")))
 
 			state = getUplinkState(g, client, "br-blue.node-a")
@@ -735,7 +865,7 @@ func TestNodeUplinkControllerPreservesGatewayReadyCondition(t *testing.T) {
 		state,
 	)
 
-	g.Expect(controller.reconcileUplinkState("br-blue.node-a")).To(gomega.Succeed())
+	g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(gomega.Succeed())
 
 	state = getUplinkState(g, client, "br-blue.node-a")
 	g.Expect(state.Status.OVSBridge.Name).To(gomega.Equal("br-blue"))
@@ -767,7 +897,7 @@ func TestNodeUplinkControllerReportsHostInterfaceFailure(t *testing.T) {
 		newUplinkState("br-blue.node-a", "br-blue", "node-a"),
 	)
 
-	g.Expect(controller.reconcileUplinkState("br-blue.node-a")).To(
+	g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(
 		gomega.MatchError(discoveryErr))
 
 	state := getUplinkState(g, client, "br-blue.node-a")
@@ -799,7 +929,7 @@ func TestNodeUplinkControllerReportsBridgeUplinkFailure(t *testing.T) {
 		newUplinkState("br-blue.node-a", "br-blue", "node-a"),
 	)
 
-	g.Expect(controller.reconcileUplinkState("br-blue.node-a")).To(
+	g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(
 		gomega.MatchError(bridgeUplinkErr))
 
 	state := getUplinkState(g, client, "br-blue.node-a")
@@ -824,7 +954,7 @@ func TestNodeUplinkControllerRejectsBridgeUplinkAsHostInterface(t *testing.T) {
 		newUplinkState("br-blue.node-a", "br-blue", "node-a"),
 	)
 
-	g.Expect(controller.reconcileUplinkState("br-blue.node-a")).To(
+	g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(
 		gomega.MatchError(gomega.ContainSubstring("physical uplink port for OVS bridge br-blue")))
 
 	state := getUplinkState(g, client, "br-blue.node-a")
@@ -836,10 +966,471 @@ func TestNodeUplinkControllerRejectsBridgeUplinkAsHostInterface(t *testing.T) {
 	)))
 }
 
+func TestNodeUplinkControllerRepollsWhileDefaultGatewaysMissing(t *testing.T) {
+	hostState := &hostInterfaceState{
+		macAddress:  net.HardwareAddr{0x02, 0x42, 0xac, 0x12, 0x00, 0x02},
+		ipAddresses: []*net.IPNet{ovntest.MustParseIPNet("192.0.2.10/24")},
+	}
+
+	// Discovery without default gateways publishes success — networks that
+	// import their routes over BGP run without a default gateway — and
+	// schedules a delayed rediscovery (not an error, to keep the logs
+	// quiet) that keeps re-polling the host routes until a gateway appears.
+	t.Run("full mode", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+		g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+		config.OvnKubeNode.Mode = ovntypes.NodeModeFull
+
+		controller, client := newTestController(t,
+			fakeHostDiscoverer{state: hostState},
+			fakeBridgeResolver{bridgeName: "br-blue", bridgeUplink: "eth0"},
+			newNode("node-a", map[string]string{"role": "blue"}),
+			newUplink("br-blue", "role", "blue", "breth0"),
+			newUplinkState("br-blue.node-a", "br-blue", "node-a"),
+		)
+
+		g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(gomega.Succeed())
+		g.Expect(controller.uplinkStateController.(*controllerutil.FakeController).Reconciles).To(
+			gomega.ConsistOf("After:br-blue.node-a"), "expected a delayed rediscovery")
+
+		state := getUplinkState(g, client, "br-blue.node-a")
+		g.Expect(state.Status.MACAddress).To(gomega.Equal(uplinkv1alpha1.MACAddress("02:42:ac:12:00:02")))
+		g.Expect(state.Status.IPAddresses).To(gomega.Equal([]uplinkv1alpha1.IPAddressCIDR{"192.0.2.10/24"}))
+		g.Expect(state.Status.DefaultGateways).To(gomega.BeEmpty())
+		g.Expect(state.Status.OVSBridge.Name).To(gomega.Equal("br-blue"))
+		g.Expect(state.Status.Conditions).To(gomega.ContainElement(gomega.And(
+			gomega.HaveField("Type", uplinkv1alpha1.UplinkStateConditionResolved),
+			gomega.HaveField("Status", metav1.ConditionTrue),
+			gomega.HaveField("Reason", uplinkv1alpha1.UplinkStateReasonResolved),
+		)))
+	})
+
+	t.Run("DPU-host mode", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+		g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+		config.OvnKubeNode.Mode = ovntypes.NodeModeDPUHost
+
+		controller, client := newTestController(t,
+			fakeHostDiscoverer{state: hostState},
+			failingBridgeResolver{t: t},
+			newNode("node-a", map[string]string{"role": "blue"}),
+			newUplink("br-blue", "role", "blue", "breth0"),
+			newUplinkState("br-blue.node-a", "br-blue", "node-a"),
+		)
+
+		g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(gomega.Succeed())
+		g.Expect(controller.uplinkStateController.(*controllerutil.FakeController).Reconciles).To(
+			gomega.ConsistOf("After:br-blue.node-a"), "expected a delayed rediscovery")
+
+		state := getUplinkState(g, client, "br-blue.node-a")
+		g.Expect(state.Status.MACAddress).To(gomega.Equal(uplinkv1alpha1.MACAddress("02:42:ac:12:00:02")))
+		g.Expect(state.Status.IPAddresses).To(gomega.Equal([]uplinkv1alpha1.IPAddressCIDR{"192.0.2.10/24"}))
+		g.Expect(state.Status.DefaultGateways).To(gomega.BeEmpty())
+		g.Expect(state.Status.Conditions).To(gomega.ContainElement(gomega.And(
+			gomega.HaveField("Type", uplinkv1alpha1.UplinkStateConditionHostDataReady),
+			gomega.HaveField("Status", metav1.ConditionTrue),
+			gomega.HaveField("Reason", uplinkv1alpha1.UplinkStateReasonHostDataDiscovered),
+		)))
+	})
+
+	// A family with an address but no gateway keeps re-polling even when
+	// the other family's gateway is present.
+	t.Run("dual stack with one missing family", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+		g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+		config.OvnKubeNode.Mode = ovntypes.NodeModeFull
+
+		controller, client := newTestController(t,
+			fakeHostDiscoverer{state: &hostInterfaceState{
+				macAddress: net.HardwareAddr{0x02, 0x42, 0xac, 0x12, 0x00, 0x02},
+				ipAddresses: []*net.IPNet{
+					ovntest.MustParseIPNet("192.0.2.10/24"),
+					ovntest.MustParseIPNet("2001:db8::10/64"),
+				},
+				defaultGateways: []net.IP{ovntest.MustParseIP("192.0.2.1")},
+			}},
+			fakeBridgeResolver{bridgeName: "br-blue", bridgeUplink: "eth0"},
+			newNode("node-a", map[string]string{"role": "blue"}),
+			newUplink("br-blue", "role", "blue", "breth0"),
+			newUplinkState("br-blue.node-a", "br-blue", "node-a"),
+		)
+
+		g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(gomega.Succeed())
+		g.Expect(controller.uplinkStateController.(*controllerutil.FakeController).Reconciles).To(
+			gomega.ConsistOf("After:br-blue.node-a"), "expected a delayed rediscovery")
+
+		state := getUplinkState(g, client, "br-blue.node-a")
+		g.Expect(state.Status.DefaultGateways).To(gomega.Equal([]uplinkv1alpha1.IPAddress{"192.0.2.1"}))
+		g.Expect(state.Status.Conditions).To(gomega.ContainElement(gomega.And(
+			gomega.HaveField("Type", uplinkv1alpha1.UplinkStateConditionResolved),
+			gomega.HaveField("Status", metav1.ConditionTrue),
+			gomega.HaveField("Reason", uplinkv1alpha1.UplinkStateReasonResolved),
+		)))
+	})
+
+	// The DPU does not poll the host: its host data comes from the
+	// UplinkState and its reconciles are driven by status updates.
+	t.Run("DPU mode resolves without host data", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+		g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+		config.OvnKubeNode.Mode = ovntypes.NodeModeDPU
+
+		state := newHostResolvedUplinkState("br-blue.node-a", "br-blue", "node-a", "breth0")
+		state.Status.DefaultGateways = nil
+
+		controller, client := newTestController(t,
+			fakeHostDiscoverer{err: fmt.Errorf("must not inspect host interface")},
+			fakeBridgeResolver{bridgeName: "br-blue", bridgeUplink: "p0"},
+			newNode("node-a", map[string]string{"role": "blue"}),
+			newUplink("br-blue", "role", "blue", "breth0"),
+			state,
+		)
+
+		g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(gomega.Succeed())
+		g.Expect(controller.uplinkStateController.(*controllerutil.FakeController).Reconciles).To(
+			gomega.BeEmpty(), "expected no rediscovery on the DPU")
+
+		state = getUplinkState(g, client, "br-blue.node-a")
+		g.Expect(state.Status.Conditions).To(gomega.ContainElement(gomega.And(
+			gomega.HaveField("Type", uplinkv1alpha1.UplinkStateConditionResolved),
+			gomega.HaveField("Status", metav1.ConditionTrue),
+			gomega.HaveField("Reason", uplinkv1alpha1.UplinkStateReasonResolved),
+		)))
+	})
+}
+
+func TestHostInterfaceRoutes(t *testing.T) {
+	mainTableRoutes := []netlink.Route{{Gw: ovntest.MustParseIP("192.0.2.1")}}
+	vrfTableRoutes := []netlink.Route{{Gw: ovntest.MustParseIP("192.0.2.254"), Table: 1005}}
+
+	t.Run("standalone interface uses the main table", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+		netlinkOps := utilmocks.NewNetLinkOps(t)
+		util.SetNetLinkOpMockInst(netlinkOps)
+		t.Cleanup(util.ResetNetLinkOpMockInst)
+
+		link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "enp3s0v0", Index: 7}}
+		netlinkOps.On("RouteListFiltered",
+			netlink.FAMILY_ALL,
+			&netlink.Route{Table: unix.RT_TABLE_MAIN},
+			uint64(netlink.RT_FILTER_TABLE),
+		).Return(mainTableRoutes, nil)
+
+		routes, err := hostInterfaceRoutes(link)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(routes).To(gomega.Equal(mainTableRoutes))
+	})
+
+	t.Run("VRF-enslaved interface uses the VRF table", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+		netlinkOps := utilmocks.NewNetLinkOps(t)
+		util.SetNetLinkOpMockInst(netlinkOps)
+		t.Cleanup(util.ResetNetLinkOpMockInst)
+
+		link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "enp3s0v0", Index: 7, MasterIndex: 9}}
+		netlinkOps.On("LinkByIndex", 9).Return(&netlink.Vrf{
+			LinkAttrs: netlink.LinkAttrs{Name: "mp1005", Index: 9},
+			Table:     1005,
+		}, nil)
+		netlinkOps.On("RouteListFiltered",
+			netlink.FAMILY_ALL,
+			&netlink.Route{Table: 1005},
+			uint64(netlink.RT_FILTER_TABLE),
+		).Return(vrfTableRoutes, nil)
+
+		routes, err := hostInterfaceRoutes(link)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(routes).To(gomega.Equal(vrfTableRoutes))
+	})
+
+	t.Run("non-VRF master falls back to the main table", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+		netlinkOps := utilmocks.NewNetLinkOps(t)
+		util.SetNetLinkOpMockInst(netlinkOps)
+		t.Cleanup(util.ResetNetLinkOpMockInst)
+
+		link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "enp3s0v0", Index: 7, MasterIndex: 9}}
+		netlinkOps.On("LinkByIndex", 9).Return(&netlink.Bond{
+			LinkAttrs: netlink.LinkAttrs{Name: "bond0", Index: 9},
+		}, nil)
+		netlinkOps.On("RouteListFiltered",
+			netlink.FAMILY_ALL,
+			&netlink.Route{Table: unix.RT_TABLE_MAIN},
+			uint64(netlink.RT_FILTER_TABLE),
+		).Return(mainTableRoutes, nil)
+
+		routes, err := hostInterfaceRoutes(link)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(routes).To(gomega.Equal(mainTableRoutes))
+	})
+}
+
+func TestDefaultGatewaysForLink(t *testing.T) {
+	tests := []struct {
+		name     string
+		routes   []netlink.Route
+		expected []net.IP
+	}{
+		{
+			name: "single path default route on the link",
+			routes: []netlink.Route{
+				{LinkIndex: 6, Gw: net.ParseIP("192.0.2.1")},
+			},
+			expected: []net.IP{net.ParseIP("192.0.2.1")},
+		},
+		{
+			name: "single path default route on another link",
+			routes: []netlink.Route{
+				{LinkIndex: 7, Gw: net.ParseIP("192.0.2.1")},
+			},
+			expected: []net.IP{},
+		},
+		{
+			name: "non-default route on the link",
+			routes: []netlink.Route{
+				{LinkIndex: 6, Gw: net.ParseIP("192.0.2.1"), Dst: ovntest.MustParseIPNet("198.51.100.0/24")},
+			},
+			expected: []net.IP{},
+		},
+		{
+			name: "multipath default route mixing links",
+			routes: []netlink.Route{
+				{
+					MultiPath: []*netlink.NexthopInfo{
+						{LinkIndex: 6, Gw: net.ParseIP("192.0.2.1")},
+						{LinkIndex: 7, Gw: net.ParseIP("192.0.2.2"), Hops: 9},
+						{LinkIndex: 6, Gw: net.ParseIP("192.0.2.3")},
+					},
+				},
+			},
+			expected: []net.IP{net.ParseIP("192.0.2.1"), net.ParseIP("192.0.2.3")},
+		},
+		{
+			name: "gatewayless routes",
+			routes: []netlink.Route{
+				{LinkIndex: 6},
+				{MultiPath: []*netlink.NexthopInfo{{LinkIndex: 6}}},
+			},
+			expected: []net.IP{},
+		},
+		{
+			name: "lowest metric per family with equal-metric ties",
+			routes: []netlink.Route{
+				{LinkIndex: 6, Gw: net.ParseIP("192.0.2.3"), Priority: 200},
+				{LinkIndex: 6, Gw: net.ParseIP("2001:db8::3"), Priority: 50},
+				{LinkIndex: 6, Gw: net.ParseIP("192.0.2.1"), Priority: 100},
+				{LinkIndex: 6, Gw: net.ParseIP("2001:db8::1"), Priority: 25},
+				{LinkIndex: 6, Gw: net.ParseIP("192.0.2.2"), Priority: 100},
+				{LinkIndex: 6, Gw: net.ParseIP("2001:db8::2"), Priority: 25},
+				{LinkIndex: 7, Gw: net.ParseIP("192.0.2.4")},
+				{LinkIndex: 6},
+			},
+			expected: ovntest.MustParseIPs("192.0.2.1", "192.0.2.2", "2001:db8::1", "2001:db8::2"),
+		},
+		{
+			name: "equal non-unit weights independently per family",
+			routes: []netlink.Route{
+				{MultiPath: []*netlink.NexthopInfo{
+					{LinkIndex: 6, Gw: net.ParseIP("192.0.2.1"), Hops: 3},
+					{LinkIndex: 6, Gw: net.ParseIP("192.0.2.2"), Hops: 3},
+				}},
+				{MultiPath: []*netlink.NexthopInfo{
+					{LinkIndex: 6, Gw: net.ParseIP("2001:db8::1"), Hops: 1},
+					{LinkIndex: 6, Gw: net.ParseIP("2001:db8::2"), Hops: 1},
+				}},
+			},
+			expected: ovntest.MustParseIPs("192.0.2.1", "192.0.2.2", "2001:db8::1", "2001:db8::2"),
+		},
+		{
+			name: "unequal IPv4 weights keep the heaviest next hop",
+			routes: []netlink.Route{{MultiPath: []*netlink.NexthopInfo{
+				{LinkIndex: 6, Gw: net.ParseIP("192.0.2.1"), Hops: 3},
+				{LinkIndex: 6, Gw: net.ParseIP("192.0.2.2")},
+			}}},
+			expected: ovntest.MustParseIPs("192.0.2.1"),
+		},
+		{
+			name: "unequal IPv6 weights keep the heaviest next hop",
+			routes: []netlink.Route{{MultiPath: []*netlink.NexthopInfo{
+				{LinkIndex: 6, Gw: net.ParseIP("2001:db8::1")},
+				{LinkIndex: 6, Gw: net.ParseIP("2001:db8::2"), Hops: 1},
+			}}},
+			expected: ovntest.MustParseIPs("2001:db8::2"),
+		},
+		{
+			name: "unequal weights across equal-metric routes keep the heaviest next hops",
+			routes: []netlink.Route{
+				{LinkIndex: 6, Gw: net.ParseIP("192.0.2.1"), Priority: 100},
+				{Priority: 100, MultiPath: []*netlink.NexthopInfo{
+					{LinkIndex: 6, Gw: net.ParseIP("192.0.2.2"), Hops: 3},
+					{LinkIndex: 6, Gw: net.ParseIP("192.0.2.3"), Hops: 3},
+				}},
+			},
+			expected: ovntest.MustParseIPs("192.0.2.2", "192.0.2.3"),
+		},
+		{
+			name: "weights are compared within a family only",
+			routes: []netlink.Route{
+				{MultiPath: []*netlink.NexthopInfo{
+					{LinkIndex: 6, Gw: net.ParseIP("192.0.2.1"), Hops: 3},
+					{LinkIndex: 6, Gw: net.ParseIP("192.0.2.2")},
+				}},
+				{MultiPath: []*netlink.NexthopInfo{
+					{LinkIndex: 6, Gw: net.ParseIP("2001:db8::1")},
+					{LinkIndex: 6, Gw: net.ParseIP("2001:db8::2")},
+				}},
+			},
+			expected: ovntest.MustParseIPs("192.0.2.1", "2001:db8::1", "2001:db8::2"),
+		},
+		{
+			name: "unequal weights on a backup route are ignored",
+			routes: []netlink.Route{
+				{Priority: 200, MultiPath: []*netlink.NexthopInfo{
+					{LinkIndex: 6, Gw: net.ParseIP("192.0.2.2"), Hops: 3},
+					{LinkIndex: 6, Gw: net.ParseIP("192.0.2.3")},
+				}},
+				{LinkIndex: 6, Gw: net.ParseIP("192.0.2.1"), Priority: 100},
+			},
+			expected: ovntest.MustParseIPs("192.0.2.1"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			for range 2 {
+				g.Expect(defaultGatewaysForLink(tt.routes, 6)).To(gomega.Equal(tt.expected))
+				slices.Reverse(tt.routes)
+			}
+		})
+	}
+}
+
+func TestNodeUplinkControllerPublishesHeaviestGatewayWeights(t *testing.T) {
+	for _, tt := range []struct {
+		mode          string
+		conditionType string
+	}{
+		{ovntypes.NodeModeFull, uplinkv1alpha1.UplinkStateConditionResolved},
+		{ovntypes.NodeModeDPUHost, uplinkv1alpha1.UplinkStateConditionHostDataReady},
+	} {
+		t.Run(tt.mode, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+			config.OvnKubeNode.Mode = tt.mode
+			netlinkOps := utilmocks.NewNetLinkOps(t)
+			util.SetNetLinkOpMockInst(netlinkOps)
+			t.Cleanup(util.ResetNetLinkOpMockInst)
+			link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{
+				Name: "breth0", Index: 7,
+				HardwareAddr: net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
+			}}
+			netlinkOps.On("LinkByName", "breth0").Return(link, nil)
+			netlinkOps.On("AddrList", link, netlink.FAMILY_ALL).Return([]netlink.Addr{
+				{IPNet: ovntest.MustParseIPNet("192.0.2.10/24")},
+			}, nil)
+			netlinkOps.On("RouteListFiltered", netlink.FAMILY_ALL,
+				&netlink.Route{Table: unix.RT_TABLE_MAIN}, netlink.RT_FILTER_TABLE).Return([]netlink.Route{
+				{MultiPath: []*netlink.NexthopInfo{
+					{LinkIndex: 7, Gw: net.ParseIP("192.0.2.1"), Hops: 3},
+					{LinkIndex: 7, Gw: net.ParseIP("192.0.2.2")},
+				}},
+			}, nil)
+			controller, client := newTestController(t,
+				netlinkHostInterfaceDiscoverer{}, fakeBridgeResolver{},
+				newNode("node-a", map[string]string{"role": "blue"}),
+				newUplink("br-blue", "role", "blue", "breth0"),
+				newUplinkState("br-blue.node-a", "br-blue", "node-a"),
+			)
+			g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(gomega.Succeed())
+			state := getUplinkState(g, client, "br-blue.node-a")
+			g.Expect(state.Status.DefaultGateways).To(gomega.Equal([]uplinkv1alpha1.IPAddress{"192.0.2.1"}))
+			g.Expect(state.Status.Conditions).To(gomega.ContainElement(gomega.And(
+				gomega.HaveField("Type", tt.conditionType),
+				gomega.HaveField("Status", metav1.ConditionTrue),
+			)))
+		})
+	}
+}
+
+func TestNetlinkHostInterfaceDiscovererDefaultGatewayLimit(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		v4, v6 int
+	}{
+		{"no gateways is valid", 0, 0},
+		{"below the limit", 255, 0},
+		{"IPv4 at the limit", 256, 0},
+		{"IPv6 at the limit", 0, 256},
+		{"dual stack at the limit", 128, 128},
+		{"IPv6 after many IPv4 gateways", 255, 1},
+		{"IPv4 with many IPv6 gateways", 1, 255},
+		{"IPv4 exceeds the limit", 257, 0},
+		{"IPv6 exceeds the limit", 0, 257},
+		{"dual stack exceeds the limit", 129, 128},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+			config.OvnKubeNode.Mode = ovntypes.NodeModeFull
+			config.IPv4Mode, config.IPv6Mode = true, true
+			netlinkOps := utilmocks.NewNetLinkOps(t)
+			util.SetNetLinkOpMockInst(netlinkOps)
+			t.Cleanup(util.ResetNetLinkOpMockInst)
+			link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{
+				Name: "breth0", Index: 7,
+				HardwareAddr: net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
+			}}
+			netlinkOps.On("LinkByName", "breth0").Return(link, nil)
+			netlinkOps.On("AddrList", link, netlink.FAMILY_ALL).Return([]netlink.Addr{
+				{IPNet: ovntest.MustParseIPNet("192.0.2.1/16")},
+				{IPNet: ovntest.MustParseIPNet("2001:db8::1/64")},
+			}, nil)
+
+			var routes []netlink.Route
+			for i := 1; i <= tt.v4; i++ {
+				routes = append(routes, netlink.Route{LinkIndex: 7, Gw: net.ParseIP(fmt.Sprintf("192.0.%d.%d", i/256, i%256))})
+			}
+			for i := 1; i <= tt.v6; i++ {
+				routes = append(routes, netlink.Route{LinkIndex: 7, Gw: net.ParseIP(fmt.Sprintf("2001:db8::%x", i))})
+			}
+			// Duplicate next hops from separate routes must not consume slots.
+			routes = append(routes, routes...)
+			netlinkOps.On("RouteListFiltered", netlink.FAMILY_ALL,
+				&netlink.Route{Table: unix.RT_TABLE_MAIN}, netlink.RT_FILTER_TABLE).Return(routes, nil)
+
+			state, err := netlinkHostInterfaceDiscoverer{}.Discover("breth0")
+			if tt.v4+tt.v6 > 256 {
+				g.Expect(state).To(gomega.BeNil())
+				g.Expect(err).To(gomega.MatchError(
+					"host interface breth0 has 257 distinct default gateway next hops, exceeding the UplinkState limit of 256"))
+				g.Expect(discoveryReason(err)).To(gomega.Equal(uplinkv1alpha1.UplinkStateReasonGatewayInfoUnavailable))
+				return
+			}
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(state.defaultGateways).To(gomega.HaveLen(tt.v4 + tt.v6))
+			v4, v6 := 0, 0
+			for _, gateway := range state.defaultGateways {
+				if gateway.To4() != nil {
+					v4++
+				} else {
+					v6++
+				}
+			}
+			g.Expect(v4).To(gomega.Equal(tt.v4))
+			g.Expect(v6).To(gomega.Equal(tt.v6))
+			slices.Reverse(routes)
+			reordered, err := netlinkHostInterfaceDiscoverer{}.Discover("breth0")
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(reordered.defaultGateways).To(gomega.Equal(state.defaultGateways))
+		})
+	}
+}
+
 func TestNodeUplinkControllerRetriesWhileUnresolved(t *testing.T) {
 	// Unresolved discovery returns an error so the controller keeps
-	// retrying with backoff: netlink and OVS changes generate no watch
-	// events, so the retries are what re-poll them.
+	// retrying with backoff: netlink and OVS changes do not currently
+	// enqueue discovery, so the retries are what re-poll them.
 	t.Run("unresolved returns an error", func(t *testing.T) {
 		g := gomega.NewWithT(t)
 		g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
@@ -856,7 +1447,7 @@ func TestNodeUplinkControllerRetriesWhileUnresolved(t *testing.T) {
 			newUplink("br-blue", "role", "blue", "breth0"),
 			newUplinkState("br-blue.node-a", "br-blue", "node-a"),
 		)
-		g.Expect(controller.reconcileUplinkState("br-blue.node-a")).To(
+		g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(
 			gomega.MatchError(discoveryErr))
 	})
 
@@ -872,7 +1463,7 @@ func TestNodeUplinkControllerRetriesWhileUnresolved(t *testing.T) {
 			newUplink("br-blue", "role", "blue", "breth0"),
 			newUplinkState("br-blue.node-a", "br-blue", "node-a"),
 		)
-		g.Expect(controller.reconcileUplinkState("br-blue.node-a")).To(gomega.Succeed())
+		g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(gomega.Succeed())
 	})
 }
 func TestNodeUplinkControllerCreatesSelectedNodeState(t *testing.T) {
@@ -885,7 +1476,7 @@ func TestNodeUplinkControllerCreatesSelectedNodeState(t *testing.T) {
 		newUplink("br-blue", "role", "blue", "breth0"),
 	)
 
-	g.Expect(controller.reconcileUplink("br-blue")).To(gomega.Succeed())
+	g.Expect(controller.reconcileUplink(context.Background(), "br-blue")).To(gomega.Succeed())
 
 	state := getUplinkState(g, client, uplinkutil.StateName("br-blue", "node-a"))
 	g.Expect(state.Labels).To(gomega.BeEmpty())
@@ -909,7 +1500,7 @@ func TestNodeUplinkControllerCreatesOverlappingNodeStateWithInitialStatus(t *tes
 		uplink,
 	)
 
-	g.Expect(controller.reconcileUplink("br-blue")).To(
+	g.Expect(controller.reconcileUplink(context.Background(), "br-blue")).To(
 		gomega.MatchError(gomega.ContainSubstring("multiple Uplink \"br-blue\" nodeConfigs select node \"node-a\"")))
 
 	state := getUplinkState(g, client, uplinkutil.StateName("br-blue", "node-a"))
@@ -934,12 +1525,132 @@ func TestNodeUplinkControllerDeletesUnselectedNodeState(t *testing.T) {
 		newUplink("br-blue", "role", "blue", "breth0"),
 		newUplinkState(stateName, "br-blue", "node-a"),
 	)
-
-	g.Expect(controller.reconcileUplinkState(stateName)).To(gomega.Succeed())
+	g.Expect(controller.reconcileUplinkState(context.Background(), stateName)).To(gomega.Succeed())
 
 	_, err := client.UplinkClient.K8sV1alpha1().UplinkStates().Get(
 		context.Background(), stateName, metav1.GetOptions{})
 	g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+}
+
+func TestNodeUplinkControllerDeletesUnselectedUplinkState(t *testing.T) {
+	g := gomega.NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+	stateName := uplinkutil.StateName("br-blue", "node-a")
+	controller, client := newTestController(t,
+		fakeHostDiscoverer{},
+		fakeBridgeResolver{},
+		newNode("node-a", map[string]string{"role": "red"}),
+		newUplink("br-blue", "role", "blue", "breth0"),
+		newUplinkState(stateName, "br-blue", "node-a"),
+	)
+	g.Expect(controller.reconcileUplink(context.Background(), "br-blue")).To(gomega.Succeed())
+
+	_, err := client.UplinkClient.K8sV1alpha1().UplinkStates().Get(
+		context.Background(), stateName, metav1.GetOptions{})
+	g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+}
+
+func TestNodeUplinkControllerDeletesRemovedUplinkGatewayState(t *testing.T) {
+	g := gomega.NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+	stateName := uplinkutil.StateName("br-blue", "node-a")
+	controller, client := newTestController(t,
+		fakeHostDiscoverer{},
+		fakeBridgeResolver{},
+		newNode("node-a", map[string]string{"role": "blue"}),
+		newUplinkState(stateName, "br-blue", "node-a"),
+		// No Uplink: reconciling its key models an Uplink delete event.
+	)
+	g.Expect(controller.reconcileUplink(context.Background(), "br-blue")).To(gomega.Succeed())
+
+	_, err := client.UplinkClient.K8sV1alpha1().UplinkStates().Get(
+		context.Background(), stateName, metav1.GetOptions{})
+	g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+}
+
+func TestNodeUplinkControllerRecreatesDeletedState(t *testing.T) {
+	// Deleting an UplinkState generates no event on the owning Uplink, so the
+	// UplinkState reconciler must requeue the owner to recreate the
+	// UplinkState. A delete event reconciles the UplinkState's key with the
+	// object gone from the lister, so it is simulated by not seeding the
+	// UplinkState at all.
+	t.Run("requeues the owning Uplink", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+		g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+		controller, _ := newTestController(t,
+			fakeHostDiscoverer{},
+			fakeBridgeResolver{},
+			newNode("node-a", map[string]string{"role": "blue"}),
+			newUplink("br-blue", "role", "blue", "breth0"),
+			// no UplinkState: reconciling its key simulates its deletion
+		)
+
+		stateName := uplinkutil.StateName("br-blue", "node-a")
+		g.Expect(controller.reconcileUplinkState(context.Background(), stateName)).To(gomega.Succeed())
+		// The fake Uplink controller records the requeue that would recreate
+		// the UplinkState (creation itself is covered by
+		// TestNodeUplinkControllerCreatesSelectedNodeState).
+		g.Expect(controller.uplinkController.(*controllerutil.FakeController).Reconciles).To(
+			gomega.ConsistOf("RateLimited:br-blue"))
+	})
+
+	// The delete handler must not filter on node selection: its node labels
+	// may be stale, and a stale "not selected" would skip a needed recovery.
+	// The owner is requeued unconditionally and its reconcile decides; for an
+	// unselected node it settles by deleting nothing
+	// (TestNodeUplinkControllerDeletesUnselectedNodeState).
+	t.Run("requeues the owning Uplink when it no longer selects the node", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+		g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+		controller, _ := newTestController(t,
+			fakeHostDiscoverer{},
+			fakeBridgeResolver{},
+			newNode("node-a", map[string]string{"role": "red"}),
+			newUplink("br-blue", "role", "blue", "breth0"),
+		)
+
+		g.Expect(controller.reconcileUplinkState(context.Background(), uplinkutil.StateName("br-blue", "node-a"))).To(gomega.Succeed())
+		g.Expect(controller.uplinkController.(*controllerutil.FakeController).Reconciles).To(
+			gomega.ConsistOf("RateLimited:br-blue"))
+	})
+
+	// The cluster-manager deletes the UplinkStates of a terminating Uplink
+	// before releasing its finalizer; recreating them would fight that
+	// teardown.
+	t.Run("does not requeue a terminating Uplink", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+		g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+		uplink := newUplink("br-blue", "role", "blue", "breth0")
+		now := metav1.Now()
+		uplink.DeletionTimestamp = &now
+		controller, _ := newTestController(t,
+			fakeHostDiscoverer{},
+			fakeBridgeResolver{},
+			newNode("node-a", map[string]string{"role": "blue"}),
+			uplink,
+		)
+		g.Expect(controller.reconcileUplinkState(context.Background(),
+			uplinkutil.StateName("br-blue", "node-a"))).To(gomega.Succeed())
+		g.Expect(controller.uplinkController.(*controllerutil.FakeController).Reconciles).To(
+			gomega.BeEmpty())
+	})
+
+	// A key no Uplink owns (remote node's UplinkState, or deleted Uplink)
+	// must not requeue anything.
+	t.Run("ignores UplinkStates not owned by any Uplink", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+		g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+		controller, _ := newTestController(t,
+			fakeHostDiscoverer{},
+			fakeBridgeResolver{},
+			newNode("node-a", map[string]string{"role": "blue"}),
+			newUplink("br-blue", "role", "blue", "breth0"),
+		)
+
+		g.Expect(controller.reconcileUplinkState(context.Background(), uplinkutil.StateName("br-red", "node-a"))).To(gomega.Succeed())
+		g.Expect(controller.uplinkController.(*controllerutil.FakeController).Reconciles).To(
+			gomega.BeEmpty())
+	})
 }
 
 func TestEnsureUplinkStateGetsExistingObjectAfterCreateRace(t *testing.T) {
@@ -984,7 +1695,7 @@ func TestNodeUplinkControllerIgnoresMismatchedStateIdentity(t *testing.T) {
 	fakeClient := client.UplinkClient.(*uplinkfake.Clientset)
 	fakeClient.ClearActions()
 
-	g.Expect(controller.reconcileUplink(uplink.Name)).To(gomega.Succeed())
+	g.Expect(controller.reconcileUplink(context.Background(), uplink.Name)).To(gomega.Succeed())
 	g.Expect(fakeClient.Actions()).To(gomega.BeEmpty())
 	g.Expect(controller.uplinkStateController.(*controllerutil.FakeController).Reconciles).To(gomega.BeEmpty())
 }
@@ -992,21 +1703,41 @@ func TestNodeUplinkControllerIgnoresMismatchedStateIdentity(t *testing.T) {
 func TestNodeUplinkControllerDPUHostPublishesHostData(t *testing.T) {
 	tests := []struct {
 		name                string
+		hostInterfaceName   string
 		ipAddresses         []*net.IPNet
 		expectedIPAddresses []uplinkv1alpha1.IPAddressCIDR
+		// hostFunction is what discovery produced and what publishing must
+		// mirror: nil when the host interface is not an SR-IOV function.
+		hostFunction *uplinkv1alpha1.HostFunction
 	}{
 		{
 			name:                "single stack",
+			hostInterfaceName:   "breth0",
 			ipAddresses:         []*net.IPNet{ovntest.MustParseIPNet("192.0.2.11/24")},
 			expectedIPAddresses: []uplinkv1alpha1.IPAddressCIDR{"192.0.2.11/24"},
 		},
 		{
-			name: "dual stack",
+			name:              "dual stack",
+			hostInterfaceName: "breth0",
 			ipAddresses: []*net.IPNet{
 				ovntest.MustParseIPNet("192.0.2.11/24"),
 				ovntest.MustParseIPNet("2001:db8::11/64"),
 			},
 			expectedIPAddresses: []uplinkv1alpha1.IPAddressCIDR{"192.0.2.11/24", "2001:db8::11/64"},
+		},
+		{
+			name:                "VF host interface publishes host function",
+			hostInterfaceName:   "enp4s0f0v7",
+			ipAddresses:         []*net.IPNet{ovntest.MustParseIPNet("192.0.2.11/24")},
+			expectedIPAddresses: []uplinkv1alpha1.IPAddressCIDR{"192.0.2.11/24"},
+			hostFunction:        &uplinkv1alpha1.HostFunction{PFID: 0, VFID: ptr.To(int32(7))},
+		},
+		{
+			name:                "PF host interface publishes host function",
+			hostInterfaceName:   "enp4s0f1",
+			ipAddresses:         []*net.IPNet{ovntest.MustParseIPNet("192.0.2.11/24")},
+			expectedIPAddresses: []uplinkv1alpha1.IPAddressCIDR{"192.0.2.11/24"},
+			hostFunction:        &uplinkv1alpha1.HostFunction{PFID: 1},
 		},
 	}
 
@@ -1018,21 +1749,23 @@ func TestNodeUplinkControllerDPUHostPublishesHostData(t *testing.T) {
 
 			controller, client := newTestController(t,
 				fakeHostDiscoverer{state: &hostInterfaceState{
-					macAddress:  net.HardwareAddr{0x02, 0x42, 0xac, 0x12, 0x00, 0x03},
-					ipAddresses: test.ipAddresses,
+					macAddress:   net.HardwareAddr{0x02, 0x42, 0xac, 0x12, 0x00, 0x03},
+					ipAddresses:  test.ipAddresses,
+					hostFunction: test.hostFunction.DeepCopy(),
 				}},
 				failingBridgeResolver{t: t},
 				newNode("node-a", map[string]string{"role": "blue"}),
-				newUplink("br-blue", "role", "blue", "breth0"),
+				newUplink("br-blue", "role", "blue", test.hostInterfaceName),
 				newUplinkState("br-blue.node-a", "br-blue", "node-a"),
 			)
 
-			g.Expect(controller.reconcileUplinkState("br-blue.node-a")).To(gomega.Succeed())
+			g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(gomega.Succeed())
 
 			state := getUplinkState(g, client, "br-blue.node-a")
 			g.Expect(state.Status.OVSBridge).To(gomega.BeNil())
 			g.Expect(state.Status.MACAddress).To(gomega.Equal(uplinkv1alpha1.MACAddress("02:42:ac:12:00:03")))
 			g.Expect(state.Status.IPAddresses).To(gomega.Equal(test.expectedIPAddresses))
+			g.Expect(state.Status.HostFunction).To(gomega.Equal(test.hostFunction))
 			g.Expect(state.Status.Conditions).To(gomega.ContainElement(gomega.And(
 				gomega.HaveField("Type", uplinkv1alpha1.UplinkStateConditionHostDataReady),
 				gomega.HaveField("Status", metav1.ConditionTrue),
@@ -1076,7 +1809,7 @@ func TestNodeUplinkControllerDPUHostLeavesResolvedToDPU(t *testing.T) {
 	uplink := newUplink("br-blue", "role", "blue", "breth0")
 	controller, client := newTestController(t, hostDiscoverer, failingBridgeResolver{t: t}, node, uplink, state)
 
-	g.Expect(controller.reconcileUplinkState("br-blue.node-a")).To(gomega.Succeed())
+	g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(gomega.Succeed())
 
 	state = getUplinkState(g, client, "br-blue.node-a")
 	g.Expect(state.Status.MACAddress).To(gomega.Equal(uplinkv1alpha1.MACAddress("02:42:ac:12:00:03")))
@@ -1093,7 +1826,7 @@ func TestNodeUplinkControllerDPUHostLeavesResolvedToDPU(t *testing.T) {
 
 	// A reconcile of the published status must not write again.
 	controller, client = newTestController(t, hostDiscoverer, failingBridgeResolver{t: t}, node, uplink, state)
-	g.Expect(controller.reconcileUplinkState("br-blue.node-a")).To(gomega.Succeed())
+	g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(gomega.Succeed())
 	g.Expect(client.UplinkClient.(*uplinkfake.Clientset).Actions()).To(gomega.BeEmpty())
 }
 
@@ -1116,7 +1849,7 @@ func TestNodeUplinkControllerDPUHostIgnoresStaleDPUBridge(t *testing.T) {
 		state,
 	)
 
-	g.Expect(controller.reconcileUplinkState("br-blue.node-a")).To(gomega.Succeed())
+	g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(gomega.Succeed())
 
 	state = getUplinkState(g, client, "br-blue.node-a")
 	g.Expect(state.Status.HostInterfaceName).To(gomega.Equal(uplinkv1alpha1.InterfaceName("breth1")))
@@ -1148,7 +1881,7 @@ func TestNodeUplinkControllerDPUDoesNotAdoptStaleHostState(t *testing.T) {
 
 	controller, client := newTestController(t, hostDiscoverer, bridgeResolver, node, uplink, state)
 
-	g.Expect(controller.reconcileUplinkState("br-blue.node-a")).To(
+	g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(
 		gomega.MatchError(gomega.ContainSubstring("waiting for DPU-host state for interface breth1")))
 
 	state = getUplinkState(g, client, "br-blue.node-a")
@@ -1163,7 +1896,7 @@ func TestNodeUplinkControllerDPUDoesNotAdoptStaleHostState(t *testing.T) {
 	// A second reconcile on the published state must be a no-op, not a
 	// resolve of br-old against the stale breth0 MAC.
 	controller, client = newTestController(t, hostDiscoverer, bridgeResolver, node, uplink, state)
-	g.Expect(controller.reconcileUplinkState("br-blue.node-a")).To(
+	g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(
 		gomega.MatchError(gomega.ContainSubstring("waiting for DPU-host state for interface breth1")))
 	g.Expect(client.UplinkClient.(*uplinkfake.Clientset).Actions()).To(gomega.BeEmpty())
 }
@@ -1197,7 +1930,7 @@ func TestNodeUplinkControllerDPULeavesHostDataReadyToDPUHost(t *testing.T) {
 		state,
 	)
 
-	g.Expect(controller.reconcileUplinkState("br-blue.node-a")).To(
+	g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(
 		gomega.MatchError(gomega.ContainSubstring("waiting for DPU-host MAC address for interface breth0")))
 
 	state = getUplinkState(g, client, "br-blue.node-a")
@@ -1227,7 +1960,7 @@ func TestNodeUplinkControllerDPUUsesHostState(t *testing.T) {
 		newHostResolvedUplinkState("br-blue.node-a", "br-blue", "node-a", "breth0"),
 	)
 
-	g.Expect(controller.reconcileUplinkState("br-blue.node-a")).To(gomega.Succeed())
+	g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(gomega.Succeed())
 
 	state := getUplinkState(g, client, "br-blue.node-a")
 	g.Expect(state.Status.HostInterfaceName).To(gomega.Equal(uplinkv1alpha1.InterfaceName("breth0")))
@@ -1242,6 +1975,82 @@ func TestNodeUplinkControllerDPUUsesHostState(t *testing.T) {
 	)))
 }
 
+func TestNodeUplinkControllerDPUBridgeResolutionPath(t *testing.T) {
+	tests := []struct {
+		name         string
+		hostFunction *uplinkv1alpha1.HostFunction
+		resolver     fakeBridgeResolver
+		description  string
+	}{
+		{
+			// The DPU-host published host function: the bridge must come
+			// from the host function path, not from the host MAC scan.
+			name:         "host function resolve the bridge",
+			hostFunction: &uplinkv1alpha1.HostFunction{PFID: 0, VFID: ptr.To(int32(7))},
+			resolver: fakeBridgeResolver{
+				hostFunctionBridgeName: "br-blue",
+				bridgeName:             "br-mac-path",
+				bridgeUplink:           "p0",
+			},
+			description: "published host function must resolve the bridge without a host MAC scan",
+		},
+		{
+			// No host function published (non-SR-IOV host interface or an
+			// older DPU-host): the bridge must come from the host MAC scan.
+			name:         "absent host function fall back to host MAC",
+			hostFunction: nil,
+			resolver: fakeBridgeResolver{
+				hostFunctionBridgeName: "br-device-details-path",
+				bridgeName:             "br-blue",
+				bridgeUplink:           "p0",
+			},
+			description: "absent host function must fall back to resolving the bridge by host MAC",
+		},
+		{
+			// Host function are published but do not resolve (no such
+			// representor, or a peer MAC mismatch): they are a hint, so the
+			// DPU must fall back to the host MAC scan instead of retrying
+			// the same dead end.
+			name:         "failing host function fall back to host MAC",
+			hostFunction: &uplinkv1alpha1.HostFunction{PFID: 1, VFID: ptr.To(int32(3))},
+			resolver: fakeBridgeResolver{
+				hostFunctionErr: fmt.Errorf("no representor for host function pf1vf3"),
+				bridgeName:      "br-blue",
+				bridgeUplink:    "p0",
+			},
+			description: "a host function failure must fall back to resolving the bridge by host MAC",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+			config.OvnKubeNode.Mode = ovntypes.NodeModeDPU
+
+			state := newHostResolvedUplinkState("br-blue.node-a", "br-blue", "node-a", "breth0")
+			state.Status.HostFunction = test.hostFunction
+
+			controller, client := newTestController(t,
+				fakeHostDiscoverer{err: fmt.Errorf("must not inspect host interface")},
+				test.resolver,
+				newNode("node-a", map[string]string{"role": "blue"}),
+				newUplink("br-blue", "role", "blue", "breth0"),
+				state,
+			)
+
+			g.Expect(controller.reconcileUplinkState(context.Background(), "br-blue.node-a")).To(gomega.Succeed())
+
+			state = getUplinkState(g, client, "br-blue.node-a")
+			g.Expect(state.Status.OVSBridge).NotTo(gomega.BeNil())
+			g.Expect(state.Status.OVSBridge.Name).To(gomega.Equal("br-blue"), test.description)
+			g.Expect(state.Status.Conditions).To(gomega.ContainElement(gomega.And(
+				gomega.HaveField("Type", uplinkv1alpha1.UplinkStateConditionResolved),
+				gomega.HaveField("Status", metav1.ConditionTrue),
+				gomega.HaveField("Reason", uplinkv1alpha1.UplinkStateReasonResolved),
+			)))
+		})
+	}
+}
 func newTestController(
 	t *testing.T,
 	hostDiscoverer hostInterfaceDiscoverer,
@@ -1319,6 +2128,27 @@ func newUplink(name string, selectorKey string, selectorValue string, hostInterf
 			},
 		},
 	}
+}
+
+func TestOVSBridgeEventsRediscoverUplinkStates(t *testing.T) {
+	g := gomega.NewWithT(t)
+	controller, _ := newTestController(t, nil, nil, newUplinkState("blue.node-a", "blue", "node-a"))
+	reconciler := controller.uplinkStateController.(*controllerutil.FakeController)
+	controller.ovsEventsActive.Store(true)
+
+	// Bridge additions and deletions rediscover this node's UplinkStates.
+	controller.handleOVSBridgeEvent(vswitchd.BridgeTable, &vswitchd.Bridge{Name: "brblue"})
+	controller.handleOVSBridgeEvent(vswitchd.BridgeTable, &vswitchd.Bridge{Name: "brred"})
+	g.Expect(reconciler.Reconciles).To(gomega.Equal([]string{"ReconcileAll", "ReconcileAll"}))
+
+	// Other tables are ignored.
+	controller.handleOVSBridgeEvent(vswitchd.PortTable, &vswitchd.Port{Name: "brblue"})
+	g.Expect(reconciler.Reconciles).To(gomega.HaveLen(2))
+
+	// Events after Stop are ignored.
+	controller.ovsEventsActive.Store(false)
+	controller.handleOVSBridgeEvent(vswitchd.BridgeTable, &vswitchd.Bridge{Name: "brblue"})
+	g.Expect(reconciler.Reconciles).To(gomega.HaveLen(2))
 }
 
 func newUplinkState(name, uplinkName, nodeName string) *uplinkv1alpha1.UplinkState {
@@ -1411,6 +2241,10 @@ func (r failingBridgeResolver) Resolve(string) (string, error) {
 	return "", r.fail()
 }
 
+func (r failingBridgeResolver) ResolveByHostFunction(*uplinkv1alpha1.HostFunction, net.HardwareAddr, string) (string, error) {
+	return "", r.fail()
+}
+
 func (r failingBridgeResolver) ResolveByHostMAC(net.HardwareAddr, string) (string, error) {
 	return "", r.fail()
 }
@@ -1424,9 +2258,26 @@ type fakeBridgeResolver struct {
 	bridgeUplink    string
 	err             error
 	bridgeUplinkErr error
+	// hostFunctionErr, when set, fails ResolveByHostFunction alone;
+	// hostFunctionBridgeName, when set, is what ResolveByHostFunction
+	// returns. Both let tests tell the host function path from the host
+	// MAC path; with neither set ResolveByHostFunction behaves like the
+	// MAC path.
+	hostFunctionBridgeName string
+	hostFunctionErr        error
 }
 
 func (r fakeBridgeResolver) Resolve(_ string) (string, error) {
+	return r.bridgeName, r.err
+}
+
+func (r fakeBridgeResolver) ResolveByHostFunction(_ *uplinkv1alpha1.HostFunction, _ net.HardwareAddr, _ string) (string, error) {
+	if r.hostFunctionErr != nil {
+		return "", r.hostFunctionErr
+	}
+	if r.hostFunctionBridgeName != "" {
+		return r.hostFunctionBridgeName, nil
+	}
 	return r.bridgeName, r.err
 }
 
@@ -1436,4 +2287,37 @@ func (r fakeBridgeResolver) ResolveByHostMAC(_ net.HardwareAddr, _ string) (stri
 
 func (r fakeBridgeResolver) BridgeUplink(_ string) (string, error) {
 	return r.bridgeUplink, r.bridgeUplinkErr
+}
+
+func TestResolveByHostFunctionWithUnverifiablePeerMAC(t *testing.T) {
+	tests := []struct {
+		name        string
+		details     *uplinkv1alpha1.HostFunction
+		description string
+	}{
+		{
+			name:        "representor peer MAC is all zeroes",
+			details:     &uplinkv1alpha1.HostFunction{PFID: 0, VFID: ptr.To(int32(5))},
+			description: "an all-zero representor peer MAC offers no identity to compare and must not veto the published indices",
+		},
+		{
+			name:        "representor peer MAC is unreadable",
+			details:     &uplinkv1alpha1.HostFunction{PFID: 0, VFID: ptr.To(int32(6))},
+			description: "an unreadable representor peer MAC offers no identity to compare and must not veto the published indices",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+			config.OvnKubeNode.Mode = ovntypes.NodeModeDPU
+
+			resolver := newDPUBridgeResolverHarness(t)
+
+			bridgeName, err := resolver.ResolveByHostFunction(
+				tt.details, ovntest.MustParseMAC(dpuHostVF0MAC), "node-a")
+			g.Expect(err).NotTo(gomega.HaveOccurred(), tt.description)
+			g.Expect(bridgeName).To(gomega.Equal("br-vm"), tt.description)
+		})
+	}
 }

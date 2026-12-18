@@ -142,7 +142,7 @@ var _ = Describe("Kube", func() {
 			newPod := pod.DeepCopy()
 			newPod.Annotations["added"] = "new-value"
 
-			err = kube.PatchPodStatusAnnotations(oldPod, newPod)
+			err = kube.PatchPodStatusAnnotations(context.Background(), oldPod, newPod)
 			Expect(err).ToNot(HaveOccurred())
 
 			pod, err = kube.KClient.CoreV1().Pods("default").Get(context.TODO(), "my-pod", metav1.GetOptions{})
@@ -166,7 +166,7 @@ var _ = Describe("Kube", func() {
 			newPod := pod.DeepCopy()
 			newPod.Annotations = map[string]string{"ovn": "value"}
 
-			err = kube.PatchPodStatusAnnotations(oldPod, newPod)
+			err = kube.PatchPodStatusAnnotations(context.Background(), oldPod, newPod)
 			Expect(err).ToNot(HaveOccurred())
 
 			pod, err = kube.KClient.CoreV1().Pods("default").Get(context.TODO(), "my-pod", metav1.GetOptions{})
@@ -177,7 +177,7 @@ var _ = Describe("Kube", func() {
 			newPod = pod.DeepCopy()
 			delete(newPod.Annotations, "ovn")
 
-			err = kube.PatchPodStatusAnnotations(oldPod, newPod)
+			err = kube.PatchPodStatusAnnotations(context.Background(), oldPod, newPod)
 			Expect(err).ToNot(HaveOccurred())
 
 			pod, err = kube.KClient.CoreV1().Pods("default").Get(context.TODO(), "my-pod", metav1.GetOptions{})
@@ -204,7 +204,7 @@ var _ = Describe("Kube", func() {
 			newPod := oldPod.DeepCopy()
 			newPod.Annotations = map[string]string{"ovn": "value"}
 
-			err := kube.PatchPodStatusAnnotations(oldPod, newPod)
+			err := kube.PatchPodStatusAnnotations(context.Background(), oldPod, newPod)
 			Expect(err).ToNot(HaveOccurred())
 
 			Expect(patchOps).To(HaveLen(3))
@@ -215,6 +215,39 @@ var _ = Describe("Kube", func() {
 			Expect(patchOps[1].Path).To(Equal("/metadata/annotations"))
 			Expect(patchOps[2].Op).To(Equal("add"))
 			Expect(patchOps[2].Path).To(Equal("/metadata/annotations/ovn"))
+		})
+
+		It("guards the annotation map instead of resourceVersion when adding a key", func() {
+			var patchOps []jsonPatchOp
+			kube.KClient.(*fake.Clientset).Fake.PrependReactor("patch", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+				patchAction := action.(ktesting.PatchAction)
+				Expect(patchAction.GetSubresource()).To(Equal("status"))
+				Expect(json.Unmarshal(patchAction.GetPatch(), &patchOps)).To(Succeed())
+				return true, &corev1.Pod{}, nil
+			})
+
+			oldPod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:       "default",
+					Name:            "my-pod",
+					ResourceVersion: "11",
+					Annotations:     map[string]string{"existing": "value"},
+				},
+			}
+			newPod := oldPod.DeepCopy()
+			newPod.Annotations["ovn"] = "new-value"
+
+			err := kube.PatchPodStatusAnnotations(context.TODO(), oldPod, newPod)
+			Expect(err).ToNot(HaveOccurred())
+
+			Expect(patchOps).To(HaveLen(2))
+			Expect(patchOps[0].Op).To(Equal("test"))
+			Expect(patchOps[0].Path).To(Equal("/metadata/annotations"))
+			Expect(patchOps[0].Value).To(Equal(map[string]interface{}{
+				"existing": "value",
+			}))
+			Expect(patchOps[1].Op).To(Equal("add"))
+			Expect(patchOps[1].Path).To(Equal("/metadata/annotations/ovn"))
 		})
 
 		It("uses a per-key guard when updating an existing annotation key", func() {
@@ -237,7 +270,7 @@ var _ = Describe("Kube", func() {
 			newPod := oldPod.DeepCopy()
 			newPod.Annotations["ovn"] = "new"
 
-			err := kube.PatchPodStatusAnnotations(oldPod, newPod)
+			err := kube.PatchPodStatusAnnotations(context.Background(), oldPod, newPod)
 			Expect(err).ToNot(HaveOccurred())
 
 			Expect(patchOps).To(HaveLen(2))
@@ -248,6 +281,37 @@ var _ = Describe("Kube", func() {
 			Expect(patchOps[1].Path).To(Equal("/metadata/annotations/ovn"))
 			Expect(patchOps[1].Value).To(Equal("new"))
 		})
+
+		DescribeTable("does not patch a same-name replacement pod", func(annotationKey string) {
+			oldPod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:       "default",
+					Name:            "my-pod",
+					UID:             "old-uid",
+					ResourceVersion: "7",
+					Annotations:     map[string]string{"ovn": "old"},
+				},
+			}
+			replacementPod := oldPod.DeepCopy()
+			replacementPod.UID = "replacement-uid"
+			replacementPod.ResourceVersion = "8"
+			_, err := kube.KClient.CoreV1().Pods("default").Create(
+				context.TODO(), replacementPod, metav1.CreateOptions{})
+			Expect(err).ToNot(HaveOccurred(), "creating the replacement pod should succeed")
+
+			newPod := oldPod.DeepCopy()
+			newPod.Annotations[annotationKey] = "new"
+			err = kube.PatchPodStatusAnnotations(context.TODO(), oldPod, newPod)
+			Expect(err).To(HaveOccurred(), "the UID guard must reject the old pod's annotation patch")
+
+			pod, err := kube.KClient.CoreV1().Pods("default").Get(
+				context.TODO(), "my-pod", metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred(), "reading the replacement pod should succeed")
+			Expect(pod).To(Equal(replacementPod), "the rejected patch must leave the replacement unchanged")
+		},
+			Entry("when updating an existing annotation", "ovn"),
+			Entry("when adding a new annotation", "new-annotation"),
+		)
 	})
 
 	Describe("PatchNodeStatusAnnotations", func() {
@@ -274,7 +338,7 @@ var _ = Describe("Kube", func() {
 			newNode := node.DeepCopy()
 			newNode.Annotations["added"] = "new-value"
 
-			err = kube.PatchNodeStatusAnnotations(oldNode, newNode)
+			err = kube.PatchNodeStatusAnnotations(context.TODO(), oldNode, newNode)
 			Expect(err).ToNot(HaveOccurred())
 
 			node, err = kube.KClient.CoreV1().Nodes().Get(context.TODO(), "my-node", metav1.GetOptions{})
@@ -297,7 +361,7 @@ var _ = Describe("Kube", func() {
 			newNode := node.DeepCopy()
 			newNode.Annotations = map[string]string{"ovn": "value"}
 
-			err = kube.PatchNodeStatusAnnotations(oldNode, newNode)
+			err = kube.PatchNodeStatusAnnotations(context.TODO(), oldNode, newNode)
 			Expect(err).ToNot(HaveOccurred())
 
 			node, err = kube.KClient.CoreV1().Nodes().Get(context.TODO(), "my-node", metav1.GetOptions{})
@@ -308,7 +372,7 @@ var _ = Describe("Kube", func() {
 			newNode = node.DeepCopy()
 			delete(newNode.Annotations, "ovn")
 
-			err = kube.PatchNodeStatusAnnotations(oldNode, newNode)
+			err = kube.PatchNodeStatusAnnotations(context.TODO(), oldNode, newNode)
 			Expect(err).ToNot(HaveOccurred())
 
 			node, err = kube.KClient.CoreV1().Nodes().Get(context.TODO(), "my-node", metav1.GetOptions{})
@@ -334,7 +398,7 @@ var _ = Describe("Kube", func() {
 			newNode := oldNode.DeepCopy()
 			newNode.Annotations = map[string]string{"ovn": "value"}
 
-			err := kube.PatchNodeStatusAnnotations(oldNode, newNode)
+			err := kube.PatchNodeStatusAnnotations(context.TODO(), oldNode, newNode)
 			Expect(err).ToNot(HaveOccurred())
 
 			Expect(patchOps).To(HaveLen(3))
@@ -366,7 +430,7 @@ var _ = Describe("Kube", func() {
 			newNode := oldNode.DeepCopy()
 			newNode.Annotations["ovn"] = "new"
 
-			err := kube.PatchNodeStatusAnnotations(oldNode, newNode)
+			err := kube.PatchNodeStatusAnnotations(context.TODO(), oldNode, newNode)
 			Expect(err).ToNot(HaveOccurred())
 
 			Expect(patchOps).To(HaveLen(2))
@@ -396,7 +460,7 @@ var _ = Describe("Kube", func() {
 			newNode := oldNode.DeepCopy()
 			newNode.Annotations["k8s.ovn.org/node-subnets"] = `{"default":"10.128.0.0/23"}`
 
-			err = kube.PatchNodeStatusAnnotations(oldNode, newNode)
+			err = kube.PatchNodeStatusAnnotations(context.TODO(), oldNode, newNode)
 			Expect(err).ToNot(HaveOccurred())
 
 			node, err = kube.KClient.CoreV1().Nodes().Get(context.TODO(), "my-node", metav1.GetOptions{})
@@ -418,7 +482,7 @@ var _ = Describe("Kube", func() {
 				},
 			}
 
-			err := kube.PatchNodeStatusAnnotations(oldNode, newNode)
+			err := kube.PatchNodeStatusAnnotations(context.TODO(), oldNode, newNode)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("different nodes"))
 			Expect(err.Error()).To(ContainSubstring("node-a"))
@@ -454,7 +518,7 @@ var _ = Describe("Kube", func() {
 			newNode := oldNode.DeepCopy()
 			newNode.Annotations["ovn"] = "subnet-data"
 
-			err = kube.PatchNodeStatusAnnotations(oldNode, newNode)
+			err = kube.PatchNodeStatusAnnotations(context.TODO(), oldNode, newNode)
 			Expect(err).ToNot(HaveOccurred())
 
 			node, err := kube.KClient.CoreV1().Nodes().Get(context.TODO(), "my-node", metav1.GetOptions{})

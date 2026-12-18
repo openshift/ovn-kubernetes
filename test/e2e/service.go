@@ -70,10 +70,14 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 
 	f := wrappedTestFramework("services")
 
-	var cs clientset.Interface
+	var (
+		cs          clientset.Interface
+		providerCtx infraapi.Context
+	)
 
 	ginkgo.BeforeEach(func() {
 		cs = f.ClientSet
+		providerCtx = infraprovider.Get().NewTestContext()
 	})
 	cleanupFn := func() {}
 
@@ -127,7 +131,7 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 		jig := e2eservice.NewTestJig(cs, namespace, serviceName)
 
 		ginkgo.By("Creating a ClusterIP service")
-		targetPort := infraprovider.Get().GetK8HostPort()
+		targetPort := infraprovider.Get().GetK8HostPort(f, providerCtx)
 		service, err := jig.CreateUDPService(context.TODO(), func(s *v1.Service) {
 			s.Spec.Ports = []v1.ServicePort{
 				{
@@ -142,33 +146,22 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 
 		ginkgo.By("creating a host-network backend pod")
 
+		httpPort := infraprovider.Get().GetK8HostPort(f, providerCtx)
 		serverPod := e2epod.NewAgnhostPod(namespace, "backend", nil, nil, []v1.ContainerPort{{ContainerPort: (int32(targetPort))}, {ContainerPort: (int32(targetPort)), Protocol: "UDP"}},
-			"netexec", fmt.Sprintf("--udp-port=%d", targetPort))
+			"netexec", fmt.Sprintf("--http-port=%d", httpPort), fmt.Sprintf("--udp-port=%d", targetPort))
 		serverPod.Labels = jig.Labels
 		serverPod.Spec.HostNetwork = true
 
 		serverPod = e2epod.NewPodClient(f).CreateSync(context.TODO(), serverPod)
 		nodeName := serverPod.Spec.NodeName
 
-		ginkgo.By("Connecting to the service from another host-network pod on node " + nodeName)
-		// find the ovn-kube node pod on this node
-		pods, err := cs.CoreV1().Pods(deploymentconfig.Get().OVNKubernetesNamespace()).List(context.TODO(), metav1.ListOptions{
-			LabelSelector: "app=ovnkube-node",
-			FieldSelector: "spec.nodeName=" + nodeName,
-		})
-		framework.ExpectNoError(err)
-		gomega.Expect(pods.Items).To(gomega.HaveLen(1))
-		clientPod := pods.Items[0]
-
-		cmd := fmt.Sprintf(`/bin/sh -c 'echo hostname | /usr/bin/socat -t 5 - "udp:%s"'`,
-			net.JoinHostPort(service.Spec.ClusterIP, "80"))
-
+		ginkgo.By("Connecting to the service from node " + nodeName)
 		err = wait.PollImmediate(framework.Poll, 30*time.Second, func() (bool, error) {
-			stdout, err := e2epodoutput.RunHostCmdWithRetries(clientPod.Namespace, clientPod.Name, cmd, framework.Poll, 30*time.Second)
+			response, err := tryPokeEndpointViaNode(nodeName, "udp", service.Spec.ClusterIP, uint16(httpPort), 80, "hostname")
 			if err != nil {
-				return false, err
+				return false, nil
 			}
-			return stdout == nodeName, nil
+			return hostnameMatchesNode(response, nodeName), nil
 		})
 		framework.ExpectNoError(err)
 	})
@@ -182,7 +175,7 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 		var createdPods []*v1.Pod
 		maxContainerFailures := 0
 		replicas := 3
-		targetPort := infraprovider.Get().GetK8HostPort()
+		targetPort := infraprovider.Get().GetK8HostPort(f, providerCtx)
 		config := testutils.RCConfig{
 			Client:               cs,
 			Image:                images.AgnHost(),
@@ -274,7 +267,9 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 						ginkgo.By("Selecting 3 schedulable nodes")
 						nodes, err := e2enode.GetBoundedReadySchedulableNodes(context.TODO(), f.ClientSet, 3)
 						gomega.Expect(err).NotTo(gomega.HaveOccurred())
-						gomega.Expect(len(nodes.Items)).To(gomega.BeNumerically(">", 2))
+						if len(nodes.Items) < 3 {
+							e2eskipper.Skipf("Test requires >= 3 Ready nodes, but there are only %v nodes", len(nodes.Items))
+						}
 
 						ginkgo.By("Selecting node for pods")
 						serverPodNodeName = nodes.Items[0].Name
@@ -313,8 +308,8 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 						var serverPodPortTCP, serverPodPortUDP uint16
 						gomega.Eventually(func() error {
 							// May be a host net or cluster net pod but select host port anyway.
-							serverPodPortTCP = infraprovider.Get().GetK8HostPort()
-							serverPodPortUDP = infraprovider.Get().GetK8HostPort()
+							serverPodPortTCP = infraprovider.Get().GetK8HostPort(f, providerCtx)
+							serverPodPortUDP = infraprovider.Get().GetK8HostPort(f, providerCtx)
 							serverPodName = fmt.Sprintf(echoServerPodNameTemplate, serverPodPortTCP)
 							framework.Logf("Creating server pod listening on TCP port %d and UDP port %d",
 								serverPodPortTCP, serverPodPortUDP)
@@ -402,6 +397,10 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 							}
 							return err
 						}, 60*time.Second, 1*time.Second).Should(gomega.Succeed())
+
+						ginkgo.By("Waiting for endpoint to be created")
+						err = e2eendpointslice.WaitForEndpointPods(context.TODO(), f.ClientSet, f.Namespace.Name, echoServiceName, serverPod.Name)
+						framework.ExpectNoError(err, "failed to wait for endpoint pod %s", serverPod.Name)
 					})
 
 					// Run queries against the service both with a small (10 bytes + overhead for echo service) and
@@ -570,19 +569,7 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 									// flush this on all 3 nodes else we will run into the
 									// bug: https://issues.redhat.com/browse/OCPBUGS-7609.
 									// TODO: Revisit this once https://bugzilla.redhat.com/show_bug.cgi?id=2169839 is fixed.
-									ovnKubernetesNamespace := deploymentconfig.Get().OVNKubernetesNamespace()
-									ovnKubeNodePods, err := f.ClientSet.CoreV1().Pods(ovnKubernetesNamespace).List(context.TODO(), metav1.ListOptions{
-										LabelSelector: "app=ovnkube-node",
-									})
-									if err != nil {
-										framework.Failf("could not get ovnkube-node pods: %v", err)
-									}
-									for _, ovnKubeNodePod := range ovnKubeNodePods.Items {
-										framework.Logf("Flushing the ip route cache on %s", ovnKubeNodePod.Name)
-										_, err := e2ekubectl.RunKubectl(ovnKubernetesNamespace, "exec", ovnKubeNodePod.Name, "--container", getNodeContainerName(), "--",
-											"ip", "route", "flush", "cache")
-										framework.ExpectNoError(err, "Flushing the ip route cache failed")
-									}
+									flushRouteCacheOnAllNodes(f.ClientSet)
 								}
 							}
 						})
@@ -656,7 +643,7 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 		ginkgo.By("Using node" + nodeName + " and pod " + clientPod.Name)
 
 		ginkgo.By("Creating an empty ClusterIP service")
-		udpHostNsPort := infraprovider.Get().GetK8HostPort()
+		udpHostNsPort := infraprovider.Get().GetK8HostPort(f, providerCtx)
 		service, err := jig.CreateUDPService(context.TODO(), func(s *v1.Service) {
 			s.Spec.Ports = []v1.ServicePort{
 				{
@@ -700,8 +687,9 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 		ginkgo.By("Starting a UDP server listening on the additional IP")
 		// now that 2.2.2.2 exists on the node's lo interface, let's start a server listening on it
 		// we use UDP here since agnhost lets us pick the listen address only for UDP
+		httpPort := infraprovider.Get().GetK8HostPort(f, providerCtx)
 		serverPod := e2epod.NewAgnhostPod(namespace, "backend", nil, nil, []v1.ContainerPort{{ContainerPort: int32(udpHostNsPort)}, {ContainerPort: int32(udpHostNsPort), Protocol: "UDP"}},
-			"netexec", "--udp-port="+fmt.Sprintf("%d", udpHostNsPort), "--udp-listen-addresses="+extraIP)
+			"netexec", fmt.Sprintf("--http-port=%d", httpPort), "--udp-port="+fmt.Sprintf("%d", udpHostNsPort), "--udp-listen-addresses="+extraIP)
 		serverPod.Labels = jig.Labels
 		serverPod.Spec.NodeName = nodeName
 		serverPod.Spec.HostNetwork = true
@@ -712,13 +700,11 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 		// Connect from host -> additional IP. This shouldn't touch OVN at all, just acting as a basic
 		// sanity check that we're actually listening on this IP
 		err = wait.PollImmediate(framework.Poll, 30*time.Second, func() (bool, error) {
-			cmd = fmt.Sprintf(`echo hostname | /usr/bin/socat -t 5 - "udp:%s"`,
-				net.JoinHostPort(extraIP, fmt.Sprintf("%d", udpHostNsPort)))
-			stdout, err := e2epodoutput.RunHostCmdWithRetries(clientPod.Namespace, clientPod.Name, cmd, framework.Poll, 30*time.Second)
+			response, err := tryPokeEndpointViaNode(nodeName, "udp", extraIP, uint16(httpPort), uint16(udpHostNsPort), "hostname")
 			if err != nil {
-				return false, err
+				return false, nil
 			}
-			return (stdout == nodeName), nil
+			return hostnameMatchesNode(response, nodeName), nil
 		})
 		framework.ExpectNoError(err)
 
@@ -749,13 +735,11 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 
 		ginkgo.By("Confirming that the service is accesible via the service IP from a host-network pod")
 		err = wait.PollImmediate(framework.Poll, 30*time.Second, func() (bool, error) {
-			cmd = fmt.Sprintf(`/bin/sh -c 'echo hostname | /usr/bin/socat -t 5 - "udp:%s"'`,
-				net.JoinHostPort(service.Spec.ClusterIP, "80"))
-			stdout, err := e2epodoutput.RunHostCmdWithRetries(clientPod.Namespace, clientPod.Name, cmd, framework.Poll, 30*time.Second)
+			response, err := tryPokeEndpointViaNode(nodeName, "udp", service.Spec.ClusterIP, uint16(httpPort), 80, "hostname")
 			if err != nil {
-				return false, err
+				return false, nil
 			}
-			return stdout == nodeName, nil
+			return hostnameMatchesNode(response, nodeName), nil
 		})
 		framework.ExpectNoError(err)
 
@@ -780,7 +764,8 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 			if err != nil {
 				return false, err
 			}
-			return stdout == fmt.Sprintf(`{"responses":["%s"]}`, nodeName), nil
+			return stdout == fmt.Sprintf(`{"responses":["%s"]}`, nodeName) ||
+				stdout == fmt.Sprintf(`{"responses":["%s"]}`, strings.Split(nodeName, ".")[0]), nil
 		})
 		framework.ExpectNoError(err)
 	})
@@ -985,7 +970,7 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 			framework.ExpectNoError(err)
 
 			if len(nodes.Items) < 3 {
-				framework.Failf(
+				e2eskipper.Skipf(
 					"Test requires >= 3 Ready nodes, but there are only %v nodes",
 					len(nodes.Items))
 			}
@@ -1169,7 +1154,7 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 			framework.ExpectNoError(err)
 
 			if len(nodes.Items) < 3 {
-				framework.Failf(
+				e2eskipper.Skipf(
 					"Test requires >= 3 Ready nodes, but there are only %v nodes",
 					len(nodes.Items))
 			}
@@ -1210,7 +1195,9 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 			framework.ExpectNoError(err, "must list all Nodes")
 			for _, node := range nodes.Items {
 				_, err = providerCtx.AttachNetwork(secondaryProviderNetwork, node.Name)
-				framework.ExpectNoError(err, "network %s must attach to node %s", secondaryProviderNetwork.Name, node.Name)
+				if err != nil {
+					e2eskipper.Skipf("Test requires nodes that support attaching provider networks; network %s could not attach to node %s: %v", secondaryProviderNetwork.Name(), node.Name, err)
+				}
 			}
 			serverExternalContainerPort := infraprovider.Get().GetExternalContainerPort()
 			serverExternalContainerSpec := infraapi.ExternalContainer{
@@ -2110,8 +2097,8 @@ spec:
 			portName = "http"
 			svcPort  = int32(80)
 		)
-		port1 := int32(infraprovider.Get().GetK8HostPort())
-		port2 := int32(infraprovider.Get().GetK8HostPort())
+		port1 := int32(infraprovider.Get().GetK8HostPort(f, providerCtx))
+		port2 := int32(infraprovider.Get().GetK8HostPort(f, providerCtx))
 		gomega.Expect(port1).ToNot(gomega.Equal(port2),
 			"allocated host ports must differ")
 
@@ -2282,16 +2269,17 @@ spec:
 			portName = "http"
 			svcPort  = int32(80)
 		)
-		port1 := int32(infraprovider.Get().GetK8HostPort())
-		port2 := int32(infraprovider.Get().GetK8HostPort())
+		port1 := int32(infraprovider.Get().GetK8HostPort(f, providerCtx))
+		port2 := int32(infraprovider.Get().GetK8HostPort(f, providerCtx))
 		gomega.Expect(port1).ToNot(gomega.Equal(port2),
 			"allocated host ports must differ")
 
 		ginkgo.By("Selecting 2 schedulable nodes")
 		nodeList, err := e2enode.GetBoundedReadySchedulableNodes(ctx, cs, 2)
 		framework.ExpectNoError(err)
-		gomega.Expect(len(nodeList.Items)).To(gomega.BeNumerically(">", 1),
-			"need at least 2 nodes so the client sends traffic via the physical network")
+		if len(nodeList.Items) < 2 {
+			e2eskipper.Skipf("Test requires >= 2 Ready nodes so the client sends traffic via the physical network, but there are only %v nodes", len(nodeList.Items))
+		}
 		serverNodeName := nodeList.Items[0].Name
 		clientNodeName := nodeList.Items[1].Name
 
@@ -2536,21 +2524,24 @@ var _ = ginkgo.Describe("Service Hairpin SNAT", feature.Service, func() {
 		namespaceName   string
 		backendNodeName string
 		nodeIP          string
+		providerCtx     infraapi.Context
 	)
 
 	f := wrappedTestFramework(svcName)
 	hairpinPodSel := map[string]string{"hairpinbackend": "true"}
 
 	ginkgo.BeforeEach(func() {
+		providerCtx = infraprovider.Get().NewTestContext()
 		nodes, err := e2enode.GetBoundedReadySchedulableNodes(context.TODO(), f.ClientSet, 2)
 		framework.ExpectNoError(err)
 		if len(nodes.Items) < 2 {
-			framework.Failf("Test requires >= 2 Ready nodes, but there are only %v nodes", len(nodes.Items))
+			e2eskipper.Skipf("Test requires >= 2 Ready nodes, but there are only %v nodes", len(nodes.Items))
 		}
-		ips := e2enode.CollectAddresses(nodes, v1.NodeInternalIP)
+		nodeIPs := e2enode.GetAddresses(&nodes.Items[1], v1.NodeInternalIP)
+		gomega.Expect(nodeIPs).NotTo(gomega.BeEmpty(), "second Ready node must have an InternalIP")
 		namespaceName = f.Namespace.Name
 		backendNodeName = nodes.Items[0].Name
-		nodeIP = ips[1]
+		nodeIP = nodeIPs[0]
 	})
 
 	ginkgo.It("Should ensure service hairpin traffic is SNATed to hairpin masquerade IP; Switch LB", func() {
@@ -2564,7 +2555,11 @@ var _ = ginkgo.Describe("Service Hairpin SNAT", feature.Service, func() {
 		svcIP, err = createServiceForPodsWithLabel(f, namespaceName, serviceHTTPPort, endpointHTTPPort, "ClusterIP", hairpinPodSel)
 		framework.ExpectNoError(err, fmt.Sprintf("unable to create service: service-for-pods, err: %v", err))
 
-		err = e2eendpointslice.WaitForEndpointCount(context.TODO(), f.ClientSet, namespaceName, "service-for-pods", 1)
+		svc, err := f.ClientSet.CoreV1().Services(namespaceName).Get(context.TODO(), "service-for-pods", metav1.GetOptions{})
+		framework.ExpectNoError(err, "failed to fetch service: service-for-pods")
+		// one backend pod -> one endpoint address per service IP family
+		numBackendPods := 1
+		err = e2eendpointslice.WaitForEndpointCount(context.TODO(), f.ClientSet, namespaceName, "service-for-pods", numBackendPods*len(svc.Spec.IPFamilies))
 		framework.ExpectNoError(err, fmt.Sprintf("service: service-for-pods never had an endpoint, err: %v", err))
 
 		ginkgo.By("by sending a TCP packet to service service-for-pods with type=ClusterIP in namespace " + namespaceName + " from backend pod " + backendName)
@@ -2589,7 +2584,7 @@ var _ = ginkgo.Describe("Service Hairpin SNAT", feature.Service, func() {
 
 		ginkgo.By("creating an host-network backend pod on " + backendNodeName)
 		// create hostNeworkedPods
-		hostNetPort := infraprovider.Get().GetK8HostPort()
+		hostNetPort := infraprovider.Get().GetK8HostPort(f, providerCtx)
 		_, err := createPod(f, backendName, backendNodeName, namespaceName, []string{}, hairpinPodSel, func(p *v1.Pod) {
 			p.Spec.Containers[0].Command = getAgnHostHTTPPortBindFullCMD(hostNetPort)
 			p.Spec.HostNetwork = true
@@ -2601,15 +2596,27 @@ var _ = ginkgo.Describe("Service Hairpin SNAT", feature.Service, func() {
 		svcIP, err = createServiceForPodsWithLabel(f, namespaceName, serviceHTTPPort, hostNetPort, "NodePort", hairpinPodSel)
 		framework.ExpectNoError(err, fmt.Sprintf("unable to create service: service-for-pods, err: %v", err))
 
-		err = e2eendpointslice.WaitForEndpointCount(context.TODO(), f.ClientSet, namespaceName, "service-for-pods", 1)
-		framework.ExpectNoError(err, fmt.Sprintf("service: service-for-pods never had an endpoint, err: %v", err))
-
 		svc, err := f.ClientSet.CoreV1().Services(namespaceName).Get(context.TODO(), "service-for-pods", metav1.GetOptions{})
 		framework.ExpectNoError(err, "failed to fetch service: service-for-pods")
 
+		// one backend pod -> one endpoint address per service IP family
+		numBackendPods := 1
+		err = e2eendpointslice.WaitForEndpointCount(context.TODO(), f.ClientSet, namespaceName, "service-for-pods", numBackendPods*len(svc.Spec.IPFamilies))
+		framework.ExpectNoError(err, fmt.Sprintf("service: service-for-pods never had an endpoint, err: %v", err))
+
 		ginkgo.By("by sending a TCP packet to service service-for-pods with type=NodePort(" + nodeIP + ":" + fmt.Sprint(svc.Spec.Ports[0].NodePort) + ") in namespace " + namespaceName + " from node " + backendNodeName)
 
-		clientIP := pokeEndpointViaNode(backendNodeName, "http", nodeIP, hostNetPort, uint16(svc.Spec.Ports[0].NodePort), "clientip")
+		var clientIP string
+		err = wait.PollImmediate(2*time.Second, 30*time.Second, func() (bool, error) {
+			var pokeErr error
+			clientIP, pokeErr = tryPokeEndpointViaNode(backendNodeName, "http", nodeIP, hostNetPort, uint16(svc.Spec.Ports[0].NodePort), "clientip")
+			if pokeErr != nil || clientIP == "" {
+				return false, nil
+			}
+			return true, nil
+		})
+		framework.ExpectNoError(err, "timed out waiting for successful NodePort response")
+
 		clientIP, _, err = net.SplitHostPort(clientIP)
 		framework.ExpectNoError(err, "failed to parse client ip:port")
 
@@ -2643,7 +2650,7 @@ var _ = ginkgo.Describe("Load Balancer Service Tests with MetalLB", feature.Serv
 		nodes, err := e2enode.GetBoundedReadySchedulableNodes(context.TODO(), f.ClientSet, 2)
 		framework.ExpectNoError(err)
 		if len(nodes.Items) < 2 {
-			framework.Failf("Test requires >= 2 Ready nodes, but there are only %v nodes", len(nodes.Items))
+			e2eskipper.Skipf("Test requires >= 2 Ready nodes, but there are only %v nodes", len(nodes.Items))
 		}
 		backendNodeName = nodes.Items[0].Name
 		nonBackendNodeName = nodes.Items[1].Name
@@ -2682,7 +2689,7 @@ spec:
            claimName: dynamic-claim
       initContainers:
       - name: get-big-file
-        image: ` + images.MetalLBLBService() + `
+        image: ` + images.AgnHost() + `
         command: ['sh', '-c', "dd if=/dev/zero of=/usr/share/nginx/html/big.iso  bs=1024 count=0 seek=102400"]
         volumeMounts:
         - name: data
@@ -2698,17 +2705,13 @@ spec:
           containerPort: 80
       - name: agnhost
         image: ` + images.AgnHost() + `
-        command: ["/agnhost", "netexec", "--http-port=10000"]
+        command: ["/agnhost", "netexec", "--http-port=10000", "--udp-port=10001"]
         ports:
         - name: agnhost
           containerPort: 10000
-      - name: udp-server
-        image: ` + images.UDPServerSrcIPPrinter() + `
-        imagePullPolicy: Always
-        ports:
-        - containerPort: 10001
+        - name: udp
+          containerPort: 10001
           protocol: UDP
-          name: udp
       nodeSelector:
         kubernetes.io/hostname: ` + backendNodeName + `
 
@@ -3184,7 +3187,9 @@ spec:
 		}, 60*time.Second).Should(gomega.BeTrue())
 
 		ginkgo.By("by sending a UDP packet to service " + svcName + " with type=LoadBalancer in namespace " + namespaceName + " with backend pod " + backendName)
-		netcatCmd := fmt.Sprintf("echo hostname | nc -uv -w2 %s %d",
+		// agnhost netexec replies to "clientip" with the observed UDP source address and
+		// also logs it, so either the response or backend logs can verify preservation.
+		netcatCmd := fmt.Sprintf("echo clientip | nc -uv -w2 %s %d",
 			svcLoadBalancerIP,
 			endpointUDPPort,
 		)
@@ -3202,18 +3207,18 @@ spec:
 
 		ginkgo.By("ensure the sourceIP of the external container is preserved!")
 		// Check that sourceIP of the LBService is preserved
-		targetPodLogs, err := e2ekubectl.RunKubectl("default", "logs", "-l", "app=nginx", "--container", "udp-server")
+		targetPodLogs, err := e2ekubectl.RunKubectl("default", "logs", "-l", "app=nginx", "--container", "agnhost")
 		framework.ExpectNoError(err, "failed to inspect logs in backend pods")
-		framework.Logf("Target pod logs (nginx): %q", targetPodLogs)
+		framework.Logf("Target pod logs (agnhost): %q", targetPodLogs)
 		lbClientInf, err := infraprovider.Get().GetExternalContainerNetworkInterface(lbClientExternalContainer, clientNetNetwork)
 		framework.ExpectNoError(err, "failed to get network interface info for network %s within lbclient external container %s", clientNetNetwork.Name(), frrExternalContainer.GetName())
 		framework.Logf("found external container IPv4: %q, IPv6: %q", lbClientInf.IPv4, lbClientInf.IPv6)
-		if strings.Contains(targetPodLogs, lbClientInf.IPv4) {
+		if strings.Contains(targetPodLogs, lbClientInf.IPv4) || strings.Contains(output, lbClientInf.IPv4) {
 			framework.Logf("found the expected srcIP %s!", lbClientInf.IPv4)
-		} else if strings.Contains(targetPodLogs, lbClientInf.IPv6) {
+		} else if strings.Contains(targetPodLogs, lbClientInf.IPv6) || strings.Contains(output, lbClientInf.IPv6) {
 			framework.Logf("found the expected srcIP %s!", lbClientInf.IPv6)
 		} else {
-			framework.Failf("could not get expected srcIP!, target pod logs:\n%q", targetPodLogs)
+			framework.Failf("could not get expected srcIP!, target pod logs:\n%q\nnetcat output:\n%q", targetPodLogs, output)
 		}
 
 		ginkgo.By("patching service " + svcName + " to sessionAffinity=ClientIP at default timeout of 10800")
@@ -3240,7 +3245,7 @@ spec:
 
 		// Check that sourceIP of the LBService is preserved
 		ginkgo.By("ensure the sourceIP of the external container is preserved!")
-		targetPodLogs, err = e2ekubectl.RunKubectl("default", "logs", "-l", "app=nginx", "--container", "udp-server")
+		targetPodLogs, err = e2ekubectl.RunKubectl("default", "logs", "-l", "app=nginx", "--container", "agnhost")
 		framework.ExpectNoError(err, "failed to inspect logs in backend pods")
 		framework.Logf("%v", targetPodLogs)
 		if strings.Count(targetPodLogs, lbClientInf.IPv4) >= 2 {
@@ -3318,7 +3323,7 @@ spec:
 		}, 60*time.Second).Should(gomega.BeTrue())
 
 		ginkgo.By("by sending a UDP packet to service " + svcName + " with type=LoadBalancer in namespace " + namespaceName + " with backend pod " + backendName)
-		netcatCmd := fmt.Sprintf("echo hostname | nc -uv -w2 %s %d",
+		netcatCmd := fmt.Sprintf("echo clientip | nc -uv -w2 %s %d",
 			svcLoadBalancerIP,
 			endpointUDPPort,
 		)
@@ -3336,19 +3341,19 @@ spec:
 
 		ginkgo.By("ensure the sourceIP of the external container is preserved!")
 		// Check that sourceIP of the LBService is preserved
-		targetPodLogs, err := e2ekubectl.RunKubectl("default", "logs", "-l", "app=nginx", "--container", "udp-server")
+		targetPodLogs, err := e2ekubectl.RunKubectl("default", "logs", "-l", "app=nginx", "--container", "agnhost")
 		framework.ExpectNoError(err, "failed to inspect logs in backend pods")
 		framework.Logf("Target pod logs:\n%q", targetPodLogs)
 		lbClientNetworkInterface, err := infraprovider.Get().GetExternalContainerNetworkInterface(lbClientExternalContainer, clientNetNetwork)
 		framework.ExpectNoError(err, "failed to get network interface info for external container %s connected to network %s", frrExternalContainer.Name, clientNetNetwork.Name())
 		lbClientIPv4, lbClientIPv6 := lbClientNetworkInterface.IPv4, lbClientNetworkInterface.IPv6
 		framework.Logf("found external container lbclient IPs: IPv4 %q, IPv6: %q", lbClientIPv4, lbClientIPv6)
-		if strings.Contains(targetPodLogs, lbClientIPv4) {
+		if strings.Contains(targetPodLogs, lbClientIPv4) || strings.Contains(output, lbClientIPv4) {
 			framework.Logf("found the expected srcIP %s!", lbClientIPv4)
-		} else if strings.Contains(targetPodLogs, lbClientIPv6) {
+		} else if strings.Contains(targetPodLogs, lbClientIPv6) || strings.Contains(output, lbClientIPv6) {
 			framework.Logf("found the expected srcIP %s!", lbClientIPv6)
 		} else {
-			framework.Failf("could not get expected srcIP!, target pod logs:\n%q", targetPodLogs)
+			framework.Failf("could not get expected srcIP!, target pod logs:\n%q\nnetcat output:\n%q", targetPodLogs, output)
 		}
 
 		ginkgo.By("label " + nonBackendNodeName + " as egressIP assignable")
@@ -3423,7 +3428,7 @@ spec:
 
 		// Check that sourceIP of the LBService is preserved
 		ginkgo.By("ensure the sourceIP of the external container is preserved!")
-		targetPodLogs, err = e2ekubectl.RunKubectl("default", "logs", "-l", "app=nginx", "--container", "udp-server")
+		targetPodLogs, err = e2ekubectl.RunKubectl("default", "logs", "-l", "app=nginx", "--container", "agnhost")
 		framework.ExpectNoError(err, "failed to inspect logs in backend pods")
 		framework.Logf("%v", targetPodLogs)
 		if strings.Count(targetPodLogs, lbClientIPv4) >= 2 {
@@ -3703,4 +3708,10 @@ func getServingAndReadyEndpointSliceAddresses(epSlice discoveryv1.EndpointSlice)
 		addresses.Insert(ep.Addresses[0])
 	}
 	return addresses
+}
+
+// hostnameMatchesNode matches an agnhost hostname against a node name,
+// accepting either the full node name or its short hostname.
+func hostnameMatchesNode(hostname, nodeName string) bool {
+	return hostname == nodeName || hostname == strings.Split(nodeName, ".")[0]
 }

@@ -91,7 +91,6 @@ var _ = Describe("UserDefinedNodeNetworkController", func() {
 			},
 		}
 		cnnci := CommonNodeNetworkControllerInfo{name: "worker1", watchFactory: &factoryMock}
-		factoryMock.On("GetNode", "worker1").Return(nodeList[0], nil)
 		factoryMock.On("GetNodes").Return(nodeList, nil)
 		NetInfo, err := util.ParseNADInfo(nad)
 		Expect(err).NotTo(HaveOccurred())
@@ -116,12 +115,9 @@ var _ = Describe("UserDefinedNodeNetworkController", func() {
 			},
 		}
 		cnnci := CommonNodeNetworkControllerInfo{name: "worker1", watchFactory: &factoryMock}
-		factoryMock.On("GetNode", "worker1").Return(nodeList[0], nil)
 		factoryMock.On("GetNodes").Return(nodeList, nil)
-		nodeInformer := coreinformermocks.NodeInformer{}
-		factoryMock.On("NodeCoreInformer").Return(&nodeInformer)
-		nodeLister := v1mocks.NodeLister{}
-		nodeInformer.On("Lister").Return(&nodeLister)
+		nodeInformer := nodeInformerWithNode(Default, nodeList[0])
+		factoryMock.On("NodeCoreInformer").Return(nodeInformer)
 		uplinkFactory := uplinkinformerfactory.NewSharedInformerFactory(
 			uplinkfake.NewSimpleClientset(),
 			time.Second,
@@ -163,7 +159,6 @@ var _ = Describe("UserDefinedNodeNetworkController", func() {
 			},
 		}
 		cnnci := CommonNodeNetworkControllerInfo{name: "worker1", watchFactory: &factoryMock}
-		factoryMock.On("GetNode", "worker1").Return(nodeList[0], nil)
 		factoryMock.On("GetNodes").Return(nodeList, nil)
 		nad = ovntest.GenerateNAD("bluenet", "rednad", "greenamespace",
 			types.Layer3Topology, "100.128.0.0/16", types.NetworkRoleSecondary)
@@ -342,7 +337,6 @@ var _ = Describe("UserDefinedNodeNetworkController: UserDefinedPrimaryNetwork Ga
 			},
 		}
 		nodeList := []*corev1.Node{node}
-		factoryMock.On("GetNode", nodeName).Return(nodeList[0], nil)
 		factoryMock.On("GetNodes").Return(nodeList, nil)
 		nodeInformer := coreinformermocks.NodeInformer{}
 		factoryMock.On("NodeCoreInformer").Return(&nodeInformer)
@@ -381,10 +375,10 @@ var _ = Describe("UserDefinedNodeNetworkController: UserDefinedPrimaryNetwork Ga
 			}}).Return(nil)
 		nodeAnnotatorMock.On("Set", mock.Anything, mock.Anything).Return(nil)
 		nodeAnnotatorMock.On("Run").Return(nil)
-		kubeMock.On("SetAnnotationsOnNode", node.Name, map[string]interface{}{
+		kubeMock.On("SetAnnotationsOnNode", mock.Anything, node.Name, map[string]interface{}{
 			"k8s.ovn.org/node-masquerade-subnet": "{\"ipv4\":\"169.254.0.0/17\",\"ipv6\":\"fd69::/112\"}",
 		}).Return(nil)
-		kubeMock.On("SetAnnotationsOnNode", node.Name, map[string]interface{}{
+		kubeMock.On("SetAnnotationsOnNode", mock.Anything, node.Name, map[string]interface{}{
 			"k8s.ovn.org/host-cidrs":          "[\"192.168.1.10/24\",\"fc00:f853:ccd:e793::3/64\"]",
 			"k8s.ovn.org/l3-gateway-config":   "{\"default\":{\"mode\":\"\"}}",
 			"k8s.ovn.org/node-primary-ifaddr": "{\"ipv4\":\"192.168.1.10/24\",\"ipv6\":\"fc00:f853:ccd:e793::3/64\"}",
@@ -421,7 +415,6 @@ var _ = Describe("UserDefinedNodeNetworkController: UserDefinedPrimaryNetwork Ga
 			setUpGatewayFakeOVSCommands(fexec)
 			deleteStaleManagementPortFakeCommands(fexec, mgtPort)
 			getCreationFakeCommands(fexec, mgtPort, mgtPortMAC, netName, nodeName, NetInfo.MTU())
-			getRPFilterLooseModeFakeCommands(fexec)
 			setUpUDNOpenflowManagerFakeOVSCommands(fexec)
 			getDeletionFakeOVSCommands(fexec, mgtPort)
 
@@ -544,7 +537,8 @@ var _ = Describe("UserDefinedNodeNetworkController: UserDefinedPrimaryNetwork Ga
 			Expect(v6MasqIPRule).To(BeTrue())
 
 			By("delete the network and ensure its associated VRF device is also deleted")
-			err = controller.Cleanup()
+			controller.Stop()
+			err = controller.Cleanup(context.Background())
 			Expect(err).NotTo(HaveOccurred())
 			Eventually(func() error {
 				_, err := util.GetNetLinkOps().LinkByName(vrfDeviceName)
@@ -564,6 +558,9 @@ var _ = Describe("UserDefinedNodeNetworkController: UserDefinedPrimaryNetwork Ga
 			return nil
 		})
 		Expect(err).NotTo(HaveOccurred())
+		expectMgmtPortSysctls(Default, types.K8sMgmtIntfName)
+		expectForwardingSysctls(Default, "breth0")
+		expectMgmtPortSysctls(Default, mgtPort)
 		Expect(fexec.CalledMatchesExpected()).To(BeTrue(), fexec.ErrorDesc)
 	})
 })

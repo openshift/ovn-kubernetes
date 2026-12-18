@@ -8,6 +8,7 @@ import (
 	"errors"
 
 	nadinformers "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/informers/externalversions/k8s.cni.cncf.io/v1"
+	frrinformers "github.com/metallb/frr-k8s/pkg/client/informers/externalversions/api/v1beta1"
 
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/tools/record"
@@ -50,6 +51,7 @@ type watchFactory interface {
 	ClusterUserDefinedNetworkInformer() userdefinednetworkinformer.ClusterUserDefinedNetworkInformer
 	NamespaceInformer() coreinformers.NamespaceInformer
 	RouteAdvertisementsInformer() rainformers.RouteAdvertisementsInformer
+	FRRConfigurationsInformer() frrinformers.FRRConfigurationInformer
 	NodeCoreInformer() coreinformers.NodeInformer
 	PodCoreInformer() coreinformers.PodInformer
 	EgressIPInformer() egressipinformer.EgressIPInformer
@@ -244,7 +246,7 @@ type ReconcilableNetworkController interface {
 	// network information on their as there is nothing network manager can do
 	// about it. In this case implementations should either carry their on
 	// retries or log the error and give up.
-	Reconcile(util.NetInfo) error
+	Reconcile(context.Context, util.NetInfo) error
 }
 
 // BaseNetworkController is a ReconcilableNetworkController that can be started and
@@ -259,10 +261,10 @@ type BaseNetworkController interface {
 // itself.
 type NetworkController interface {
 	BaseNetworkController
-	Cleanup() error
+	Cleanup(context.Context) error
 	// HandleNetworkRefChange is only used by nadControllers with Dynamic UDN
 	// to inform the network controller that a relevant NAD has become active or inactive.
-	HandleNetworkRefChange(node string, active bool)
+	HandleNetworkRefChange(ctx context.Context, node string, active bool)
 }
 
 // defaultNetworkManager assumes the default network is

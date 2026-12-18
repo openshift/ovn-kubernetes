@@ -210,7 +210,6 @@ func (r *labelAppender) generate(name string, node types.TestSpec) {
 			break
 		}
 	}
-
 	// Append suite name to test, if it doesn't already have one
 	if !r.excludedTestsFilter.MatchString(newName) && !strings.Contains(newName, "[Suite:") {
 		// OTE derives serial execution from the test name. The Ginkgo Serial
@@ -219,7 +218,11 @@ func (r *labelAppender) generate(name string, node types.TestSpec) {
 		// specs land in the parallel suite and run concurrently with others.
 		isSerial := strings.Contains(newName, "[Serial]") || containsLabel(node.Labels(), "Serial")
 		isConformance := strings.Contains(newName, "[Conformance]")
+		isVirtualization := containsLabel(node.Labels(), "Feature:VirtualMachineSupport")
+
 		switch {
+		case isVirtualization:
+			newLabels += "[Suite:ovn-kubernetes/conformance/serial/virtualization]"
 		case isSerial && isConformance:
 			newLabels += "[Suite:ovn-kubernetes/conformance/serial/minimal]"
 		case isSerial:

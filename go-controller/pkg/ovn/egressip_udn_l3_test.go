@@ -152,7 +152,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 			mutableNetInfoAfter.SetNetworkID(2)
 
 			reconciledNodes := sets.New[string]()
-			gomega.Expect(l3Controller.reconcile(mutableNetInfoAfter, func(node string) {
+			gomega.Expect(l3Controller.reconcile(context.Background(), mutableNetInfoAfter, func(node string) {
 				reconciledNodes.Insert(node)
 			})).To(gomega.Succeed())
 			gomega.Expect(reconciledNodes.Has(node1Name)).To(gomega.BeTrue())
@@ -185,7 +185,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				node,
 				&nadv1.NetworkAttachmentDefinitionList{Items: []nadv1.NetworkAttachmentDefinition{*nad}},
 			)
-			fakeOvn.eIPController.nodeZoneState.Store(node1Name, true)
+			gomega.Expect(fakeOvn.eIPController.SyncNodeCache()).To(gomega.Succeed())
 
 			gomega.Expect(fakeOvn.eIPController.ensureRouterPoliciesForNetwork(mutableNetInfo, node)).To(gomega.Succeed())
 
@@ -784,12 +784,11 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				iCDN, nCDN, _ := net.ParseCIDR(podV4IP + "/23")
 				nCDN.IP = iCDN
 				fakeOvn.controller.nodeName = node1.Name
-				fakeOvn.eIPController.zone = node1.Name
+				fakeOvn.eIPController.nodeName = node1.Name
 				fakeOvn.controller.logicalPortCache.add(&egressPodCDNLocal, "", ovntypes.DefaultNetworkName, "", nil, []*net.IPNet{nCDN})
 				secConInfo, ok := fakeOvn.userDefinedNetworkControllers[networkName1]
 				gomega.Expect(ok).To(gomega.BeTrue())
-				fakeOvn.controller.eIPC.nodeZoneState.Store(node1Name, true)
-				fakeOvn.controller.eIPC.nodeZoneState.Store(node2Name, false)
+				gomega.Expect(fakeOvn.eIPController.SyncNodeCache()).To(gomega.Succeed())
 				err = fakeOvn.networkManager.Start()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				defer fakeOvn.networkManager.Stop()
@@ -985,7 +984,9 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						EgressIP: egressIP2,
 					},
 				}
-				err = patchEgressIP(fakeOvn.controller.kube.PatchEgressIP, eIP.Name, generateEgressIPPatches(eIP1Mark, oneNodeStatus)...)
+				err = patchEgressIP(func(name string, patchData []byte) error {
+					return fakeOvn.controller.kube.PatchEgressIP(context.Background(), name, patchData)
+				}, eIP.Name, generateEgressIPPatches(eIP1Mark, oneNodeStatus)...)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				gomega.Eventually(getEgressIPStatusLen(eIP.Name)).Should(gomega.Equal(1))
 				expectedDatabaseStateOneEgressNode := []libovsdbtest.TestData{
@@ -1118,7 +1119,9 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				gomega.Eventually(fakeOvn.nbClient).Should(libovsdbtest.HaveData(expectedDatabaseStateOneEgressNode))
 
 				ginkgo.By("restore both nodes as egressable")
-				err = patchEgressIP(fakeOvn.controller.kube.PatchEgressIP, eIP.Name, generateEgressIPPatches(eIP1Mark, twoNodeStatus)...)
+				err = patchEgressIP(func(name string, patchData []byte) error {
+					return fakeOvn.controller.kube.PatchEgressIP(context.Background(), name, patchData)
+				}, eIP.Name, generateEgressIPPatches(eIP1Mark, twoNodeStatus)...)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				gomega.Eventually(getEgressIPStatusLen(eIP.Name)).Should(gomega.Equal(2))
 				ginkgo.By("ensure expected equals actual")
@@ -1328,7 +1331,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				nCDN.IP = iCDN
 				fakeOvn.controller.logicalPortCache.add(&egressPodCDNLocal, "", ovntypes.DefaultNetworkName, "", nil, []*net.IPNet{nCDN})
 				fakeOvn.controller.nodeName = node1.Name
-				fakeOvn.eIPController.zone = node1.Name
+				fakeOvn.eIPController.nodeName = node1.Name
 				err = fakeOvn.networkManager.Start()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				defer fakeOvn.networkManager.Stop()
@@ -2073,9 +2076,8 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				nCDN.IP = iCDN
 				fakeOvn.controller.logicalPortCache.add(&egressPodCDN, "", ovntypes.DefaultNetworkName, "", nil, []*net.IPNet{nCDN})
 				fakeOvn.controller.nodeName = node1Name
-				fakeOvn.controller.eIPC.zone = node1Name
-				fakeOvn.controller.eIPC.nodeZoneState.Store(node1Name, true)
-				fakeOvn.controller.eIPC.nodeZoneState.Store(node2Name, false)
+				fakeOvn.controller.eIPC.nodeName = node1Name
+				gomega.Expect(fakeOvn.eIPController.SyncNodeCache()).To(gomega.Succeed())
 				err = fakeOvn.networkManager.Start()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				defer fakeOvn.networkManager.Stop()
@@ -2443,9 +2445,8 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				nCDN.IP = iCDN
 				fakeOvn.controller.logicalPortCache.add(&egressPodCDN, "", ovntypes.DefaultNetworkName, "", nil, []*net.IPNet{nCDN})
 				fakeOvn.controller.nodeName = node1Name
-				fakeOvn.eIPController.zone = node1Name
-				fakeOvn.controller.eIPC.nodeZoneState.Store(node1Name, true)
-				fakeOvn.controller.eIPC.nodeZoneState.Store(node2Name, false)
+				fakeOvn.eIPController.nodeName = node1Name
+				gomega.Expect(fakeOvn.eIPController.SyncNodeCache()).To(gomega.Succeed())
 				// Add pod IPs to UDN cache
 				iUDN, nUDN, _ := net.ParseCIDR(v4Pod1IPNode1Net1 + "/23")
 				nUDN.IP = iUDN
@@ -2829,7 +2830,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				defer fakeOvn.networkManager.Stop()
 				fakeOvn.controller.nodeName = node1Name
-				fakeOvn.eIPController.zone = node1Name
+				fakeOvn.eIPController.nodeName = node1Name
 				fakeOvn.eIPController.ensureNetworkPending(networkName1)
 				gomega.Expect(fakeOvn.eIPController.SyncNetworkReady(networkName1)).To(gomega.Succeed())
 				err = fakeOvn.controller.WatchEgressIPPods()

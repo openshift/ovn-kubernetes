@@ -32,7 +32,7 @@ and set the environmental variable `K8S_VERSION` to the same value. Also make su
 your go directory with `export GOPATH=(...)`.
 
 ```
-K8S_VERSION=v1.36.2
+K8S_VERSION=v1.37.0
 git clone --single-branch --branch $K8S_VERSION https://github.com/kubernetes/kubernetes.git $GOPATH/src/k8s.io/kubernetes/
 pushd $GOPATH/src/k8s.io/kubernetes/
 make WHAT="test/e2e/e2e.test vendor/github.com/onsi/ginkgo/ginkgo cmd/kubectl"
@@ -55,11 +55,19 @@ chmod +x $GOPATH/src/k8s.io/kubernetes/_output/bin/deepcopy-gen
 
 ## Export environment variables
 
-Before setting up KIND and before running the actual tests, export essential environment variables.
+Before setting up KinD and before running the actual tests, export essential environment variables.
 
 The environment variables and their values depend on the actual test scenario that you want to run.
 
-Look at the `e2e` action (search for `name: e2e`) in [ovn-kubernetes/.github/workflows/test.yml](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/.github/workflows/test.yml). Prior to installing kind, set the following environment variables according to your needs:
+Export `OVN_ENABLE_PERSISTENT_IPS=true` before deploying KinD and running tests
+to enable persistent IPs and include tests labeled `Feature:PersistentIPs`.
+Use `false` to disable the feature and exclude those tests. KinD defaults to
+enabling the feature, but the control-plane test runner excludes these tests
+unless the variable is explicitly set to `true`. When invoking the E2E binary
+directly against a cluster without persistent IPs, pass
+`-ginkgo.label-filter='!Feature:PersistentIPs'`.
+
+Look at the `e2e` action (search for `name: e2e`) in [ovn-kubernetes/.github/workflows/test.yml](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/.github/workflows/test.yml). Prior to installing KinD, set the following environment variables according to your needs:
 ```
 export KIND_CLUSTER_NAME=ovn
 export KIND_INSTALL_INGRESS=[true|false]
@@ -69,46 +77,44 @@ export JOB_NAME=(... job name ...)
 export OVN_HYBRID_OVERLAY_ENABLE=[true|false]
 export OVN_MULTICAST_ENABLE=[true|false]
 export OVN_EMPTY_LB_EVENTS=[true|false]
-export OVN_HA=[true|false]
 export OVN_DISABLE_SNAT_MULTIPLE_GWS=[true|false]
 export OVN_GATEWAY_MODE=["local"|"shared"]
 export PLATFORM_IPV4_SUPPORT=[true|false]
 export PLATFORM_IPV6_SUPPORT=[true|false]
-# not required for the OVN Kind installation script, but export this already for later
+# not required for the OVN KinD installation script, but export this already for later
 export OVN_SECOND_BRIDGE=[true|false]
 ```
 
 You can refer to a recent CI run from any pull request in [https://github.com/ovn-kubernetes/ovn-kubernetes/actions](https://github.com/ovn-kubernetes/ovn-kubernetes/actions) to get a valid set of settings.
 
-As an example for the `control-plane-noHA-local-ipv4-snatGW-1br` job, the settings are at time of this writing:
+As an example for the `control-plane-local-ipv4-snatGW-1br` job, the settings are at time of this writing:
 ```
 export KIND_CLUSTER_NAME=ovn
 export KIND_INSTALL_INGRESS=true
 export KIND_ALLOW_SYSTEM_WRITES=true
 export PARALLEL=true
-export JOB_NAME=control-plane-noHA-local-ipv4-snatGW-1br
+export JOB_NAME=control-plane-local-ipv4-snatGW-1br
 export OVN_HYBRID_OVERLAY_ENABLE=true
 export OVN_MULTICAST_ENABLE=true
 export OVN_EMPTY_LB_EVENTS=true
-export OVN_HA=false
 export OVN_DISABLE_SNAT_MULTIPLE_GWS=false
 export OVN_GATEWAY_MODE="local"
 export PLATFORM_IPV4_SUPPORT=true
 export PLATFORM_IPV6_SUPPORT=false
-# not required for the OVN Kind installation script, but export this already for later
+# not required for the OVN KinD installation script, but export this already for later
 export OVN_SECOND_BRIDGE=false
 ```
 
-## KIND
+## KinD
 
-Kubernetes in Docker (KIND) is used to deploy Kubernetes locally where a docker (or podman)
+KinD is used to deploy Kubernetes locally where a docker (or podman)
 container is created per Kubernetes node. The CI tests run on this Kubernetes
-deployment. Therefore, KIND will need to be installed locally.
+deployment. Therefore, KinD will need to be installed locally.
 
-Generic instructions for installing and running OVN-Kubernetes with KIND can be found at:
-[OVN-Kubernetes KIND Setup](https://ovn-kubernetes.io/installation/launching-ovn-kubernetes-on-kind/)
+Generic instructions for installing and running OVN-Kubernetes with KinD can be found at:
+[OVN-Kubernetes KinD Setup](../installation/launching-ovn-kubernetes-on-kind.md)
 
-Make sure to set the required environment variables first (see section above). Then, deploy kind:
+Make sure to set the required environment variables first (see section above). Then, deploy KinD:
 ```
 $ pushd contrib
 $ ./kind.sh
@@ -117,7 +123,7 @@ $ popd
 
 ## Run Tests
 
-To run the tests locally, run a KIND deployment as described above. The E2E
+To run the tests locally, run a KinD deployment as described above. The E2E
 tests look for the kube config file in a special location, so make a copy:
 
 ```
@@ -213,6 +219,61 @@ Ginkgo ran 1 suite in 38.489055861s
 Test Suite Passed
 ~~~
 
+## CRD Integration Tests
+
+CRD integration tests live in `test/crd-integration/` and run against a real
+kube-apiserver + etcd started by [envtest](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/envtest).
+They verify CRD admission behaviour — defaulting, validation, and CEL rules —
+without requiring a full KinD cluster.
+
+Schema-only scenarios that do not need live pod networking live in
+`test/crd-integration/testscenario/`.
+
+### Prerequisites
+
+No cluster is needed.  `setup-envtest` downloads the required kube-apiserver
+and etcd binaries automatically on the first run.
+
+Go 1.26+ must be on `$PATH` (same requirement as the rest of the project).
+
+### Running the CRD integration tests
+
+```bash
+cd $REPO/test
+make test-crd
+```
+
+To pin a specific Kubernetes API version for the embedded API server:
+
+```bash
+make test-crd ENVTEST_K8S_VERSION=1.37.0
+```
+
+### Running a single CRD integration test
+
+`go test -run` matches against the Go test function name (`TestCRDIntegration`),
+not the Ginkgo `It` description.  Use Ginkgo's `--focus` flag after `--` to
+filter by description:
+
+```bash
+cd $REPO/test/crd-integration
+KUBEBUILDER_ASSETS="$(go tool setup-envtest \
+    use 1.37.0 --bin-dir /tmp/envtest-bin -p path)" \
+  go test -v ./... -- --focus "fills in the egress-assignable default"
+```
+
+### Adding new CRD integration tests
+
+All CRDs share a single Ginkgo suite. `suite_test.go` is the one bootstrap: its
+`BeforeSuite` points `envtest.Environment.CRDDirectoryPaths` at
+`helm/ovn-kubernetes/crds/` so every committed CRD manifest is loaded
+automatically, and it registers the CRD schemes the suite exercises.
+
+1. Register its types in the scheme in `suite_test.go`, e.g.
+   `utilruntime.Must(egressipv1.AddToScheme(scheme))`.
+2. Add a `test/crd-integration/<feature>_test.go` with a top-level Ginkgo
+   `Describe` for that CRD.
+
 ### Running a control-plane test
 
 All local tests are defined as `control-plane` tests. To run a single `control-plane` test, target the `control-plane`
@@ -238,7 +299,7 @@ For example:
 ./e2e/multicast.go:	ginkgo.It("should be able to send multicast UDP traffic between nodes", func() {
 # make control-plane WHAT="should be able to send multicast UDP traffic between nodes"
 (...)
-+ go test -timeout=0 -v . -ginkgo.v -ginkgo.focus 'should\sbe\sable\sto\ssend\smulticast\sUDP\straffic\sbetween\snodes' -ginkgo.flakeAttempts 2 '-ginkgo.skip=recovering from deleting db files while maintain connectivity|Should validate connectivity before and after deleting all the db-pods at once in HA mode|Should be allowed to node local cluster-networked endpoints by nodeport services with externalTrafficPolicy=local|e2e ingress to host-networked pods traffic validation|host to host-networked pods traffic validation' -provider skeleton -kubeconfig /root/ovn.conf --num-nodes=2 --report-dir=/root/ovn-kubernetes/test/_artifacts --report-prefix=control-plane_
++ go test -test.timeout 185m -v . -ginkgo.v -ginkgo.focus 'should be able to send multicast UDP traffic between nodes' -ginkgo.fail-on-empty -ginkgo.timeout 180m -ginkgo.flake-attempts 2 '-ginkgo.skip=(...)' '-ginkgo.label-filter=(...)' -provider skeleton -kubeconfig /root/ovn.conf (...)
 I0817 15:26:21.762483 1197731 test_context.go:457] Tolerating taints "node-role.kubernetes.io/control-plane" when considering if nodes are ready
 === RUN   TestE2e
 I0817 15:26:21.762635 1197731 e2e_suite_test.go:67] Saving reports to /root/ovn-kubernetes/test/_artifacts

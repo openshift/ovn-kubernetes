@@ -96,6 +96,7 @@ func renderNADSpec(networkName, nadName string, spec SpecGetter, uplink string, 
 	if err != nil {
 		return nil, fmt.Errorf("failed to render CNI network config: %w", err)
 	}
+
 	cniNetConfRaw, err := json.Marshal(cniNetConf)
 	if err != nil {
 		return nil, err
@@ -176,6 +177,7 @@ func renderCNINetworkConfig(networkName, nadName string, spec SpecGetter, uplink
 
 		netConfSpec.Role = strings.ToLower(string(cfg.Role))
 		netConfSpec.MTU = int(cfg.MTU)
+		netConfSpec.MACSecurityMode = macSecurityModeFromCRD(cfg.MACSecurity)
 		netConfSpec.AllowPersistentIPs = cfg.IPAM != nil && cfg.IPAM.Lifecycle == userdefinednetworkv1.IPAMLifecyclePersistent
 		netConfSpec.Subnets = cidrString(cfg.Subnets)
 		if util.IsPreconfiguredUDNAddressesEnabled() {
@@ -193,8 +195,21 @@ func renderCNINetworkConfig(networkName, nadName string, spec SpecGetter, uplink
 		}
 	case userdefinednetworkv1.NetworkTopologyLocalnet:
 		cfg := spec.GetLocalnet()
+		if err := validateIPAM(cfg.IPAM); err != nil {
+			return nil, err
+		}
+		if ipamEnabled(cfg.IPAM) && len(cfg.Subnets) == 0 {
+			return nil, config.NewSubnetsRequiredError()
+		}
+		if !ipamEnabled(cfg.IPAM) && len(cfg.Subnets) > 0 {
+			return nil, config.NewSubnetsMustBeUnsetError()
+		}
+		if cfg.IPAM != nil && cfg.IPAM.Mode == userdefinednetworkv1.IPAMDHCP {
+			netConfSpec.IPAM.Type = types.IPAMTypeDHCP
+		}
 		netConfSpec.Role = strings.ToLower(string(cfg.Role))
 		netConfSpec.MTU = localnetMTU(cfg.MTU)
+		netConfSpec.MACSecurityMode = macSecurityModeFromCRD(cfg.MACSecurity)
 		netConfSpec.AllowPersistentIPs = cfg.IPAM != nil && cfg.IPAM.Lifecycle == userdefinednetworkv1.IPAMLifecyclePersistent
 		netConfSpec.Subnets = cidrString(cfg.Subnets)
 		netConfSpec.ExcludeSubnets = cidrString(cfg.ExcludeSubnets)
@@ -264,6 +279,16 @@ func renderCNINetworkConfig(networkName, nadName string, spec SpecGetter, uplink
 	if netConfSpec.PhysicalNetworkName != "" {
 		cniNetConf["physicalNetworkName"] = netConfSpec.PhysicalNetworkName
 	}
+	// The Enabled/Disabled modes never set this field as OVN-Kubernetes
+	// handles those itself, inferring them from the presence of subnets.
+	// An explicit ipam section is emitted only when addressing is
+	// delegated to another IPAM plugin, and DHCP is the only such
+	// supported mode today.
+	if netConfSpec.IPAM.Type != "" {
+		cniNetConf["ipam"] = map[string]interface{}{
+			"type": netConfSpec.IPAM.Type,
+		}
+	}
 	if len(netConfSpec.ExcludeSubnets) > 0 {
 		cniNetConf["excludeSubnets"] = netConfSpec.ExcludeSubnets
 	}
@@ -295,6 +320,9 @@ func renderCNINetworkConfig(networkName, nadName string, spec SpecGetter, uplink
 	if netConfSpec.Uplink != "" {
 		cniNetConf["uplink"] = netConfSpec.Uplink
 	}
+	if netConfSpec.MACSecurityMode != "" {
+		cniNetConf["macSecurityMode"] = netConfSpec.MACSecurityMode
+	}
 
 	return cniNetConf, nil
 }
@@ -310,6 +338,22 @@ func transportFromCRD(crdTransport userdefinednetworkv1.TransportOption) string 
 		return types.NetworkTransportEVPN
 	default:
 		return "" // empty string means default OVN transport; kubebuilder prevents unknown values
+	}
+}
+
+// macSecurityModeFromCRD converts the UDN API's MACSecurityConfig mode to NetConf API macSecurityMode values.
+func macSecurityModeFromCRD(macSecurity *userdefinednetworkv1.MACSecurityConfig) string {
+	if macSecurity == nil {
+		return ""
+	}
+
+	switch macSecurity.Mode {
+	case userdefinednetworkv1.MACSecurityDisabled:
+		return types.MACSecurityModeDisabled
+	case userdefinednetworkv1.MACSecurityEnabled:
+		return types.MACSecurityModeEnabled
+	default:
+		return ""
 	}
 }
 

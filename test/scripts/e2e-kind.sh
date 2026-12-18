@@ -33,6 +33,12 @@ KubeProxy
 # NOT IMPLEMENTED; SEE DISCUSSION IN https://github.com/ovn-kubernetes/ovn-kubernetes/pull/1225
 named port.+\[Feature:NetworkPolicy\]
 
+# k8s 1.37: deliberately omits 'named port' from the name so the skip above does not match
+# See: https://github.com/kubernetes/kubernetes/pull/139160
+# TODO: Remove after the bug is fixed in OVNK
+# https://github.com/ovn-kubernetes/ovn-kubernetes/issues/7213
+cannot limit to the requested port.+\[Feature:NetworkPolicy\]
+
 # NOT IMPLEMENTED: Service CIDR is a GA feature in K8s v1.33 which is not yet
 # supported in OVN-K.
 \[sig-network\].+Service CIDRs
@@ -75,9 +81,21 @@ should support named targetPorts that resolve to different ports on different en
 # https://github.com/ovn-kubernetes/ovn-kubernetes/issues/5119
 \[sig-network\] Services should implement NodePort and HealthCheckNodePort correctly when ExternalTrafficPolicy changes
 
+# The upstream pod-generation test replaces the whole annotations map, removing
+# k8s.ovn.org/pod-networks. The pod webhook intentionally rejects that removal.
+# TODO: Revisit when updating the prebuilt tests to Kubernetes 1.38, where the
+# upstream fix is expected. Re-enable after confirming the binary includes it.
+# https://github.com/kubernetes/kubernetes/pull/143019
+pod generation should start at 1 and increment per update
+
 # Skip Alpha features in general
 \[Feature:Alpha\]
 \[Alpha\]
+
+# NOT IMPLEMENTED: localhost NodePorts (kube-proxy feature; OVN-K replaces kube-proxy)
+# New in k8s 1.37 e2e.test — https://kep.k8s.io/6032
+# See: https://github.com/kubernetes/kubernetes/pull/141763
+\[Feature:LocalhostNodePorts\]
 
 # Skip Beta features by feature name for visibility
 \[FeatureGate:MultiCIDRServiceAllocator\] \[Beta\]
@@ -213,6 +231,7 @@ ginkgo --nodes=${NUM_NODES} \
 	--skip=${SKIPPED_TESTS} \
 	--timeout=${TEST_TIMEOUT} \
 	--flake-attempts=${FLAKE_ATTEMPTS} \
+	--fail-on-empty \
 	/usr/local/bin/e2e.test \
 	-- \
 	--kubeconfig=${HOME}/ovn.conf \

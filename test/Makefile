@@ -4,6 +4,30 @@
 E2E_REPORT_DIR:=$(CURDIR)/_artifacts
 JOB_NAME?="$@"
 
+# CRD integration tests — run against a real kube-apiserver + etcd (envtest).
+# setup-envtest downloads the required binaries on first run and caches them in
+# ENVTEST_ASSETS_DIR.  No Kind cluster is needed.
+#
+# Long-term goal: tests from testscenario/ (CRD validation, CEL rules,
+# defaulting) that do not require a full Kind cluster will migrate here.
+# Tracking issue: https://github.com/ovn-kubernetes/ovn-kubernetes/issues/6932
+#
+# Usage:
+#   make test-crd
+#   make test-crd ENVTEST_K8S_VERSION=1.37.0   # override k8s version
+ENVTEST_ASSETS_DIR ?= $(CURDIR)/_artifacts/envtest-bin
+# Use the latest envtest asset release for this k8s minor (may lag K8S_VERSION
+# in .github/workflows/test.yml when patch assets are not published yet).
+ENVTEST_K8S_VERSION ?= 1.37.0
+
+.PHONY: test-crd
+test-crd:
+	mkdir -p $(ENVTEST_ASSETS_DIR)
+	cd crd-integration && \
+	KUBEBUILDER_ASSETS="$$(go tool setup-envtest \
+	    use $(ENVTEST_K8S_VERSION) --bin-dir $(abspath $(ENVTEST_ASSETS_DIR)) -p path)" \
+	go test -count=1 -v ./...
+
 # Make no assumptions about network, so run all tests. If on IPv4 or
 # IPv6 only network, set appropriately to skip related tests.
 PLATFORM_IPV4_SUPPORT?=false
@@ -40,9 +64,9 @@ install-kind:
 	PLATFORM_IPV6_SUPPORT=$(PLATFORM_IPV6_SUPPORT) \
 	./scripts/install-kind.sh
 
-.PHONY : upgrade-ovn
-upgrade-ovn:
-	./scripts/upgrade-ovn.sh
+.PHONY: staged-upgrade-ovn
+staged-upgrade-ovn:
+	./scripts/staged-upgrade-ovn.sh
 
 .PHONY: shard-%
 shard-%:
@@ -62,7 +86,6 @@ control-plane:
 	E2E_REPORT_PREFIX=$(JOB_NAME)_ \
 	PLATFORM_IPV4_SUPPORT=$(PLATFORM_IPV4_SUPPORT) \
 	PLATFORM_IPV6_SUPPORT=$(PLATFORM_IPV6_SUPPORT) \
-	OVN_HA=$(OVN_HA) \
 	./scripts/e2e-cp.sh "$(WHAT)"
 
 .PHONY: conformance

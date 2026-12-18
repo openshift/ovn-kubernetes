@@ -6,6 +6,9 @@ package types
 import "time"
 
 const (
+	// ManagedBGPConfigurationName identifies the shared full-mesh BGP template.
+	ManagedBGPConfigurationName = "ovnk-managed-bgp"
+
 	// Default network name
 	DefaultNetworkName           = "default"
 	DefaultNetworkControllerName = "default-network-controller"
@@ -20,6 +23,13 @@ const (
 	UDNVRFDeviceSuffix = "-udn-vrf"
 	// UDNVRFDevicePrefix vrf device prefix associated with every user
 	UDNVRFDevicePrefix = "mp"
+
+	// MaxInterfaceNameLength is the maximum length of a Linux network
+	// interface name: IFNAMSIZ - 1, where IFNAMSIZ (16) includes the NUL
+	// terminator. Kept as a literal rather than unix.IFNAMSIZ - 1 because
+	// this package also builds on Windows (hybrid-overlay), where
+	// golang.org/x/sys/unix is not available.
+	MaxInterfaceNameLength = 15
 
 	// K8sMgmtIntfName name to be used as an OVS internal port on the node
 	K8sMgmtIntfName = K8sMgmtIntfNamePrefix + "0"
@@ -128,7 +138,6 @@ const (
 	MGMTPortPolicyPriority                = "1005"
 	NodeSubnetPolicyPriority              = "1004"
 	InterNodePolicyPriority               = "1003"
-	UDNHostCIDRPolicyPriority             = "99"
 	HybridOverlaySubnetPriority           = 1002
 	HybridOverlayReroutePriority          = 501
 	DefaultNoRereoutePriority             = 102
@@ -155,12 +164,15 @@ const (
 	// LabelUserDefinedServiceName label key used in mirrored EndpointSlices that contains the service name matching the EndpointSlice
 	LabelUserDefinedServiceName = "k8s.ovn.org/service-name"
 
+	// OVNKProtocol is the protocol value used to mark kernel networking
+	// objects as OVN-Kubernetes-managed. Value 85 is used instead of
+	// RTPROT_OVN (84) so we do not reuse a protocol identifier already
+	// owned by OVN.
+	OVNKProtocol = 85
 	// IFAProtOVNK is the IFA_PROTO value used to mark addresses as
-	// OVN-Kubernetes-managed. Value 85 is used instead of RTPROT_OVN (84)
-	// so we do not reuse a protocol identifier already owned by OVN.
-	// IFA_PROTO requires Linux kernel 5.18+; on older kernels the
-	// attribute is silently ignored.
-	IFAProtOVNK = 85
+	// OVN-Kubernetes-managed. IFA_PROTO requires Linux kernel 5.18+; on
+	// older kernels the attribute is silently ignored.
+	IFAProtOVNK = OVNKProtocol
 
 	// Packet marking
 	EgressIPNodeConnectionMark         = "1008"
@@ -221,7 +233,17 @@ const (
 	OvnK8sTopoAnno            = OvnK8sPrefix + "/" + "topology-version"
 	OvnK8sSmallMTUTaintKey    = OvnK8sPrefix + "/" + "mtu-too-small"
 	OvnRouteAdvertisementsKey = OvnK8sPrefix + "/route-advertisements"
-	OvnDPUHostNodeLabel       = OvnK8sPrefix + "/dpu-host"
+	// OvnRouteAdvertisementsValidatedKey annotates a FRRConfiguration
+	// generated from input validated by the RouteAdvertisements controller
+	OvnRouteAdvertisementsValidatedKey = OvnK8sPrefix + "/route-advertisements-validated"
+
+	// OvnRouteAdvertisementsIntentKey annotates a NAD with what each applied
+	// RouteAdvertisements that advertises its pod network asks for: the target
+	// VRF and whether EgressIPs are advertised too. Nodes read this instead
+	// of the RouteAdvertisements itself.
+	OvnRouteAdvertisementsIntentKey = OvnK8sPrefix + "/route-advertisements-intent"
+	// OvnRouteAdvertisementsNodeKey labels generated configurations for node-scoped watches.
+	OvnRouteAdvertisementsNodeKey = OvnK8sPrefix + "/route-advertisements-node"
 
 	// name of the configmap used to synchronize status (e.g. watch for topology changes)
 	OvnK8sStatusCMName         = "control-plane-status"
@@ -299,6 +321,12 @@ const (
 	Layer2Topology   = "layer2"
 	LocalnetTopology = "localnet"
 
+	// IPAMTypeDHCP is the NAD "ipam.type" value that hands IP address
+	// management on a localnet network over to an external DHCP server:
+	// OVN-Kubernetes allocates no addresses on such networks and only
+	// reports the DHCP-assigned ones.
+	IPAMTypeDHCP = "dhcp"
+
 	// different types of network roles
 	// defined in CNI netconf as a user-defined network
 	NetworkRolePrimary   = "primary"
@@ -315,6 +343,10 @@ const (
 	// Network transport types - canonical format (lowercase)
 	NetworkTransportNoOverlay = "no-overlay"
 	NetworkTransportEVPN      = "evpn"
+
+	// MAC security modes controls MAC spoof protection enforcement on a logical switch
+	MACSecurityModeEnabled  = "enabled"
+	MACSecurityModeDisabled = "disabled"
 
 	// NoOverlaySNATEnabled enables SNAT for outbound traffic
 	NoOverlaySNATEnabled = "enabled"
@@ -333,6 +365,13 @@ const (
 	// MaxLogicalPortTunnelKey is maximum tunnel key that can be requested for a
 	// Logical Switch or Router Port
 	MaxLogicalPortTunnelKey = 32767
+
+	// MinNodeID is 2 because ID 1 maps to the cluster router's join-switch IP.
+	MinNodeID = 2
+
+	// MaxNodeIDs is the highest node ID that can be allocated. Limited to the
+	// maximum number of nodes supported by k8s.
+	MaxNodeIDs = 5000
 
 	// InformerSyncTimeout is used when waiting for the initial informer cache sync
 	// (i.e. all existing objects should be listed by the informer).

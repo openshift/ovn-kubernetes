@@ -24,11 +24,14 @@ import (
 	"github.com/safchain/ethtool"
 	"github.com/vishvananda/netlink"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
+	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/klog/v2"
-	"sigs.k8s.io/knftables"
 
 	"github.com/ovn-kubernetes/libovsdb/client"
 
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kubevirt"
 	ovsops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
@@ -351,13 +354,6 @@ func setupInterface(netns ns.NetNS, containerID, ifName string, ifInfo *PodInter
 			ifnameSuffix = fmt.Sprintf("_%d", containerVeth.Index)
 		}
 
-		// If we have the ipv6 gateway LLA then this is a primary layer2 UDN
-		if len(ifInfo.GatewayIPv6LLA) > 0 {
-			if err = setupIngressFilter(ifName, ifInfo.GatewayIPv6LLA.String()); err != nil {
-				return err
-			}
-		}
-
 		return nil
 	})
 	if err != nil {
@@ -408,6 +404,20 @@ func setupSriovInterface(netns ns.NetNS, containerID, ifName string, ifInfo *Pod
 	} else {
 		// 1. Move netdevice to Container namespace
 		if len(netdevice) != 0 {
+			// Record the original netdevice name as the link alias before touching
+			// the device. It shows which VF backs the renamed pod interface, and
+			// CNI DEL renames the VF back from it when the pod annotations are
+			// already gone. Only simulated devices depend on it: they are veths
+			// identified by name alone, so without the alias they could not be
+			// returned to the host (see returnSimulatedNetdevsToHost). Physical
+			// VFs are found again through their PCI address whatever their name.
+			hostLink, err := util.GetNetLinkOps().LinkByName(netdevice)
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to lookup device %s: %v", netdevice, err)
+			}
+			if err := util.GetNetLinkOps().LinkSetAlias(hostLink, netdevice); err != nil {
+				return nil, nil, fmt.Errorf("failed to set alias on device %s: %v", netdevice, err)
+			}
 			newNetdevName, err := safeMoveIfToNetns(netdevice, netns, containerID)
 			if err != nil {
 				return nil, nil, err
@@ -706,7 +716,7 @@ func ConfigureOVS(ctx context.Context, ovsClient client.Client, namespace, podNa
 		return err
 	} else if exists {
 		if existingIfaceID != ifaceID {
-			return fmt.Errorf("OVS port %s was added for iface-id (%s), now readding it for (%s)", hostIfaceName, existingIfaceID, ifaceID)
+			return fmt.Errorf("OVS port %s was added for iface-id (%s), now re-adding it for (%s)", hostIfaceName, existingIfaceID, ifaceID)
 		}
 		if existingNADKey != ifInfo.NADKey {
 			return fmt.Errorf("OVS port %s was added for NAD (%s), expect (%s)", hostIfaceName, existingNADKey, ifInfo.NADKey)
@@ -831,7 +841,7 @@ func ConfigureOVS(ctx context.Context, ovsClient client.Client, namespace, podNa
 
 type PodRequestInterfaceOps interface {
 	ConfigureInterface(pr *PodRequest, ovsClient client.Client, getter PodInfoGetter, ifInfo *PodInterfaceInfo) ([]*current.Interface, error)
-	UnconfigureInterface(pr *PodRequest, ifInfo *PodInterfaceInfo) error
+	UnconfigureInterface(pr *PodRequest, ifInfo *PodInterfaceInfo, podLister corev1listers.PodLister, pod *corev1.Pod) error
 }
 
 type defaultPodRequestInterfaceOps struct{}
@@ -929,7 +939,83 @@ func (*defaultPodRequestInterfaceOps) ConfigureInterface(pr *PodRequest, ovsClie
 	return []*current.Interface{hostIface, contIface}, nil
 }
 
-func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ifInfo *PodInterfaceInfo) error {
+// returnNetdevToHost renames a container netdevice back to oldName and moves
+// it to the host network namespace. Must be called from within the container
+// network namespace.
+func returnNetdevToHost(link netlink.Link, oldName string, hostNS ns.NetNS) error {
+	name := link.Attrs().Name
+	if err := util.GetNetLinkOps().LinkSetDown(link); err != nil {
+		return fmt.Errorf("failed to bring down container interface %s: %v", name, err)
+	}
+	if name != oldName {
+		if err := util.GetNetLinkOps().LinkSetName(link, oldName); err != nil {
+			return fmt.Errorf("failed to rename container interface %s to %s: %v", name, oldName, err)
+		}
+	}
+	if err := util.GetNetLinkOps().LinkSetNsFd(link, int(hostNS.Fd())); err != nil {
+		return fmt.Errorf("failed to move container interface %s back to host namespace: %v", oldName, err)
+	}
+	return nil
+}
+
+// returnSimulatedNetdevsToHost returns any simulated netdevices still present in the
+// pod network namespace to the host during CNI DEL of the default network.
+//
+// The runtime only issues a DEL for the default network: the primary UDN
+// attachment shares the sandbox and no separate DEL ever comes for it, so
+// without this it would be destroyed together with the namespace. A simulated
+// device is a veth: losing the pod-side end also destroys the DPU-side
+// representor peer, permanently breaking any future pod assigned the same VF.
+//
+// A link is recognized as a simulated netdevice when its name is the primary
+// UDN interface name, or its name or alias matches the simulated netdevice
+// naming pattern. The restore name is taken from the link alias recorded at
+// setup time, or from the link name itself when that already matches the
+// pattern and no alias was recorded. A link whose original name cannot be
+// determined is left in place, since the simulated allocator resolves devices
+// strictly by name and could never find it again anyway. Renaming before the
+// move keeps retries idempotent: a link already renamed by an interrupted run
+// is recognized again through its name or alias.
+func returnSimulatedNetdevsToHost(netns, hostNS ns.NetNS) error {
+	return netns.Do(func(_ ns.NetNS) error {
+		links, err := util.GetNetLinkOps().LinkList()
+		if err != nil {
+			return fmt.Errorf("failed to list container interfaces: %v", err)
+		}
+		var errs []error
+		for _, link := range links {
+			attrs := link.Attrs()
+			if attrs == nil {
+				continue
+			}
+			name, alias := attrs.Name, attrs.Alias
+			isCandidate := name == primaryUDNIfName ||
+				util.IsSimulatedNetdevName(name) ||
+				util.IsSimulatedNetdevName(alias)
+			if !isCandidate {
+				continue
+			}
+			var oldName string
+			switch {
+			case util.IsSimulatedNetdevName(alias):
+				oldName = alias
+			case util.IsSimulatedNetdevName(name):
+				oldName = name
+			default:
+				klog.Warningf("Cannot determine the original name of simulated netdevice %s, leaving it in the container namespace", name)
+				continue
+			}
+			if err := returnNetdevToHost(link, oldName, hostNS); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			klog.Infof("Returned simulated netdevice %s to host namespace", oldName)
+		}
+		return errors.Join(errs...)
+	})
+}
+
+func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ifInfo *PodInterfaceInfo, podLister corev1listers.PodLister, pod *corev1.Pod) error {
 	podDesc := fmt.Sprintf("for pod %s/%s NAD %s", pr.PodNamespace, pr.PodName, pr.nadName)
 	klog.V(5).Infof("Tear down interface (%+v) %s", *pr, podDesc)
 	if ifInfo.IsDPUHostMode {
@@ -971,27 +1057,21 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ifInf
 			}
 			if pr.CNIConf.DeviceID != "" {
 				// SR-IOV Case
-				err = util.GetNetLinkOps().LinkSetDown(link)
-				if err != nil {
-					return fmt.Errorf("failed to bring down container interface %s %s: %v", pr.IfName, podDesc, err)
-				}
-				// rename netdevice to make sure it is unique in the host namespace:
-				// if original name of netdevice is empty, sandbox id and a '0' letter prefix is used to make up the unique name.
+				// rename the netdevice back to its original name to make sure
+				// it is unique in the host namespace. If the original name is
+				// unknown, fall back to the link alias recorded at setup time,
+				// then to a unique placeholder derived from the sandbox id and
+				// the link index.
 				oldName := ifInfo.NetdevName
+				if oldName == "" {
+					oldName = link.Attrs().Alias
+				}
 				if oldName == "" {
 					id := fmt.Sprintf("_0%d", link.Attrs().Index)
 					oldName = pr.SandboxID[:(15-len(id))] + id
 				}
-				err = util.GetNetLinkOps().LinkSetName(link, oldName)
-				if err != nil {
-					return fmt.Errorf("failed to rename container interface %s to %s %s: %v",
-						pr.IfName, oldName, podDesc, err)
-				}
-				// move netdevice to host netns
-				err = util.GetNetLinkOps().LinkSetNsFd(link, int(hostNS.Fd()))
-				if err != nil {
-					return fmt.Errorf("failed to move container interface %s back to host namespace %s: %v",
-						pr.IfName, podDesc, err)
+				if err := returnNetdevToHost(link, oldName, hostNS); err != nil {
+					return fmt.Errorf("%v %s", err, podDesc)
 				}
 			}
 			if isSecondary {
@@ -1001,6 +1081,17 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ifInf
 		})
 		if err != nil {
 			klog.Errorf("Error in UnconfigureInterface: %v", err)
+		}
+
+		if ifInfo.IsDPUHostMode && ifInfo.IsSimulatedDPU && !isSecondary {
+			// Return any simulated netdevices left in the sandbox (the primary
+			// UDN attachment in particular, which gets no DEL of its own) to
+			// the host before the namespace is destroyed. Propagate errors so
+			// that the runtime retries the DEL rather than proceeding with the
+			// namespace teardown.
+			if err := returnSimulatedNetdevsToHost(netns, hostNS); err != nil {
+				return fmt.Errorf("failed to return simulated netdevices to host namespace %s: %v", podDesc, err)
+			}
 		}
 	}
 
@@ -1043,12 +1134,12 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ifInf
 		if err != nil {
 			klog.Errorf("Failed to clearPodBandwidth sandbox %v %s: %v", pr.SandboxID, podDesc, err)
 		}
-		pr.deletePodConntrack()
+		pr.deletePodConntrack(podLister, pod)
 	}
 	return nil
 }
 
-func (pr *PodRequest) deletePodConntrack() {
+func (pr *PodRequest) deletePodConntrack(podLister corev1listers.PodLister, pod *corev1.Pod) {
 	if pr.CNIConf.PrevResult == nil {
 		return
 	}
@@ -1057,6 +1148,16 @@ func (pr *PodRequest) deletePodConntrack() {
 		klog.Warningf("Could not convert result to current version: %v", err)
 		return
 	}
+
+	// During KubeVirt live migration the VM IPs are preserved and move to the
+	// migration target pod running on another node. Flushing them on this
+	// pod's CNI DEL would tear down established connections (e.g. the
+	// north/south NodePort/SNAT ingress connection routed to the VM) that must
+	// survive the migration. Compute, once per DEL, the set of IPs still owned
+	// by another living pod of the VM and skip only those; genuinely released
+	// IPs (e.g. the source pod's infrastructure IP for a primary UDN) are
+	// still flushed as before.
+	preservedIPs := pr.migrationPreservedIPs(podLister, pod)
 
 	for _, ip := range result.IPs {
 		// Skip known non-sandbox interfaces
@@ -1067,12 +1168,75 @@ func (pr *PodRequest) deletePodConntrack() {
 				continue
 			}
 		}
+		if preservedIPs.Has(ip.Address.IP.String()) {
+			klog.V(5).Infof("Skipping conntrack flush for pod %s/%s IP %s: IP is preserved on another pod of the live-migrated VM",
+				pr.PodNamespace, pr.PodName, ip.Address.IP.String())
+			continue
+		}
 		_, err = util.DeleteConntrack(ip.Address.IP.String(), 0, "", netlink.ConntrackReplyAnyIP, nil)
 		if err != nil {
 			klog.Errorf("Failed to delete Conntrack Entry for %s: %v", ip.Address.IP.String(), err)
 			continue
 		}
 	}
+}
+
+// migrationPreservedIPs returns the set of IP addresses that are preserved on
+// another living pod of the same KubeVirt VM as the pod being torn down,
+// because of a live migration: the migration target pod when the source is
+// deleted, or the source pod when a failed migration target is deleted.
+// All networks are considered: VMs on the cluster default network can preserve
+// their IPs across nodes too. deletePodConntrack still flushes addresses that
+// are not owned by the surviving pod, such as released infrastructure IPs.
+//
+// An empty set is returned (flush everything, the previous behavior) when:
+//   - podLister or pod is nil (the unprivileged CNI shim has no apiserver
+//     access, or the pod is already gone)
+//   - the pod does not belong to a live-migratable VM
+//   - there is no live migration, or no other living pod of the VM owns IPs
+//
+// Note: podLister requires cluster-wide pod visibility, since the surviving
+// pod of a live migration always runs on a different node. The cniserver's
+// podLister is backed by factory.PodInformer(), which watches pods
+// on all nodes.
+func (pr *PodRequest) migrationPreservedIPs(podLister corev1listers.PodLister, pod *corev1.Pod) sets.Set[string] {
+	preservedIPs := sets.New[string]()
+	if podLister == nil || pod == nil {
+		return preservedIPs
+	}
+	// DiscoverLiveMigrationStatus already filters non-VM pods. Primary UDN
+	// binding plugins can migrate without the legacy pod-bridge annotation.
+	status, err := kubevirt.DiscoverLiveMigrationStatus(podLister, pod)
+	if err != nil {
+		klog.Warningf("Failed to discover live migration status for pod %s/%s: %v", pr.PodNamespace, pr.PodName, err)
+		return preservedIPs
+	}
+	if status == nil {
+		return preservedIPs
+	}
+	for _, vmPod := range []*corev1.Pod{status.SourcePod, status.TargetPod} {
+		if vmPod == nil || vmPod.Name == pr.PodName || util.PodCompleted(vmPod) {
+			continue
+		}
+		podNetworks, err := util.UnmarshalPodAnnotationAllNetworks(vmPod.Annotations)
+		if err != nil {
+			klog.Warningf("Failed to unmarshal OVN pod annotation of live migration pod %s/%s: %v",
+				vmPod.Namespace, vmPod.Name, err)
+			continue
+		}
+		for _, podNetwork := range podNetworks {
+			for _, ipStr := range podNetwork.IPs {
+				ip, _, err := net.ParseCIDR(ipStr)
+				if err != nil {
+					klog.Warningf("Failed to parse IP %q from OVN pod annotation of live migration pod %s/%s: %v",
+						ipStr, vmPod.Namespace, vmPod.Name, err)
+					continue
+				}
+				preservedIPs.Insert(ip.String())
+			}
+		}
+	}
+	return preservedIPs
 }
 
 func (pr *PodRequest) deletePort(ifaceName, podNamespace, podName string) {
@@ -1116,69 +1280,4 @@ func (pr *PodRequest) deletePorts(ifaces []string, podNamespace, podName string)
 	for _, iface := range ifaces {
 		pr.deletePort(iface, podNamespace, podName)
 	}
-}
-
-// setupIngressFilter sets up an ingress filter using nftables to block
-// unwanted ICMPv6 Router Advertisement (RA) packets on a specific device.
-// It creates a new nftables table, chain, and rule to drop RA packets
-// that do not match the specified gateway link-local address (gwLLA) and
-// have a Router Advertisement (RA) lifetime not equal to 0.
-//
-// The nftables rule created by this function looks like:
-// `icmpv6 type nd-router-advert ip6 saddr != <gwLLA> @th,48,16 != 0 drop`
-//
-// Parameters:
-//   - ifaceName: The name of the network interface where the ingress filter
-//     should be applied.
-//   - gwLLA: The gateway link-local address to match against in the RA packets.
-//
-// Returns:
-// - error: An error if the nftables setup fails, otherwise nil.
-func setupIngressFilter(ifaceName, gwLLA string) error {
-	const (
-		tableName   = "ingress_filter" // Name of the nftables table to be created
-		rasLifetime = "@th,48,16"      // Offset for RA lifetime field in ICMPv6 packets
-	)
-
-	// Initialize a new nftables table for the ingress filter
-	nft, err := knftables.New(knftables.NetDevFamily, tableName)
-	if err != nil {
-		return fmt.Errorf("failed to initialize table: %w", err)
-	}
-
-	// Delegate the setup of the filter with the specified table and lifetime matcher
-	return setupIngressFilterWithTableAndLifetimeMatcher(nft, ifaceName, gwLLA, rasLifetime)
-}
-
-func setupIngressFilterWithTableAndLifetimeMatcher(nft knftables.Interface, ifaceName, gwLLA, rasLifetime string) error {
-	const (
-		chainName = "input"
-	)
-
-	tx := nft.NewTransaction()
-
-	tx.Add(&knftables.Table{})
-
-	tx.Add(&knftables.Chain{
-		Name:     chainName,
-		Type:     knftables.PtrTo(knftables.FilterType),
-		Hook:     knftables.PtrTo(knftables.IngressHook),
-		Priority: knftables.PtrTo(knftables.FilterPriority),
-		Device:   knftables.PtrTo(ifaceName),
-	})
-
-	tx.Add(&knftables.Rule{
-		Chain: chainName,
-		Rule: knftables.Concat(
-			"icmpv6", "type", "nd-router-advert", "ip6", "saddr", "!=", gwLLA, rasLifetime, "!=", "0", "drop",
-		),
-	})
-
-	// Execute the transaction
-	if err := nft.Run(context.Background(), tx); err != nil {
-		return fmt.Errorf("could not update netdev nftables: %v", err)
-	}
-
-	return nil
-
 }
