@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math/rand"
 	"net"
-	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -20,28 +18,9 @@ import (
 	netutils "k8s.io/utils/net"
 )
 
-type PingPodResourceNode struct {
-	Name      string
-	Namespace string
-	Nodename  string
-	Template  string
-}
-
 type AclSettings struct {
 	DenySetting  string `json:"deny"`
 	AllowSetting string `json:"allow"`
-}
-
-func (pod *PingPodResourceNode) CreatePingPodNode(oc *exutil.CLI) {
-	err := wait.PollUntilContextTimeout(context.Background(), 3*time.Second, 20*time.Second, true, func(_ context.Context) (bool, error) {
-		err1 := ApplyResourceFromTemplateByAdmin(oc, "--ignore-unknown-parameters=true", "-f", pod.Template, "-p", "NAME="+pod.Name, "NAMESPACE="+pod.Namespace, "NODENAME="+pod.Nodename)
-		if err1 != nil {
-			e2e.Logf("the err:%v, and try next round", err1)
-			return false, nil
-		}
-		return true, nil
-	})
-	o.Expect(err).NotTo(o.HaveOccurred(), fmt.Sprintf("fail to create pod %v", pod.Name))
 }
 
 func RemoveResource(oc *exutil.CLI, asAdmin bool, withoutNamespace bool, parameters ...string) {
@@ -77,43 +56,6 @@ func DoAction(oc *exutil.CLI, action string, asAdmin bool, withoutNamespace bool
 		return oc.Run(action).Args(parameters...).Output()
 	}
 	return "", nil
-}
-
-func ApplyResourceFromTemplateByAdmin(oc *exutil.CLI, parameters ...string) error {
-	var configFile string
-	err := wait.PollUntilContextTimeout(context.TODO(), 3*time.Second, 60*time.Second, true, func(_ context.Context) (bool, error) {
-		output, err := oc.AsAdmin().Run("process").Args(parameters...).Output()
-		if err != nil {
-			e2e.Logf("the err:%v, and try next round", err)
-			return false, nil
-		}
-		tmpFile, err := os.CreateTemp("", GetRandomString()+"resource-*.json")
-		if err != nil {
-			e2e.Logf("failed to create temp file: %v, and try next round", err)
-			return false, nil
-		}
-		defer func() { _ = tmpFile.Close() }()
-		if _, err := tmpFile.Write([]byte(output)); err != nil {
-			e2e.Logf("failed to write temp file: %v, and try next round", err)
-			return false, nil
-		}
-		configFile = tmpFile.Name()
-		return true, nil
-	})
-	o.Expect(err).NotTo(o.HaveOccurred(), fmt.Sprintf("as admin fail to process %v", parameters))
-
-	e2e.Logf("the file of resource is %s", configFile)
-	return oc.WithoutNamespace().AsAdmin().Run("apply").Args("-f", configFile).Execute()
-}
-
-func GetRandomString() string {
-	chars := "abcdefghijklmnopqrstuvwxyz0123456789"
-	seed := rand.New(rand.NewSource(time.Now().UnixNano()))
-	buffer := make([]byte, 8)
-	for index := range buffer {
-		buffer[index] = chars[seed.Intn(len(chars))]
-	}
-	return string(buffer)
 }
 
 func GetPodStatus(oc *exutil.CLI, namespace string, podName string) (string, error) {
@@ -197,12 +139,6 @@ func CheckIPStackType(oc *exutil.CLI) string {
 		return "ipv4single"
 	}
 	return ""
-}
-
-// For normal user to create resources in the specified namespace from the file (not template)
-func CreateResourceFromFile(oc *exutil.CLI, ns, file string) {
-	err := oc.AsAdmin().WithoutNamespace().Run("create").Args("-f", file, "-n", ns).Execute()
-	o.Expect(err).NotTo(o.HaveOccurred())
 }
 
 // GetPodIP returns IPv6 and IPv4 in vars in order on dual stack respectively and main IP in case of single stack (v4 or v6) in 1st var, and nil in 2nd var

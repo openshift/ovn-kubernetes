@@ -3,7 +3,6 @@ package ote
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -15,7 +14,6 @@ import (
 	e2e "k8s.io/kubernetes/test/e2e/framework"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 
-	"github.com/ovn-kubernetes/ovn-kubernetes/openshift/pkg/ote/testdata"
 	oteutils "github.com/ovn-kubernetes/ovn-kubernetes/openshift/pkg/ote/utils"
 )
 
@@ -32,13 +30,6 @@ var _ = g.Describe("[sig-network] SDN networkpolicy", func() {
 	})
 
 	g.It("[JIRA:Networking][OTP][ovn-kubernetes-ote] 41082-Check ACL audit logs can be extracted", func() {
-		var (
-			buildPruningBaseDir = testdata.FixturePath("networking")
-			allowFromSameNS     = filepath.Join(buildPruningBaseDir, "networkpolicy/allow-from-same-namespace.yaml")
-			ingressTypeFile     = filepath.Join(buildPruningBaseDir, "networkpolicy/default-deny-ingress.yaml")
-			pingPodNodeTemplate = filepath.Join(buildPruningBaseDir, "ping-for-pod-specific-node-template.yaml")
-		)
-
 		nodeList, err := e2enode.GetReadySchedulableNodes(context.TODO(), oc.KubeFramework().ClientSet)
 		o.Expect(err).NotTo(o.HaveOccurred())
 		if len(nodeList.Items) < 2 {
@@ -55,31 +46,18 @@ var _ = g.Describe("[sig-network] SDN networkpolicy", func() {
 		o.Expect(err1).NotTo(o.HaveOccurred())
 
 		g.By("create default deny ingress networkpolicy in ns1")
-		oteutils.CreateResourceFromFile(oc, ns1, ingressTypeFile)
+		oteutils.CreateDefaultDenyIngressPolicy(oc, ns1)
 
 		g.By("create allow same namespace networkpolicy in ns1")
-		oteutils.CreateResourceFromFile(oc, ns1, allowFromSameNS)
+		oteutils.CreateAllowFromSameNamespacePolicy(oc, ns1)
 
 		g.By("create 1st hello pod in ns1")
-		pod1ns1 := oteutils.PingPodResourceNode{
-			Name:      "hello-pod1",
-			Namespace: ns1,
-			Nodename:  nodeList.Items[0].Name,
-			Template:  pingPodNodeTemplate,
-		}
-		pod1ns1.CreatePingPodNode(oc)
-		oteutils.WaitPodReady(oc, pod1ns1.Namespace, pod1ns1.Name)
+		oteutils.CreateAgnhostPodOnNode(oc, "hello-pod1", ns1, nodeList.Items[0].Name)
+		oteutils.WaitPodReady(oc, ns1, "hello-pod1")
 
 		g.By("create 2nd hello pod in ns1")
-		pod2ns1 := oteutils.PingPodResourceNode{
-			Name:      "hello-pod2",
-			Namespace: ns1,
-			Nodename:  nodeList.Items[1].Name,
-			Template:  pingPodNodeTemplate,
-		}
-
-		pod2ns1.CreatePingPodNode(oc)
-		oteutils.WaitPodReady(oc, pod2ns1.Namespace, pod2ns1.Name)
+		oteutils.CreateAgnhostPodOnNode(oc, "hello-pod2", ns1, nodeList.Items[1].Name)
+		oteutils.WaitPodReady(oc, ns1, "hello-pod2")
 
 		// Capture the existing log so the assertion only considers records appended
 		// by the traffic this test generates, not a stale verdict=allow from before.
@@ -95,13 +73,6 @@ var _ = g.Describe("[sig-network] SDN networkpolicy", func() {
 
 	})
 	g.It("[JIRA:Networking][OTP][ovn-kubernetes-ote][FdpOvnOvs] 41407-Check networkpolicy ACL audit message is logged with correct policy name", func() {
-		var (
-			buildPruningBaseDir = testdata.FixturePath("networking")
-			allowFromSameNS     = filepath.Join(buildPruningBaseDir, "networkpolicy/allow-from-same-namespace.yaml")
-			ingressTypeFile     = filepath.Join(buildPruningBaseDir, "networkpolicy/default-deny-ingress.yaml")
-			pingPodNodeTemplate = filepath.Join(buildPruningBaseDir, "ping-for-pod-specific-node-template.yaml")
-		)
-
 		nodeList, err := e2enode.GetReadySchedulableNodes(context.TODO(), oc.KubeFramework().ClientSet)
 		o.Expect(err).NotTo(o.HaveOccurred())
 		if len(nodeList.Items) < 2 {
@@ -119,29 +90,22 @@ var _ = g.Describe("[sig-network] SDN networkpolicy", func() {
 			o.Expect(err1).NotTo(o.HaveOccurred())
 
 			g.By(fmt.Sprintf("Create default deny ingress networkpolicy in %s", namespaces[i]))
-			oteutils.CreateResourceFromFile(oc, namespaces[i], ingressTypeFile)
+			oteutils.CreateDefaultDenyIngressPolicy(oc, namespaces[i])
 			output, err := oc.Run("get").Args("networkpolicy").Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
 			o.Expect(output).To(o.ContainSubstring(policyList[0]))
 
 			g.By(fmt.Sprintf("Create allow same namespace networkpolicy in %s", namespaces[i]))
-			oteutils.CreateResourceFromFile(oc, namespaces[i], allowFromSameNS)
+			oteutils.CreateAllowFromSameNamespacePolicy(oc, namespaces[i])
 			output, err = oc.Run("get").Args("networkpolicy").Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
 			o.Expect(output).To(o.ContainSubstring(policyList[1]))
 
-			pod := oteutils.PingPodResourceNode{
-				Name:      "",
-				Namespace: namespaces[i],
-				Nodename:  "",
-				Template:  pingPodNodeTemplate,
-			}
 			for j := 0; j < 2; j++ {
 				g.By(fmt.Sprintf("Create hello pod in %s", namespaces[i]))
-				pod.Name = "hello-pod" + strconv.Itoa(j)
-				pod.Nodename = nodeList.Items[j].Name
-				pod.CreatePingPodNode(oc)
-				oteutils.WaitPodReady(oc, pod.Namespace, pod.Name)
+				podName := "hello-pod" + strconv.Itoa(j)
+				oteutils.CreateAgnhostPodOnNode(oc, podName, namespaces[i], nodeList.Items[j].Name)
+				oteutils.WaitPodReady(oc, namespaces[i], podName)
 			}
 			g.By(fmt.Sprintf("Checking connectivity from second pod to  first pod to generate messages in %s", namespaces[i]))
 			oteutils.CurlPod2PodPass(oc, namespaces[i], "hello-pod1", namespaces[i], "hello-pod0")
@@ -168,13 +132,6 @@ var _ = g.Describe("[sig-network] SDN networkpolicy", func() {
 
 	})
 	g.It("[JIRA:Networking][OTP][ovn-kubernetes-ote][WRS][V-BR.33] 41080-Check network policy ACL audit messages are logged to journald", g.Serial, func() {
-		var (
-			buildPruningBaseDir = testdata.FixturePath("networking")
-			allowFromSameNS     = filepath.Join(buildPruningBaseDir, "networkpolicy/allow-from-same-namespace.yaml")
-			ingressTypeFile     = filepath.Join(buildPruningBaseDir, "networkpolicy/default-deny-ingress.yaml")
-			pingPodNodeTemplate = filepath.Join(buildPruningBaseDir, "ping-for-pod-specific-node-template.yaml")
-		)
-
 		nodeList, err := e2enode.GetReadySchedulableNodes(context.TODO(), oc.KubeFramework().ClientSet)
 		o.Expect(err).NotTo(o.HaveOccurred())
 		if len(nodeList.Items) < 2 {
@@ -218,31 +175,18 @@ var _ = g.Describe("[sig-network] SDN networkpolicy", func() {
 		o.Expect(err1).NotTo(o.HaveOccurred())
 
 		g.By("create default deny ingress networkpolicy in ns1")
-		oteutils.CreateResourceFromFile(oc, ns1, ingressTypeFile)
+		oteutils.CreateDefaultDenyIngressPolicy(oc, ns1)
 
 		g.By("create allow same namespace networkpolicy in ns1")
-		oteutils.CreateResourceFromFile(oc, ns1, allowFromSameNS)
+		oteutils.CreateAllowFromSameNamespacePolicy(oc, ns1)
 
 		g.By("create 1st hello pod in ns1")
-		pod1ns1 := oteutils.PingPodResourceNode{
-			Name:      "hello-pod1",
-			Namespace: ns1,
-			Nodename:  nodeList.Items[0].Name,
-			Template:  pingPodNodeTemplate,
-		}
-		pod1ns1.CreatePingPodNode(oc)
-		oteutils.WaitPodReady(oc, pod1ns1.Namespace, pod1ns1.Name)
+		oteutils.CreateAgnhostPodOnNode(oc, "hello-pod1", ns1, nodeList.Items[0].Name)
+		oteutils.WaitPodReady(oc, ns1, "hello-pod1")
 
 		g.By("create 2nd hello pod in ns1")
-		pod2ns1 := oteutils.PingPodResourceNode{
-			Name:      "hello-pod2",
-			Namespace: ns1,
-			Nodename:  nodeList.Items[1].Name,
-			Template:  pingPodNodeTemplate,
-		}
-
-		pod2ns1.CreatePingPodNode(oc)
-		oteutils.WaitPodReady(oc, pod2ns1.Namespace, pod2ns1.Name)
+		oteutils.CreateAgnhostPodOnNode(oc, "hello-pod2", ns1, nodeList.Items[1].Name)
+		oteutils.WaitPodReady(oc, ns1, "hello-pod2")
 
 		g.By("Checking connectivity from pod2 to pod1 to generate messages")
 		oteutils.CurlPod2PodPass(oc, ns1, "hello-pod2", ns1, "hello-pod1")
