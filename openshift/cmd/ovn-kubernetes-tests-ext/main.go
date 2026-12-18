@@ -53,6 +53,18 @@ const (
 	featureLabelMACSecurity           = "Feature:MACSecurity"
 	// Test constants used for test categorization and filtering
 	EIPSecondaryNetworkTestPrefix = "secondary-host-eip"
+	// EIPMultiNICTestInfix marks EgressIP tests that egress over a secondary
+	// host interface. Like secondary-host-eip tests, they require a
+	// pre-configured secondary network (baremetal only).
+	EIPMultiNICTestInfix = "[Multi-NIC EgressIP]"
+	// EgressNodeSelectorTestInfix identifies the EgressIP egressNodeSelector
+	// specs. They are gated behind the EgressIPNodeSelector feature gate.
+	EgressNodeSelectorTestInfix = "egressNodeSelector"
+	// EgressIPNodeSelectorFeatureGate is the openshift/api feature gate name
+	// (TechPreview/DevPreview) guarding egressNodeSelector. Tagging the specs
+	// with FeatureGate:<name> makes Sippy aggregate them under the gate; the
+	// matching environment selector restricts them to lanes where it is on.
+	EgressIPNodeSelectorFeatureGate = "EgressIPNodeSelector"
 	// nofloodMACBindingDescribe is the Describe text of the upstream no-flood
 	// MAC binding mirroring specs that run against isolated external containers.
 	nofloodMACBindingDescribe = "MAC binding mirroring with ARP/NDP flood disabled"
@@ -81,9 +93,11 @@ func shouldIncludeTest(spec *extensiontests.ExtensionTestSpec) bool {
 		return false
 	}
 
-	// secondary-host-eip tests: only include on platforms with a
-	// pre-configured secondary network (currently baremetal only)
-	if strings.Contains(spec.Name, EIPSecondaryNetworkTestPrefix) && !ocpInfra.HasSecondaryHostEIPSupport() {
+	// secondary-host-eip and [Multi-NIC EgressIP] tests: only include on
+	// platforms with a pre-configured secondary network (currently baremetal
+	// only). Both egress over a secondary host interface.
+	if (strings.Contains(spec.Name, EIPSecondaryNetworkTestPrefix) ||
+		strings.Contains(spec.Name, EIPMultiNICTestInfix)) && !ocpInfra.HasSecondaryHostEIPSupport() {
 		return false
 	}
 	// EgressIP host-networked pods tests require opening ports (30000 to 32767) on cluster nodes,
@@ -240,6 +254,15 @@ func main() {
 		// prepend other labels by matching on existing spec labels
 		for _, label := range getPrependLabels(spec.Labels) {
 			spec.Labels.Insert(label)
+		}
+
+		// EgressIP egressNodeSelector is gated behind the EgressIPNodeSelector
+		// feature gate (TechPreview/DevPreview). Tag the specs with the
+		// FeatureGate label so Sippy aggregates them under the gate, and
+		// restrict execution to lanes where the gate is enabled.
+		if strings.Contains(spec.Name, EgressNodeSelectorTestInfix) {
+			spec.Labels.Insert("FeatureGate:" + EgressIPNodeSelectorFeatureGate)
+			spec.Include(extensiontests.FeatureGateEnabled(EgressIPNodeSelectorFeatureGate))
 		}
 
 		spec.Name = generatePrependedLabelsStr(spec.Labels) + " " + spec.Name // prepend ginkgo labels to test name
