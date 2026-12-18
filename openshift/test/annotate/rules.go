@@ -29,6 +29,10 @@ var (
 			`[Feature:Unidle]`,
 		},
 	}
+	// Test name prefixes exempt from an annotation based on a Ginkgo label.
+	labelToLabelNameExemptions = map[string][]string{
+		"[Feature:Service]": {"Service host-generated PMTUD delivers related ICMP errors to the TCP backend "},
+	}
 	// if a test name partially or fully contains one of the map value strings, then add the label to the test
 	// label -> partial or full test name or regex to match a test name
 	LabelToTestNameMatchMaps = map[string][]string{
