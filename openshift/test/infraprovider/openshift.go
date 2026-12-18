@@ -383,8 +383,10 @@ func (o *OpenshiftInfraProvider) ExecK8NodeCommand(nodeName string, cmd []string
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	// Each oc debug pod has its own mount namespace. Use the host's mount namespace
+	// so a named network namespace created by one command is visible to the next.
 	cmd = append([]string{"debug", fmt.Sprintf("node/%s", nodeName), "--to-namespace=default",
-		"--", "chroot", "/host"}, cmd...)
+		"--", "chroot", "/host", "nsenter", "--target", "1", "--mount", "--root", "--wd", "--"}, cmd...)
 	ocDebugCmd := exec.CommandContext(ctx, "oc", cmd...)
 	var stdout, stderr bytes.Buffer
 	ocDebugCmd.Stdout = &stdout
