@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/openshift/test"
 	ocpdeploymentconfig "github.com/ovn-kubernetes/ovn-kubernetes/openshift/test/deploymentconfig"
@@ -16,6 +17,8 @@ import (
 
 	// import ovn-kubernetes tests
 	_ "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e"
+	// import migrated OTP tests
+	_ "github.com/ovn-kubernetes/ovn-kubernetes/openshift/test/ote"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/allocators"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
@@ -149,6 +152,18 @@ func main() {
 	ovnTestsExtension.AddSuite(extension.Suite{
 		Name:       "ovn-kubernetes/conformance/serial/virtualization",
 		Qualifiers: []string{"name.contains('[Suite:ovn-kubernetes/conformance/serial/virtualization')"},
+	})
+
+	ipsecTimeout := 20 * time.Minute
+	ovnTestsExtension.AddSuite(extension.Suite{
+		Name: "openshift/network/ipsec",
+		Parents: []string{
+			"openshift/conformance/serial",
+		},
+		Qualifiers: []string{
+			`name.contains("[Suite:openshift/network/ipsec]")`,
+		},
+		TestTimeout: &ipsecTimeout,
 	})
 
 	// Initialize cluster infra if kubeconfig is available. When no kubeconfig is present
