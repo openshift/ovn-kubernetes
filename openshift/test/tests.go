@@ -249,4 +249,7 @@ var BlockingTests = []string{
 	"[Feature:NetworkPolicy][ovn-kubernetes-ote][sig-network] ACL Logging for NetworkPolicy when the namespace's ACL logging annotation is removed ACL logging is disabled [Suite:ovn-kubernetes/conformance/parallel]",
 	"[Feature:NetworkPolicy][ovn-kubernetes-ote][sig-network] ACL Logging for NetworkPolicy when the namespace's ACL logging annotation is updated the ACL logs are updated accordingly [Suite:ovn-kubernetes/conformance/parallel]",
 	"[Feature:NetworkPolicy][ovn-kubernetes-ote][sig-network] Network Policy: ICMP bypass allows ICMP between pods with default deny policy on the default network [Suite:ovn-kubernetes/conformance/parallel]",
+	// Multicast tests
+	"[Feature:Multicast][ovn-kubernetes-ote][sig-network] Multicast when multicast enabled for namespace should be able to receive multicast IGMP query [Suite:ovn-kubernetes/conformance/parallel]",
+	"[Feature:Multicast][ovn-kubernetes-ote][sig-network] Multicast when multicast enabled for namespace should be able to send multicast UDP traffic between nodes [Suite:ovn-kubernetes/conformance/parallel]",
 }
