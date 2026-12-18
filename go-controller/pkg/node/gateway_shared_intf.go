@@ -694,6 +694,21 @@ func addServiceRules(service *corev1.Service, netInfo util.NetInfo, localEndpoin
 
 	if npw == nil || !npw.dpuMode {
 		// add iptables/nftables rules only in full mode
+		//
+		// The management port no-SNAT exemptions must exist before the iptables
+		// DNAT rules that steer eTP=Local traffic into the management port. NAT
+		// is decided on the first packet of a connection and then cached in
+		// conntrack, so a connection whose first packet sees the DNAT but not
+		// yet the exemption stays SNATed to the management port IP for its
+		// whole lifetime, even after the exemption is added.
+		mgmtPortNFTElems := getGatewayNFTRules(service, localEndpoints, svcHasLocalHostNetEndPnt)
+		if len(mgmtPortNFTElems) > 0 {
+			if err := nodenft.UpdateNFTElements(mgmtPortNFTElems); err != nil {
+				err = fmt.Errorf("failed to update nftables rules for service %s/%s: %v",
+					service.Namespace, service.Name, err)
+				errors = append(errors, err)
+			}
+		}
 		iptRules := getGatewayIPTRules(service, localEndpoints, svcHasLocalHostNetEndPnt)
 		if len(iptRules) > 0 {
 			if err := insertIptRules(iptRules); err != nil {
@@ -702,15 +717,14 @@ func addServiceRules(service *corev1.Service, netInfo util.NetInfo, localEndpoin
 				errors = append(errors, err)
 			}
 		}
-		nftElems := getGatewayNFTRules(service, localEndpoints, svcHasLocalHostNetEndPnt)
 		if netInfo.IsPrimaryNetwork() && activeNetwork != nil {
-			nftElems = append(nftElems, getUDNNFTRules(service, activeNetwork)...)
-		}
-		if len(nftElems) > 0 {
-			if err := nodenft.UpdateNFTElements(nftElems); err != nil {
-				err = fmt.Errorf("failed to update nftables rules for service %s/%s: %v",
-					service.Namespace, service.Name, err)
-				errors = append(errors, err)
+			udnNFTElems := getUDNNFTRules(service, activeNetwork)
+			if len(udnNFTElems) > 0 {
+				if err := nodenft.UpdateNFTElements(udnNFTElems); err != nil {
+					err = fmt.Errorf("failed to update nftables rules for service %s/%s: %v",
+						service.Namespace, service.Name, err)
+					errors = append(errors, err)
+				}
 			}
 		}
 	}
@@ -1062,6 +1076,15 @@ func (npw *nodePortWatcher) SyncServices(services []interface{}) error {
 	npw.ofm.requestFlowSync()
 	// sync netfilter rules once only for Full mode
 	if !npw.dpuMode {
+		// Add every management port no-SNAT exemption required by keepIPTRules
+		// before (re)installing those DNAT rules, see addServiceRules. Stale
+		// exemptions are only removed by recreateNFTSet below, after the
+		// iptables chains no longer DNAT into the management port for them.
+		if len(keepNFTSetElems) > 0 {
+			if err = nodenft.UpdateNFTElements(keepNFTSetElems); err != nil {
+				errors = append(errors, fmt.Errorf("failed to add management port no-SNAT nftables elements: %w", err))
+			}
+		}
 		// (NOTE: Order is important, add jump to iptableETPChain before jump to NP/EIP chains)
 		for _, chain := range []string{iptableITPChain, iptableNodePortChain, iptableExternalIPChain, iptableETPChain} {
 			if err = recreateIPTRules("nat", chain, keepIPTRules); err != nil {
