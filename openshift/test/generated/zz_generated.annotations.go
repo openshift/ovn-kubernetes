@@ -56,6 +56,8 @@ var AppendedAnnotations = map[string]string{
 
 	"ACL Logging for NetworkPolicy when the namespace's ACL logging annotation is updated the ACL logs are updated accordingly": "[Disabled:Unimplemented]",
 
+	"BGP partial node configuration failure withdraws failed node configurations and recovers without blocking healthy nodes [Serial]": "[Suite:ovn-kubernetes/conformance/serial]",
+
 	"BGP: For BGP configured networks Validates BUM suppression is in effect for L2 EVPN networks MAC-VRF and IP-VRF": "[Suite:ovn-kubernetes/conformance/parallel]",
 
 	"BGP: For BGP configured networks Validates BUM suppression is in effect for L2 EVPN networks MAC-VRF only": "[Suite:ovn-kubernetes/conformance/parallel]",
@@ -756,6 +758,10 @@ var AppendedAnnotations = map[string]string{
 
 	"BGP: Pod to external server when CUDN network is advertised Route Advertisements layer3": "[Disabled:Unimplemented]",
 
+	"BGP: Pod to external server when CUDN network is advertised restores overlay pod SNAT on withdrawal and skips it again while another node is degraded": "[Disabled:Unimplemented]",
+
+	"BGP: UDN service marks after advertisement updates refreshes unchanged services when network selection changes": "[Suite:ovn-kubernetes/conformance/parallel]",
+
 	"BGP: When an advertised CUDN network is dynamically allocated is accepted when the network is allocated on a subset of the nodes only": "[Suite:ovn-kubernetes/conformance/parallel]",
 
 	"BGP: When default podNetwork is advertised when a client ovnk pod is created can connect to an external server and another cluster node after toggling default network advertisement off and back on": "[Disabled:Unimplemented]",
@@ -960,7 +966,7 @@ var AppendedAnnotations = map[string]string{
 
 	"BGP: isolation between advertised networks Layer3 no-overlay SNAT disabled unmanaged routing connectivity between networks pod to pod on the same network and same node should work": "[Disabled:Unimplemented]",
 
-	"BGP: managed self-peer filtering filters InternalIPs and reconciles address changes without a primary address annotation": "[Suite:ovn-kubernetes/conformance/serial]",
+	"BGP: managed self-peer filtering filters InternalIPs and reconciles address changes without a primary address annotation [Serial]": "[Suite:ovn-kubernetes/conformance/serial]",
 
 	"Check whether gateway-mtu-support annotation on node is set based on disable-pkt-mtu-check value when DisablePacketMTUCheck is either not set or set to false Verify whether gateway-mtu-support annotation is not set on nodes when DisablePacketMTUCheck is either not set or set to false": "[Disabled:Unimplemented]",
 
@@ -1066,21 +1072,9 @@ var AppendedAnnotations = map[string]string{
 
 	"ClusterNetworkConnect ValidatingAdmissionPolicy should reject regular user modifying or removing network-connect-subnet annotation": "[Disabled:Unimplemented]",
 
-	"ClusterNetworkConnect: API validations api-server should accept valid ClusterNetworkConnect CRs Valid ClusterNetworkConnect configurations": "[Disabled:Unimplemented]",
-
-	"ClusterNetworkConnect: API validations api-server should reject invalid ClusterNetworkConnect CRs Invalid network selector types": "[Disabled:Unimplemented]",
-
 	"Creating a static pod on a node Should successfully create then remove a static pod": "[Disabled:Unimplemented]",
 
-	"DPU host node deletion restarts the DPU-side ovnkube-node and re-initializes the node once it is registered again": "[Suite:ovn-kubernetes/conformance/serial]",
-
-	"EVPN: VTEP API validations api-server should accept valid VTEP CRs Valid VTEP configurations": "[Suite:ovn-kubernetes/conformance/parallel]",
-
-	"EVPN: VTEP API validations api-server should accept valid VTEP updates Valid VTEP update configurations": "[Suite:ovn-kubernetes/conformance/parallel]",
-
-	"EVPN: VTEP API validations api-server should reject invalid VTEP CRs Invalid VTEP configurations": "[Suite:ovn-kubernetes/conformance/parallel]",
-
-	"EVPN: VTEP API validations api-server should reject invalid VTEP updates Invalid VTEP update configurations": "[Suite:ovn-kubernetes/conformance/parallel]",
+	"DPU host node deletion restarts the DPU-side ovnkube-node and re-initializes the node once it is registered again [Serial]": "[Suite:ovn-kubernetes/conformance/serial]",
 
 	"EgressService Multiple Networks, external clients sharing ip [LGW] Should validate pods on different networks can reach different clients with same ip without SNAT ipv4 pods": "[Disabled:Unimplemented]",
 
@@ -1230,9 +1224,9 @@ var AppendedAnnotations = map[string]string{
 
 	"Kubevirt Virtual Machines ipv4 subnet exhaustion should fail when subnet is exhausted": "[Disabled:Unimplemented]",
 
-	"Kubevirt Virtual Machines user-defined network port-security disabled, TCP connections with spoofed MAC should survive successful and failed live migration over localnet": "[Disabled:Unimplemented]",
+	"Kubevirt Virtual Machines user-defined network port-security disabled, TCP connections with spoofed MAC should survive successful and failed live migration over localnet": "[Suite:ovn-kubernetes/conformance/serial/virtualization]",
 
-	"Kubevirt Virtual Machines user-defined network port-security disabled, TCP connections with spoofed MAC should survive successful and failed live migration over secondary layer2": "[Disabled:Unimplemented]",
+	"Kubevirt Virtual Machines user-defined network port-security disabled, TCP connections with spoofed MAC should survive successful and failed live migration over secondary layer2": "[Suite:ovn-kubernetes/conformance/serial/virtualization]",
 
 	"Kubevirt Virtual Machines with default pod network when live migration with post-copy succeeds, should keep connectivity": "[Disabled:Unimplemented]",
 
@@ -1441,6 +1435,10 @@ var AppendedAnnotations = map[string]string{
 	"Multi Homing multiple pods connected to the same OVN-K secondary network with multi-network policies that deny traffic using ingress deny-all for a localnet topology": "[Disabled:Unimplemented]",
 
 	"Multi Homing multiple pods connected to the same OVN-K secondary network with multi-network policies that deny traffic using pod selectors and wrong port range for a localnet topology": "[Disabled:Unimplemented]",
+
+	"Multi Homing persistent IPAM claims enforces claim scope rejects a claim from another network": "[Disabled:Unimplemented]",
+
+	"Multi Homing persistent IPAM claims enforces claim scope resolves claims in the pod namespace when the NAD is elsewhere": "[Disabled:Unimplemented]",
 
 	"Multicast when multicast enabled for namespace should be able to receive multicast IGMP query": "[Disabled:Unimplemented]",
 
@@ -1698,48 +1696,6 @@ var AppendedAnnotations = map[string]string{
 
 	"Network Segmentation when primary network exist, UserDefinedNetwork status should report not-ready": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"Network Segmentation: API validations api-server should accept valid CRs ClusterUserDefinedNetwork, evpn": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should accept valid CRs ClusterUserDefinedNetwork, layer2": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should accept valid CRs ClusterUserDefinedNetwork, layer3, multi-subnets": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should accept valid CRs ClusterUserDefinedNetwork, localnet": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should accept valid CRs ClusterUserDefinedNetwork, no-overlay, valid": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should accept valid CRs UserDefinedNetwork, layer2": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should reject invalid CRs ClusterUserDefinedNetwork, evpn": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should reject invalid CRs ClusterUserDefinedNetwork, layer2": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should reject invalid CRs ClusterUserDefinedNetwork, layer3, multi-subnets": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should reject invalid CRs ClusterUserDefinedNetwork, localnet, invalid macSecurity": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should reject invalid CRs ClusterUserDefinedNetwork, localnet, invalid mtu": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should reject invalid CRs ClusterUserDefinedNetwork, localnet, invalid physicalNetworkName": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should reject invalid CRs ClusterUserDefinedNetwork, localnet, invalid role": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should reject invalid CRs ClusterUserDefinedNetwork, localnet, invalid subnets": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should reject invalid CRs ClusterUserDefinedNetwork, localnet, invalid vlan": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should reject invalid CRs ClusterUserDefinedNetwork, mismatch topology and config": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should reject invalid CRs ClusterUserDefinedNetwork, no-overlay, invalid": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should reject invalid CRs UserDefinedNetwork, layer2": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should reject invalid updates ClusterUserDefinedNetwork, layer2, mac-security": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should reject invalid updates ClusterUserDefinedNetwork, localnet, mac-security": "[Disabled:Unimplemented]",
-
-	"Network Segmentation: API validations api-server should reject invalid updates UserDefinedNetwork, layer2, mac-security": "[Disabled:Unimplemented]",
-
 	"Network Segmentation: Default network multus annotation ValidatingAdmissionPolicy protection should prevent adding, modifying and removing the default-network annotation on existing pods": "[Suite:ovn-kubernetes/conformance/parallel]",
 
 	"Network Segmentation: Default network multus annotation when added with static IP and MAC to a pod belonging to primary UDN should create the pod with the specified static IP and MAC address with persistent IPAM": "[Suite:ovn-kubernetes/conformance/parallel]",
@@ -1766,35 +1722,35 @@ var AppendedAnnotations = map[string]string{
 
 	"Network Segmentation: MAC binding mirroring for multiple UDNs on same uplink re-designates the source and keeps the followers resolved when the source CUDN leaves the uplink": "[Disabled:Unimplemented]",
 
-	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled ages out the CDN-triggered binding on every gateway router once traffic stops": "[Suite:ovn-kubernetes/conformance/serial]",
+	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled ages out the CDN-triggered binding on every gateway router once traffic stops [Serial]": "[Suite:ovn-kubernetes/conformance/serial]",
 
-	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled ages out the UDN-triggered binding on every gateway router once traffic stops": "[Suite:ovn-kubernetes/conformance/serial]",
+	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled ages out the UDN-triggered binding on every gateway router once traffic stops [Serial]": "[Suite:ovn-kubernetes/conformance/serial]",
 
-	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled backfills a CUDN created after the bindings were learned, and reaps it on delete": "[Disabled:Broken]",
+	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled backfills a CUDN created after the bindings were learned, and reaps it on delete [Serial]": "[Disabled:Broken]",
 
-	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled binds node IPs statically on the UDNs instead of mirroring them": "[Suite:ovn-kubernetes/conformance/serial]",
+	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled binds node IPs statically on the UDNs instead of mirroring them [Serial]": "[Suite:ovn-kubernetes/conformance/serial]",
 
-	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled converges every gateway router onto the new MAC when the external container changes it": "[Disabled:Broken]",
+	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled converges every gateway router onto the new MAC when the external container changes it [Serial]": "[Disabled:Broken]",
 
-	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled does not leak the bindings into the other nodes' zones": "[Suite:ovn-kubernetes/conformance/serial]",
+	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled does not leak the bindings into the other nodes' zones [Serial]": "[Suite:ovn-kubernetes/conformance/serial]",
 
-	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled does not mirror onto a secondary CUDN": "[Disabled:Broken]",
+	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled does not mirror onto a secondary CUDN [Serial]": "[Disabled:Broken]",
 
-	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled has no MAC bindings for the external containers before any traffic": "[Suite:ovn-kubernetes/conformance/serial]",
+	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled has no MAC bindings for the external containers before any traffic [Serial]": "[Suite:ovn-kubernetes/conformance/serial]",
 
-	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled keeps the mirrored bindings stable while the traffic lasts": "[Disabled:Broken]",
+	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled keeps the mirrored bindings stable while the traffic lasts [Serial]": "[Disabled:Broken]",
 
-	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled mirrors a binding triggered by a UDN pod to the CDN and every other UDN": "[Suite:ovn-kubernetes/conformance/serial]",
+	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled mirrors a binding triggered by a UDN pod to the CDN and every other UDN [Serial]": "[Suite:ovn-kubernetes/conformance/serial]",
 
-	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled mirrors the binding learned by the CDN gateway router to every UDN": "[Suite:ovn-kubernetes/conformance/serial]",
+	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled mirrors the binding learned by the CDN gateway router to every UDN [Serial]": "[Suite:ovn-kubernetes/conformance/serial]",
 
-	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled never adds a static MAC binding to the default network gateway router": "[Suite:ovn-kubernetes/conformance/serial]",
+	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled never adds a static MAC binding to the default network gateway router [Serial]": "[Suite:ovn-kubernetes/conformance/serial]",
 
-	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled reconverges after ovnkube-node restarts, without leaving orphan static bindings": "[Disabled:Broken]",
+	"Network Segmentation: MAC binding mirroring with ARP/NDP flood disabled reconverges after ovnkube-node restarts, without leaving orphan static bindings [Serial]": "[Disabled:Broken]",
 
-	"Network Segmentation: MAC security using ClusterUserDefinedNetwork, connectivity between client and server pods over localnet, when mac-security disabled, should succeed (MAC spoofed traffic is allowed)": "[Suite:ovn-kubernetes/conformance/parallel]",
+	"Network Segmentation: MAC security using ClusterUserDefinedNetwork, connectivity between client and server pods over localnet, when mac-security disabled, should succeed (MAC spoofed traffic is allowed)": "[Serial][Suite:ovn-kubernetes/conformance/serial/virtualization]",
 
-	"Network Segmentation: MAC security using ClusterUserDefinedNetwork, connectivity between client and server pods over localnet, when mac-security enabled, should fail": "[Suite:ovn-kubernetes/conformance/parallel]",
+	"Network Segmentation: MAC security using ClusterUserDefinedNetwork, connectivity between client and server pods over localnet, when mac-security enabled, should fail": "[Serial][Suite:ovn-kubernetes/conformance/serial/virtualization]",
 
 	"Network Segmentation: MAC security using ClusterUserDefinedNetwork, connectivity between client and server pods over secondary layer2, when mac-security disabled, should succeed (MAC spoofed traffic is allowed)": "[Suite:ovn-kubernetes/conformance/parallel]",
 
@@ -1886,7 +1842,7 @@ var AppendedAnnotations = map[string]string{
 
 	"Node IP and MAC address migration when when MAC address changes when a nodeport service is configured Ensures flows are updated when MAC address changes": "[Disabled:Unimplemented]",
 
-	"Node Shutdown and Startup should maintain cluster health after node shutdown and startup": "[Disabled:Unimplemented]",
+	"Node Shutdown and Startup should maintain cluster health after node shutdown and startup [Serial]": "[Disabled:Unimplemented]",
 
 	"Node subnet claims rejects a node claiming controller-owned network allocations": "[Suite:ovn-kubernetes/conformance/parallel]",
 
@@ -1986,8 +1942,6 @@ var AppendedAnnotations = map[string]string{
 
 	"Uplink route advertisements with Dynamic UDN allocation rebuilds the CUDN gateway with the reallocated node subnets after an inactive interval": "[Suite:ovn-kubernetes/conformance/parallel]",
 
-	"UplinkState API validation accepts up to 256 default gateways across both IP families": "[Suite:ovn-kubernetes/conformance/parallel]",
-
 	"blocking ICMP needs frag when a client VM pod with 1500 MTU targets a host networked pod should be able to send large TCP packet and not get a route cache entry": "[Disabled:Unimplemented]",
 
 	"blocking ICMP needs frag when a client host networked pod with targets a proxy node nodeport service with ovnk networked backend should be able to send large UDP packet and not get a route cache entry": "[Disabled:Unimplemented]",
@@ -2068,6 +2022,8 @@ var AppendedAnnotations = map[string]string{
 
 	"e2e egress IP validation on network of type Cluster Default Should validate the egress IP functionality against remote hosts with egress firewall applied": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
+	"e2e egress IP validation on network of type Cluster Default [Multi-NIC EgressIP] egressNodeSelector restricts assignment to labeled node": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
 	"e2e egress IP validation on network of type Cluster Default [OVN network] Should validate the egress IP SNAT functionality against host-networked pods": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
 	"e2e egress IP validation on network of type Cluster Default [OVN network] Using different methods to disable a node's availability for egress Should validate the egress IP functionality against remote hosts disabling egress nodes impeding GRCP health check": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
@@ -2081,6 +2037,16 @@ var AppendedAnnotations = map[string]string{
 	"e2e egress IP validation on network of type Cluster Default [OVN network] multiple namespaces with different primary networks L2 Primary UDN": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
 	"e2e egress IP validation on network of type Cluster Default [OVN network] multiple namespaces with different primary networks L3 Primary UDN": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type Cluster Default [Primary EgressIP] egressNodeSelector backward compatibility: legacy egress-assignable label": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type Cluster Default [Primary EgressIP] egressNodeSelector lifecycle": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type Cluster Default [Primary EgressIP] egressNodeSelector mixed fleet: legacy and custom selectors coexist": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type Cluster Default [Primary EgressIP] egressNodeSelector multiple label ops in a single patch move the EgressIP": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type Cluster Default [Primary EgressIP] egressNodeSelector scopes health-check probes to matching nodes": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
 	"e2e egress IP validation on network of type Cluster Default [secondary-host-eip] Egress IP Traffic Leak Prevention with Packet Mark Validation Should prevent pod IP traffic leak when EgressIP on secondary interface is applied to existing running pods": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
@@ -2118,6 +2084,8 @@ var AppendedAnnotations = map[string]string{
 
 	"e2e egress IP validation on network of type IPv4 L2 role primary Should validate the egress IP functionality against remote hosts with egress firewall applied": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
+	"e2e egress IP validation on network of type IPv4 L2 role primary [Multi-NIC EgressIP] egressNodeSelector restricts assignment to labeled node": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
 	"e2e egress IP validation on network of type IPv4 L2 role primary [OVN network] Should validate the egress IP SNAT functionality against host-networked pods": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
 	"e2e egress IP validation on network of type IPv4 L2 role primary [OVN network] Using different methods to disable a node's availability for egress Should validate the egress IP functionality against remote hosts disabling egress nodes impeding GRCP health check": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
@@ -2131,6 +2099,16 @@ var AppendedAnnotations = map[string]string{
 	"e2e egress IP validation on network of type IPv4 L2 role primary [OVN network] multiple namespaces with different primary networks L2 Primary UDN": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
 	"e2e egress IP validation on network of type IPv4 L2 role primary [OVN network] multiple namespaces with different primary networks L3 Primary UDN": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv4 L2 role primary [Primary EgressIP] egressNodeSelector backward compatibility: legacy egress-assignable label": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv4 L2 role primary [Primary EgressIP] egressNodeSelector lifecycle": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv4 L2 role primary [Primary EgressIP] egressNodeSelector mixed fleet: legacy and custom selectors coexist": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv4 L2 role primary [Primary EgressIP] egressNodeSelector multiple label ops in a single patch move the EgressIP": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv4 L2 role primary [Primary EgressIP] egressNodeSelector scopes health-check probes to matching nodes": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
 	"e2e egress IP validation on network of type IPv4 L2 role primary [secondary-host-eip] Egress IP Traffic Leak Prevention with Packet Mark Validation Should prevent pod IP traffic leak when EgressIP on secondary interface is applied to existing running pods": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
@@ -2168,6 +2146,8 @@ var AppendedAnnotations = map[string]string{
 
 	"e2e egress IP validation on network of type IPv4 L3 role primary Should validate the egress IP functionality against remote hosts with egress firewall applied": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
+	"e2e egress IP validation on network of type IPv4 L3 role primary [Multi-NIC EgressIP] egressNodeSelector restricts assignment to labeled node": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
 	"e2e egress IP validation on network of type IPv4 L3 role primary [OVN network] Should validate the egress IP SNAT functionality against host-networked pods": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
 	"e2e egress IP validation on network of type IPv4 L3 role primary [OVN network] Using different methods to disable a node's availability for egress Should validate the egress IP functionality against remote hosts disabling egress nodes impeding GRCP health check": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
@@ -2181,6 +2161,16 @@ var AppendedAnnotations = map[string]string{
 	"e2e egress IP validation on network of type IPv4 L3 role primary [OVN network] multiple namespaces with different primary networks L2 Primary UDN": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
 	"e2e egress IP validation on network of type IPv4 L3 role primary [OVN network] multiple namespaces with different primary networks L3 Primary UDN": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv4 L3 role primary [Primary EgressIP] egressNodeSelector backward compatibility: legacy egress-assignable label": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv4 L3 role primary [Primary EgressIP] egressNodeSelector lifecycle": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv4 L3 role primary [Primary EgressIP] egressNodeSelector mixed fleet: legacy and custom selectors coexist": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv4 L3 role primary [Primary EgressIP] egressNodeSelector multiple label ops in a single patch move the EgressIP": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv4 L3 role primary [Primary EgressIP] egressNodeSelector scopes health-check probes to matching nodes": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
 	"e2e egress IP validation on network of type IPv4 L3 role primary [secondary-host-eip] Egress IP Traffic Leak Prevention with Packet Mark Validation Should prevent pod IP traffic leak when EgressIP on secondary interface is applied to existing running pods": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
@@ -2218,6 +2208,8 @@ var AppendedAnnotations = map[string]string{
 
 	"e2e egress IP validation on network of type IPv6 L2 role primary Should validate the egress IP functionality against remote hosts with egress firewall applied": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
+	"e2e egress IP validation on network of type IPv6 L2 role primary [Multi-NIC EgressIP] egressNodeSelector restricts assignment to labeled node": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
 	"e2e egress IP validation on network of type IPv6 L2 role primary [OVN network] Should validate the egress IP SNAT functionality against host-networked pods": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
 	"e2e egress IP validation on network of type IPv6 L2 role primary [OVN network] Using different methods to disable a node's availability for egress Should validate the egress IP functionality against remote hosts disabling egress nodes impeding GRCP health check": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
@@ -2231,6 +2223,16 @@ var AppendedAnnotations = map[string]string{
 	"e2e egress IP validation on network of type IPv6 L2 role primary [OVN network] multiple namespaces with different primary networks L2 Primary UDN": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
 	"e2e egress IP validation on network of type IPv6 L2 role primary [OVN network] multiple namespaces with different primary networks L3 Primary UDN": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv6 L2 role primary [Primary EgressIP] egressNodeSelector backward compatibility: legacy egress-assignable label": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv6 L2 role primary [Primary EgressIP] egressNodeSelector lifecycle": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv6 L2 role primary [Primary EgressIP] egressNodeSelector mixed fleet: legacy and custom selectors coexist": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv6 L2 role primary [Primary EgressIP] egressNodeSelector multiple label ops in a single patch move the EgressIP": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv6 L2 role primary [Primary EgressIP] egressNodeSelector scopes health-check probes to matching nodes": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
 	"e2e egress IP validation on network of type IPv6 L2 role primary [secondary-host-eip] Egress IP Traffic Leak Prevention with Packet Mark Validation Should prevent pod IP traffic leak when EgressIP on secondary interface is applied to existing running pods": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
@@ -2268,6 +2270,8 @@ var AppendedAnnotations = map[string]string{
 
 	"e2e egress IP validation on network of type IPv6 L3 role primary Should validate the egress IP functionality against remote hosts with egress firewall applied": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
+	"e2e egress IP validation on network of type IPv6 L3 role primary [Multi-NIC EgressIP] egressNodeSelector restricts assignment to labeled node": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
 	"e2e egress IP validation on network of type IPv6 L3 role primary [OVN network] Should validate the egress IP SNAT functionality against host-networked pods": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
 	"e2e egress IP validation on network of type IPv6 L3 role primary [OVN network] Using different methods to disable a node's availability for egress Should validate the egress IP functionality against remote hosts disabling egress nodes impeding GRCP health check": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
@@ -2281,6 +2285,16 @@ var AppendedAnnotations = map[string]string{
 	"e2e egress IP validation on network of type IPv6 L3 role primary [OVN network] multiple namespaces with different primary networks L2 Primary UDN": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
 	"e2e egress IP validation on network of type IPv6 L3 role primary [OVN network] multiple namespaces with different primary networks L3 Primary UDN": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv6 L3 role primary [Primary EgressIP] egressNodeSelector backward compatibility: legacy egress-assignable label": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv6 L3 role primary [Primary EgressIP] egressNodeSelector lifecycle": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv6 L3 role primary [Primary EgressIP] egressNodeSelector mixed fleet: legacy and custom selectors coexist": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv6 L3 role primary [Primary EgressIP] egressNodeSelector multiple label ops in a single patch move the EgressIP": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
+
+	"e2e egress IP validation on network of type IPv6 L3 role primary [Primary EgressIP] egressNodeSelector scopes health-check probes to matching nodes": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 
 	"e2e egress IP validation on network of type IPv6 L3 role primary [secondary-host-eip] Egress IP Traffic Leak Prevention with Packet Mark Validation Should prevent pod IP traffic leak when EgressIP on secondary interface is applied to existing running pods": "[Serial][Suite:ovn-kubernetes/conformance/serial]",
 

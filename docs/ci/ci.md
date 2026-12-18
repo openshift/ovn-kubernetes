@@ -136,13 +136,10 @@ be verified without live pod networking:
 - **CEL rules** — `+kubebuilder:validation:XValidation` expressions behave as
   specified
 
-Do **not** add these to `test/e2e/` or `test/e2e/testscenario/`.  The E2E
-suite requires a full KinD cluster; CRD admission tests do not.  Adding them
-to the E2E suite makes them slower, harder to run locally, and harder to
-iterate on.  Schema-only tests currently in
-[`test/e2e/testscenario/`](https://github.com/ovn-kubernetes/ovn-kubernetes/tree/master/test/e2e/testscenario)
-should be migrated here over time (tracked in
-[ovn-kubernetes#6932](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/6932)).
+Do **not** add these to `test/e2e/`.  The E2E suite requires a full KinD
+cluster; CRD admission tests do not.  Adding them to the E2E suite makes them
+slower, harder to run locally, and harder to iterate on.
+`test/crd-integration/testscenario/` is the home for schema-only scenarios.
 
 # Conformance Tests
 

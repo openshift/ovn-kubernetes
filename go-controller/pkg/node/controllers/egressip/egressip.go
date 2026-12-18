@@ -1037,7 +1037,7 @@ func (c *Controller) repairNode() error {
 	}
 	staleAddresses := assignedAddr.Difference(expectedAddrs)
 	if err := c.removeStaleAddresses(staleAddresses, assignedAddrStrToAddrs); err != nil {
-		return fmt.Errorf("failed to remove stale Egress IP addresse(s) (%+v): %v", staleAddresses, err)
+		return fmt.Errorf("failed to remove stale Egress IP address(es) (%+v): %v", staleAddresses, err)
 	}
 
 	staleIPRoutes := assignedIPRoutes.Difference(expectedIPRoutes)
@@ -1133,7 +1133,7 @@ func (c *Controller) migrateFromAddrLabelToAnnotation() error {
 			nodeToUpdate.Annotations = map[string]string{}
 		}
 		nodeToUpdate.Annotations[util.OVNNodeSecondaryHostEgressIPs] = string(patch)
-		return c.kube.PatchNodeStatusAnnotations(node, nodeToUpdate)
+		return c.kube.PatchNodeStatusAnnotations(context.TODO(), node, nodeToUpdate)
 	})
 }
 
@@ -1169,7 +1169,7 @@ func (c *Controller) addIPToAnnotation(ip string) error {
 			nodeToUpdate.Annotations = map[string]string{}
 		}
 		nodeToUpdate.Annotations[util.OVNNodeSecondaryHostEgressIPs] = string(patch)
-		return c.kube.PatchNodeStatusAnnotations(node, nodeToUpdate)
+		return c.kube.PatchNodeStatusAnnotations(context.TODO(), node, nodeToUpdate)
 	})
 }
 
@@ -1205,7 +1205,7 @@ func (c *Controller) deleteIPFromAnnotation(ip string) error {
 			nodeToUpdate.Annotations = map[string]string{}
 		}
 		nodeToUpdate.Annotations[util.OVNNodeSecondaryHostEgressIPs] = string(patch)
-		return c.kube.PatchNodeStatusAnnotations(node, nodeToUpdate)
+		return c.kube.PatchNodeStatusAnnotations(context.TODO(), node, nodeToUpdate)
 	})
 }
 

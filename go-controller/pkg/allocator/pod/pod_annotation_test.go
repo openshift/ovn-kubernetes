@@ -4,6 +4,7 @@
 package pod
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -83,14 +84,13 @@ type persistentIPsStub struct {
 	datastore map[string]ipamclaimsapi.IPAMClaim
 }
 
-func (c *persistentIPsStub) Reconcile(_ *ipamclaimsapi.IPAMClaim, newIPAMClaim *ipamclaimsapi.IPAMClaim, _ persistentips.IPReleaser) error {
+func (c *persistentIPsStub) Reconcile(_ context.Context, _ *ipamclaimsapi.IPAMClaim, newIPAMClaim *ipamclaimsapi.IPAMClaim, _ persistentips.IPReleaser) error {
 	c.datastore[ipamClaimKey(newIPAMClaim.Namespace, newIPAMClaim.Name)] = *newIPAMClaim
 	return nil
 }
 
-func (c *persistentIPsStub) FindIPAMClaim(claimName string, namespace string) (*ipamclaimsapi.IPAMClaim, error) {
-	ipamClaimKey := fmt.Sprintf("%s/%s", namespace, claimName)
-	ipamClaim, wasFound := c.datastore[ipamClaimKey]
+func (c *persistentIPsStub) FindIPAMClaim(claimName string, podNamespace string) (*ipamclaimsapi.IPAMClaim, error) {
+	ipamClaim, wasFound := c.datastore[ipamClaimKey(podNamespace, claimName)]
 	if !wasFound {
 		return nil, fmt.Errorf("not found")
 	}
@@ -169,7 +169,7 @@ func TestAllocatePodAnnotationIPOwnership(t *testing.T) {
 					&util.PodAnnotation{IPs: ips, MAC: util.IPAddrToHWAddr(ips[0].IP)}, nadKey)
 				g.Expect(err).NotTo(gomega.HaveOccurred())
 			}
-			_, annotation, rollback, err := allocatePodAnnotationWithRollback(allocator, "network", "pod",
+			_, annotation, rollback, err := allocatePodAnnotationWithRollback(context.Background(), allocator, "network", "pod",
 				&idAllocatorStub{nextID: 100}, netInfo, p, nadKey,
 				&nadapi.NetworkSelectionElement{IPRequest: util.StringSlice(ips)}, nil, nil, false, types.NetworkRolePrimary)
 			if tc.owner == "pod" {
@@ -217,6 +217,7 @@ func Test_allocatePodAnnotationReturnsUpdatedPod(t *testing.T) {
 	g.Expect(podIndexer.Add(pod)).To(gomega.Succeed())
 
 	updatedPod, podAnnotation, err := allocatePodAnnotation(
+		context.Background(),
 		corelisters.NewPodLister(podIndexer),
 		&kube.Kube{KClient: fake.NewSimpleClientset(pod.DeepCopy())},
 		&ipAllocatorStub{nextIPs: ovntest.MustParseIPNets("10.128.0.3/24")},
@@ -267,8 +268,11 @@ func Test_allocatePodAnnotationWithTunnelIDReturnsUpdatedPod(t *testing.T) {
 	g.Expect(err).NotTo(gomega.HaveOccurred())
 
 	initialMAC := net.HardwareAddr{0x0a, 0x58, 0x0a, 0x80, 0x00, 0x02}
+	// An annotation written by an older controller must survive unrelated updates.
+	initialGatewayLLA := ovntest.MustParseIP("fe80::858:c0ff:fea8:1")
 	podAnnotations, err := util.MarshalPodAnnotation(nil, &util.PodAnnotation{
-		MAC: initialMAC,
+		MAC:            initialMAC,
+		GatewayIPv6LLA: initialGatewayLLA,
 	}, nadKey)
 	g.Expect(err).NotTo(gomega.HaveOccurred())
 
@@ -286,6 +290,7 @@ func Test_allocatePodAnnotationWithTunnelIDReturnsUpdatedPod(t *testing.T) {
 	g.Expect(podIndexer.Add(pod)).To(gomega.Succeed())
 
 	updatedPod, podAnnotation, err := allocatePodAnnotationWithTunnelID(
+		context.Background(),
 		corelisters.NewPodLister(podIndexer),
 		&kube.Kube{KClient: fake.NewSimpleClientset(pod.DeepCopy())},
 		nil,
@@ -308,6 +313,7 @@ func Test_allocatePodAnnotationWithTunnelIDReturnsUpdatedPod(t *testing.T) {
 	g.Expect(err).NotTo(gomega.HaveOccurred())
 	g.Expect(updatedPodAnnotation).To(gomega.Equal(podAnnotation))
 	g.Expect(updatedPodAnnotation.TunnelID).To(gomega.Equal(100))
+	g.Expect(updatedPodAnnotation.GatewayIPv6LLA).To(gomega.Equal(initialGatewayLLA))
 }
 
 func Test_allocatePodAnnotationWithRollback(t *testing.T) {
@@ -485,7 +491,7 @@ func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 			role:                      types.NetworkRolePrimary,
 		},
 		{
-			name:                   "expect new IP and ipv6 gateway LLA for primary udn layer2 with dual stack",
+			name:                   "expect new IP without ipv6 gateway LLA for primary udn layer2 with dual stack",
 			ipam:                   true,
 			tunnelIDAllocation:     true,
 			persistentIPAllocation: true,
@@ -499,10 +505,9 @@ func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 			},
 			wantUpdatedPod: true,
 			wantPodAnnotation: &util.PodAnnotation{
-				IPs:            ovntest.MustParseIPNets("192.168.0.3/24", "2010:100:200::3/60"),
-				MAC:            util.IPAddrToHWAddr(ovntest.MustParseIPNets("192.168.0.3/24")[0].IP),
-				Gateways:       []net.IP{ovntest.MustParseIP("192.168.0.1").To4(), ovntest.MustParseIP("2010:100:200::1")},
-				GatewayIPv6LLA: util.HWAddrToIPv6LLA(util.IPAddrToHWAddr(ovntest.MustParseIP("192.168.0.1"))),
+				IPs:      ovntest.MustParseIPNets("192.168.0.3/24", "2010:100:200::3/60"),
+				MAC:      util.IPAddrToHWAddr(ovntest.MustParseIPNets("192.168.0.3/24")[0].IP),
+				Gateways: []net.IP{ovntest.MustParseIP("192.168.0.1").To4(), ovntest.MustParseIP("2010:100:200::1")},
 				Routes: []util.PodRoute{
 					{
 						Dest: &net.IPNet{
@@ -524,7 +529,7 @@ func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 			role:                      types.NetworkRolePrimary,
 		},
 		{
-			name:                   "expect new IP and ipv6 gateway LLA for primary udn layer2 with single stack IPv6",
+			name:                   "expect new IP without ipv6 gateway LLA for primary udn layer2 with single stack IPv6",
 			isSingleStackIPv6:      true,
 			ipam:                   true,
 			tunnelIDAllocation:     true,
@@ -539,10 +544,9 @@ func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 			},
 			wantUpdatedPod: true,
 			wantPodAnnotation: &util.PodAnnotation{
-				IPs:            ovntest.MustParseIPNets("2010:100:200::3/60"),
-				MAC:            util.IPAddrToHWAddr(ovntest.MustParseIPNets("2010:100:200::3/60")[0].IP),
-				Gateways:       []net.IP{ovntest.MustParseIP("2010:100:200::1")},
-				GatewayIPv6LLA: util.HWAddrToIPv6LLA(util.IPAddrToHWAddr(ovntest.MustParseIP("2010:100:200::1"))),
+				IPs:      ovntest.MustParseIPNets("2010:100:200::3/60"),
+				MAC:      util.IPAddrToHWAddr(ovntest.MustParseIPNets("2010:100:200::3/60")[0].IP),
+				Gateways: []net.IP{ovntest.MustParseIP("2010:100:200::1")},
 				Routes: []util.PodRoute{
 					{
 						Dest:    ovntest.MustParseIPNet("fd99::/64"),
@@ -974,10 +978,9 @@ func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 			},
 			wantUpdatedPod: true,
 			wantPodAnnotation: &util.PodAnnotation{
-				IPs:            ovntest.MustParseIPNets("192.168.0.101/24", "2001:db8::101/64"),
-				MAC:            util.IPAddrToHWAddr(ovntest.MustParseIPNets("192.168.0.101/24")[0].IP),
-				Gateways:       []net.IP{ovntest.MustParseIP("192.168.0.1").To4(), ovntest.MustParseIP("2001:db8::1")},
-				GatewayIPv6LLA: util.HWAddrToIPv6LLA(util.IPAddrToHWAddr(ovntest.MustParseIP("192.168.0.1"))),
+				IPs:      ovntest.MustParseIPNets("192.168.0.101/24", "2001:db8::101/64"),
+				MAC:      util.IPAddrToHWAddr(ovntest.MustParseIPNets("192.168.0.101/24")[0].IP),
+				Gateways: []net.IP{ovntest.MustParseIP("192.168.0.1").To4(), ovntest.MustParseIP("2001:db8::1")},
 				Routes: []util.PodRoute{
 					{
 						Dest:    ovntest.MustParseIPNet("100.65.0.0/16"),
@@ -1099,6 +1102,33 @@ func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 				MAC:      util.IPAddrToHWAddr(ovntest.MustParseIPNets("192.168.0.200/24")[0].IP),
 				TunnelID: 100,
 			},
+		},
+		{
+			// the namespace of the network selection element is attacker
+			// controlled: it must not be used to reach an IPAMClaim owned by a
+			// workload in another namespace
+			name:                   "IPAM persistent IPs, IPAMClaim in another namespace",
+			ipam:                   true,
+			persistentIPAllocation: true,
+			args: args{
+				network: &nadapi.NetworkSelectionElement{
+					Namespace:          "victim-namespace",
+					IPAMClaimReference: "victim-ipam-claim",
+				},
+				ipamClaim: &ipamclaimsapi.IPAMClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "victim-ipam-claim",
+						Namespace: "victim-namespace",
+					},
+					Status: ipamclaimsapi.IPAMClaimStatus{
+						IPs: []string{"192.168.0.200/24"},
+					},
+				},
+				ipAllocator: &ipAllocatorStub{
+					nextIPs: ovntest.MustParseIPNets("192.168.0.3/24"),
+				},
+			},
+			wantErr: true,
 		},
 		{
 			// on networks with IPAM, with persistent IPs *not* allowed, but
@@ -1287,7 +1317,9 @@ func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 				network = &nadapi.NetworkSelectionElement{}
 			}
 			network.Name = "network"
-			network.Namespace = "namespace"
+			if network.Namespace == "" {
+				network.Namespace = "namespace"
+			}
 
 			config.OVNKubernetesFeature.EnableMultiNetwork = !tt.multiNetworkDisabled
 			config.OVNKubernetesFeature.EnableNetworkSegmentation = true
@@ -1365,8 +1397,10 @@ func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 			dummyDatastore := map[string]ipamclaimsapi.IPAMClaim{}
 			if tt.args.ipamClaim != nil {
 				tt.args.ipamClaim.UID = "claim-uid"
-				tt.args.ipamClaim.Namespace = network.Namespace
-				dummyDatastore[fmt.Sprintf("%s/%s", tt.args.ipamClaim.Namespace, tt.args.ipamClaim.Name)] = *tt.args.ipamClaim
+				if tt.args.ipamClaim.Namespace == "" {
+					tt.args.ipamClaim.Namespace = pod.Namespace
+				}
+				dummyDatastore[ipamClaimKey(tt.args.ipamClaim.Namespace, tt.args.ipamClaim.Name)] = *tt.args.ipamClaim
 			}
 
 			claimsReconciler = &persistentIPsStub{
@@ -1374,6 +1408,7 @@ func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 			}
 
 			pod, podAnnotation, rollback, err := allocatePodAnnotationWithRollback(
+				context.Background(),
 				tt.args.ipAllocator,
 				"test-subnet", "test-owner",
 				tt.args.idAllocator,

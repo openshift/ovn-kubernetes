@@ -32,7 +32,7 @@ and set the environmental variable `K8S_VERSION` to the same value. Also make su
 your go directory with `export GOPATH=(...)`.
 
 ```
-K8S_VERSION=v1.36.4
+K8S_VERSION=v1.37.0
 git clone --single-branch --branch $K8S_VERSION https://github.com/kubernetes/kubernetes.git $GOPATH/src/k8s.io/kubernetes/
 pushd $GOPATH/src/k8s.io/kubernetes/
 make WHAT="test/e2e/e2e.test vendor/github.com/onsi/ginkgo/ginkgo cmd/kubectl"
@@ -58,6 +58,14 @@ chmod +x $GOPATH/src/k8s.io/kubernetes/_output/bin/deepcopy-gen
 Before setting up KinD and before running the actual tests, export essential environment variables.
 
 The environment variables and their values depend on the actual test scenario that you want to run.
+
+Export `OVN_ENABLE_PERSISTENT_IPS=true` before deploying KinD and running tests
+to enable persistent IPs and include tests labeled `Feature:PersistentIPs`.
+Use `false` to disable the feature and exclude those tests. KinD defaults to
+enabling the feature, but the control-plane test runner excludes these tests
+unless the variable is explicitly set to `true`. When invoking the E2E binary
+directly against a cluster without persistent IPs, pass
+`-ginkgo.label-filter='!Feature:PersistentIPs'`.
 
 Look at the `e2e` action (search for `name: e2e`) in [ovn-kubernetes/.github/workflows/test.yml](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/.github/workflows/test.yml). Prior to installing KinD, set the following environment variables according to your needs:
 ```
@@ -218,10 +226,8 @@ kube-apiserver + etcd started by [envtest](https://pkg.go.dev/sigs.k8s.io/contro
 They verify CRD admission behaviour — defaulting, validation, and CEL rules —
 without requiring a full KinD cluster.
 
-The tests are the intended future home for scenarios currently living in
-`test/e2e/testscenario/` that do not need live pod networking. This migration
-is tracked in
-[ovn-kubernetes#6932](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/6932).
+Schema-only scenarios that do not need live pod networking live in
+`test/crd-integration/testscenario/`.
 
 ### Prerequisites
 
@@ -252,7 +258,7 @@ filter by description:
 ```bash
 cd $REPO/test/crd-integration
 KUBEBUILDER_ASSETS="$(go tool setup-envtest \
-    use 1.36.2 --bin-dir /tmp/envtest-bin -p path)" \
+    use 1.37.0 --bin-dir /tmp/envtest-bin -p path)" \
   go test -v ./... -- --focus "fills in the egress-assignable default"
 ```
 
@@ -293,7 +299,7 @@ For example:
 ./e2e/multicast.go:	ginkgo.It("should be able to send multicast UDP traffic between nodes", func() {
 # make control-plane WHAT="should be able to send multicast UDP traffic between nodes"
 (...)
-+ go test -timeout=0 -v . -ginkgo.v -ginkgo.focus 'should\sbe\sable\sto\ssend\smulticast\sUDP\straffic\sbetween\snodes' -ginkgo.flakeAttempts 2 '-ginkgo.skip=Should be allowed to node local cluster-networked endpoints by nodeport services with externalTrafficPolicy=local|e2e ingress to host-networked pods traffic validation|host to host-networked pods traffic validation' -provider skeleton -kubeconfig /root/ovn.conf --num-nodes=2 --report-dir=/root/ovn-kubernetes/test/_artifacts --report-prefix=control-plane_
++ go test -test.timeout 185m -v . -ginkgo.v -ginkgo.focus 'should be able to send multicast UDP traffic between nodes' -ginkgo.fail-on-empty -ginkgo.timeout 180m -ginkgo.flake-attempts 2 '-ginkgo.skip=(...)' '-ginkgo.label-filter=(...)' -provider skeleton -kubeconfig /root/ovn.conf (...)
 I0817 15:26:21.762483 1197731 test_context.go:457] Tolerating taints "node-role.kubernetes.io/control-plane" when considering if nodes are ready
 === RUN   TestE2e
 I0817 15:26:21.762635 1197731 e2e_suite_test.go:67] Saving reports to /root/ovn-kubernetes/test/_artifacts

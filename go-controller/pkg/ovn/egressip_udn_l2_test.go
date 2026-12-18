@@ -30,6 +30,48 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
+var _ = ginkgo.DescribeTable("Layer2 EgressIP gateway next hop uses the GR transit IP regardless of topology annotation",
+	func(isIPv6, annotated bool, expectedTransitIP, expectedJoinIP string) {
+		gomega.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func() {
+			gomega.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+		})
+		config.IPv4Mode, config.IPv6Mode = true, true
+		config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		config.Layer2UsesTransitRouter = true
+		netInfo, err := util.NewNetInfo(&ovncnitypes.NetConf{
+			NetConf:       cnitypes.NetConf{Name: "network1"},
+			Role:          ovntypes.NetworkRolePrimary,
+			Topology:      ovntypes.Layer2Topology,
+			Subnets:       "10.128.0.0/16,fd10::/64",
+			JoinSubnet:    "100.65.0.0/16,fd98::/64",
+			TransitSubnet: "100.88.0.0/16,fd97::/64",
+		})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		node := getNodeObj("node1", map[string]string{util.OvnNodeID: "4"}, nil)
+		if annotated {
+			node.Annotations[util.Layer2TopologyVersion] = util.TransitRouterTopoVersion
+		}
+
+		joinIPs, err := udn.GetGWRouterIPs(&node, netInfo)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		joinIP, err := util.MatchFirstIPNetFamily(isIPv6, joinIPs)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(joinIP.IP.String()).To(gomega.Equal(expectedJoinIP))
+
+		controller := &EgressIPController{}
+		nextHop, err := controller.getGatewayNextHop(netInfo, &node, isIPv6)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(nextHop.String()).To(gomega.Equal(expectedTransitIP))
+		gomega.Expect(nextHop.Equal(joinIP.IP)).To(gomega.BeFalse(), "must not fall back to the legacy GR join IP")
+	},
+	ginkgo.Entry("IPv4 without annotation", false, false, "100.88.0.9", "100.65.0.4"),
+	ginkgo.Entry("IPv6 without annotation", true, false, "fd97::9", "fd98::4"),
+	ginkgo.Entry("IPv4 with annotation", false, true, "100.88.0.9", "100.65.0.4"),
+	ginkgo.Entry("IPv6 with annotation", true, true, "fd97::9", "fd98::4"),
+)
+
 var _ = ginkgo.Describe("EgressIP Operations for user defined network with topology L2", func() {
 	var (
 		app     *cli.App
@@ -887,7 +929,9 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						EgressIP: egressIP2,
 					},
 				}
-				err = patchEgressIP(fakeOvn.controller.kube.PatchEgressIP, eIP.Name, generateEgressIPPatches(eIP1Mark, oneNodeStatus)...)
+				err = patchEgressIP(func(name string, patchData []byte) error {
+					return fakeOvn.controller.kube.PatchEgressIP(context.Background(), name, patchData)
+				}, eIP.Name, generateEgressIPPatches(eIP1Mark, oneNodeStatus)...)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				gomega.Eventually(getEgressIPStatusLen(eIP.Name)).Should(gomega.Equal(1))
 				expectedDatabaseStateOneEgressNode := []libovsdbtest.TestData{
@@ -1019,7 +1063,9 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				gomega.Eventually(fakeOvn.nbClient).Should(libovsdbtest.HaveData(expectedDatabaseStateOneEgressNode))
 
 				ginkgo.By("restore both nodes as egressable")
-				err = patchEgressIP(fakeOvn.controller.kube.PatchEgressIP, eIP.Name, generateEgressIPPatches(eIP1Mark, twoNodeStatus)...)
+				err = patchEgressIP(func(name string, patchData []byte) error {
+					return fakeOvn.controller.kube.PatchEgressIP(context.Background(), name, patchData)
+				}, eIP.Name, generateEgressIPPatches(eIP1Mark, twoNodeStatus)...)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				gomega.Eventually(getEgressIPStatusLen(eIP.Name)).Should(gomega.Equal(2))
 				ginkgo.By("ensure expected equals actual")
@@ -3170,48 +3216,3 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 		})
 	})
 })
-
-// While a primary Layer2 network migrates to the transit router topology, a
-// node that already publishes the transit router topology version is reached
-// through its gateway router transit IP, and a node that still runs the legacy
-// topology is reached through its gateway router join IP.
-var _ = ginkgo.DescribeTable("Layer2 EgressIP gateway next hop follows the remote node topology",
-	func(isIPv6, annotated bool, expectedNextHop string) {
-		gomega.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
-		ginkgo.DeferCleanup(func() {
-			gomega.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
-		})
-		config.IPv4Mode, config.IPv6Mode = true, true
-		config.OVNKubernetesFeature.EnableNetworkSegmentation = true
-		config.OVNKubernetesFeature.EnableMultiNetwork = true
-		config.Layer2UsesTransitRouter = true
-		netInfo, err := util.NewNetInfo(&ovncnitypes.NetConf{
-			NetConf:       cnitypes.NetConf{Name: "network1"},
-			Role:          ovntypes.NetworkRolePrimary,
-			Topology:      ovntypes.Layer2Topology,
-			Subnets:       "10.128.0.0/16,fd10::/64",
-			JoinSubnet:    "100.65.0.0/16,fd98::/64",
-			TransitSubnet: "100.88.0.0/16,fd97::/64",
-		})
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		node := getNodeObj("node1", map[string]string{util.OvnNodeID: "4"}, nil)
-		if annotated {
-			node.Annotations[util.Layer2TopologyVersion] = util.TransitRouterTopoVersion
-		}
-
-		joinIPs, err := udn.GetGWRouterIPs(&node, netInfo)
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		joinIP, err := util.MatchFirstIPNetFamily(isIPv6, joinIPs)
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-		controller := &EgressIPController{}
-		nextHop, err := controller.getGatewayNextHop(netInfo, &node, isIPv6)
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		gomega.Expect(nextHop.String()).To(gomega.Equal(expectedNextHop))
-		gomega.Expect(nextHop.Equal(joinIP.IP)).To(gomega.Equal(!annotated))
-	},
-	ginkgo.Entry("IPv4 legacy node uses the GR join IP", false, false, "100.65.0.4"),
-	ginkgo.Entry("IPv6 legacy node uses the GR join IP", true, false, "fd98::4"),
-	ginkgo.Entry("IPv4 migrated node uses the GR transit IP", false, true, "100.88.0.9"),
-	ginkgo.Entry("IPv6 migrated node uses the GR transit IP", true, true, "fd97::9"),
-)

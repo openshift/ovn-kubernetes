@@ -1430,7 +1430,7 @@ config:
 			}),
 		)
 	})
-	Context("with user defined networks and persistent ips configured", func() {
+	Context("with user defined networks and persistent ips configured", feature.PersistentIPs, func() {
 		type testCommand struct {
 			description string
 			cmd         func()
@@ -2095,7 +2095,7 @@ ip route add %[3]s via %[4]s
 			}),
 		)
 	})
-	Context("with kubevirt VM using layer2 UDPN", func() {
+	Context("with kubevirt VM using layer2 UDPN", feature.PersistentIPs, func() {
 		var (
 			cidrIPv4   = "172.31.0.0/24"
 			cidrIPv6   = "2010:100:200::/60"
@@ -2461,19 +2461,8 @@ runcmd:
 			By("creating server pods")
 			nodes, err := e2enode.GetBoundedReadySchedulableNodes(context.Background(), fr.ClientSet, 3)
 			Expect(err).NotTo(HaveOccurred())
-			var testNodes []corev1.Node
-			// Exclude the VM's source node: an iperf server on that node loses connectivity after migration
-			// because a stale OVN FDB entry directs traffic to the disabled/addressless source LSP instead
-			// of the underlay. A defect in the iperf3 downtime detector can make this persistent failure
-			// appear intermittent. Ref: https://redhat.atlassian.net/browse/FDP-4420
-			// TODO: remove this node filtering once the OVN bug is resolved.
-			for _, node := range nodes.Items {
-				if node.Name != vmi.Status.NodeName {
-					testNodes = append(testNodes, node)
-				}
-			}
-			Expect(testNodes).NotTo(BeEmpty())
-			iperfServerTestPods, err = createIperfServerPods(testNodes, cudn.Name, udnv1.NetworkRoleSecondary, serverCIDRs)
+			Expect(nodes.Items).NotTo(BeEmpty())
+			iperfServerTestPods, err = createIperfServerPods(nodes.Items, cudn.Name, udnv1.NetworkRoleSecondary, serverCIDRs)
 			Expect(err).NotTo(HaveOccurred())
 			serverIPsByName := podsMultusNetworkIPs(iperfServerTestPods, podNetworkStatusByNetConfigPredicate(namespace, cudn.Name, strings.ToLower(string(udnv1.NetworkRoleSecondary))))
 			Expect(serverIPsByName).NotTo(BeEmpty())
@@ -2550,7 +2539,7 @@ runcmd:
 			Should(Succeed(), fmt.Sprintf("IPAMClaim %s should have expected failure status", ipamClaimName))
 	}
 
-	Context("duplicate addresses validation", func() {
+	Context("duplicate addresses validation", feature.PersistentIPs, func() {
 		const networkName = "net1"
 		var (
 			cudn                         *udnv1.ClusterUserDefinedNetwork
@@ -2681,7 +2670,7 @@ runcmd:
 		})
 	})
 
-	Context("IP family validation for layer2 primary networks", func() {
+	Context("IP family validation for layer2 primary networks", feature.PersistentIPs, func() {
 		var cidrIPv4, cidrIPv6 string
 		BeforeEach(func() {
 			if !isPreConfiguredUdnAddressesEnabled() {
@@ -2795,7 +2784,7 @@ runcmd:
 		})
 	})
 
-	Context("ipv4 subnet exhaustion", func() {
+	Context("ipv4 subnet exhaustion", feature.PersistentIPs, func() {
 		const networkName = "net1"
 		var (
 			cudn     *udnv1.ClusterUserDefinedNetwork

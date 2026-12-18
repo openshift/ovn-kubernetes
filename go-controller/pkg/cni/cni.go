@@ -59,7 +59,7 @@ func validateBandwidthIsReasonable(rsrc *resource.Quantity) error {
 		return fmt.Errorf("resource is unreasonably small (< 1kbit)")
 	}
 	if rsrc.Value() > maxRsrc.Value() {
-		return fmt.Errorf("resoruce is unreasonably large (> 1Pbit)")
+		return fmt.Errorf("resource is unreasonably large (> 1Pbit)")
 	}
 	return nil
 }
@@ -411,6 +411,7 @@ func (pr *PodRequest) cmdDel(clientset *ClientSet) (*Response, error) {
 					}
 
 					err = util.UpdatePodWithRetryOrRollback(
+						pr.ctx,
 						clientset.podLister,
 						&kube.Kube{KClient: clientset.kclient},
 						pod,

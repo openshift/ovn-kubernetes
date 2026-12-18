@@ -4,6 +4,7 @@
 package pod
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -74,6 +75,7 @@ func WithMACRegistry(m mac.Register) AllocatorOption {
 // honored, a new set of IPs will be allocated unless reallocateIP is set to
 // false.
 func (allocator *PodAnnotationAllocator) AllocatePodAnnotation(
+	ctx context.Context,
 	ipAllocator subnet.IPAllocator,
 	subnetName, owner string,
 	pod *corev1.Pod,
@@ -86,6 +88,7 @@ func (allocator *PodAnnotationAllocator) AllocatePodAnnotation(
 	error) {
 
 	return allocatePodAnnotation(
+		ctx,
 		allocator.podLister,
 		allocator.kube,
 		ipAllocator,
@@ -102,6 +105,7 @@ func (allocator *PodAnnotationAllocator) AllocatePodAnnotation(
 }
 
 func allocatePodAnnotation(
+	ctx context.Context,
 	podLister listers.PodLister,
 	kube kube.Interface,
 	ipAllocator subnet.IPAllocator,
@@ -124,6 +128,7 @@ func allocatePodAnnotation(
 	allocateToPodWithRollback := func(currentPod *corev1.Pod) (*corev1.Pod, func(), error) {
 		var rollback func()
 		updatedPod, podAnnotation, rollback, err = allocatePodAnnotationWithRollback(
+			ctx,
 			ipAllocator,
 			subnetName, owner,
 			idAllocator,
@@ -140,6 +145,7 @@ func allocatePodAnnotation(
 	}
 
 	err = util.UpdatePodWithRetryOrRollback(
+		ctx,
 		podLister,
 		kube,
 		pod,
@@ -163,6 +169,7 @@ func allocatePodAnnotation(
 // honored, a new set of IPs will be allocated unless reallocateIP is set to
 // false.
 func (allocator *PodAnnotationAllocator) AllocatePodAnnotationWithTunnelID(
+	ctx context.Context,
 	ipAllocator subnet.IPAllocator,
 	subnetName, owner string,
 	idAllocator id.NamedAllocator,
@@ -176,6 +183,7 @@ func (allocator *PodAnnotationAllocator) AllocatePodAnnotationWithTunnelID(
 	error) {
 
 	return allocatePodAnnotationWithTunnelID(
+		ctx,
 		allocator.podLister,
 		allocator.kube,
 		ipAllocator,
@@ -193,6 +201,7 @@ func (allocator *PodAnnotationAllocator) AllocatePodAnnotationWithTunnelID(
 }
 
 func allocatePodAnnotationWithTunnelID(
+	ctx context.Context,
 	podLister listers.PodLister,
 	kube kube.Interface,
 	ipAllocator subnet.IPAllocator,
@@ -213,6 +222,7 @@ func allocatePodAnnotationWithTunnelID(
 	allocateToPodWithRollback := func(currentPod *corev1.Pod) (*corev1.Pod, func(), error) {
 		var rollback func()
 		updatedPod, podAnnotation, rollback, err = allocatePodAnnotationWithRollback(
+			ctx,
 			ipAllocator,
 			subnetName, owner,
 			idAllocator,
@@ -229,6 +239,7 @@ func allocatePodAnnotationWithTunnelID(
 	}
 
 	err = util.UpdatePodWithRetryOrRollback(
+		ctx,
 		podLister,
 		kube,
 		pod,
@@ -316,20 +327,21 @@ func validateIPFamilyMatchesNetwork(netInfo util.NetInfo, ipRequests []string) e
 // IPs, a mac address, routes, gateways and an ID. Returns the allocated pod
 // annotation and a pod with that annotation set. Returns a nil pod and the existing
 // PodAnnotation if no updates are warranted to the pod.
-
+//
 // The allocation of network information can be requested through the network
 // selection element or derived from the allocator provided IPs. If no IP
 // allocation is required, set allocateIP to false. If the requested IPs cannot
 // be honored, a new set of IPs will be allocated unless reallocateIP is set to
 // false.
-
+//
 // A rollback function is returned to rollback the IP allocation if there was
 // any.
-
+//
 // This function is designed to be used in AllocateToPodWithRollbackFunc
 // implementations. Use an inlined implementation if you want to extract
 // information from it as a side-effect.
 func allocatePodAnnotationWithRollback(
+	ctx context.Context,
 	ipAllocator subnet.IPAllocator,
 	subnetName, owner string,
 	idAllocator id.NamedAllocator,
@@ -402,11 +414,12 @@ func allocatePodAnnotationWithRollback(
 
 	// work on a tentative pod annotation based on the existing one
 	tentative := &util.PodAnnotation{
-		IPs:      podAnnotation.IPs,
-		MAC:      podAnnotation.MAC,
-		TunnelID: podAnnotation.TunnelID,
-		Role:     networkRole,
-		IPAMMode: netInfo.IPAMType(),
+		IPs:            podAnnotation.IPs,
+		MAC:            podAnnotation.MAC,
+		TunnelID:       podAnnotation.TunnelID,
+		Role:           networkRole,
+		IPAMMode:       netInfo.IPAMType(),
+		GatewayIPv6LLA: podAnnotation.GatewayIPv6LLA,
 	}
 
 	hasIDAllocation := util.DoesNetworkRequireTunnelIDs(netInfo)
@@ -444,7 +457,7 @@ func allocatePodAnnotationWithRollback(
 		hasIPAMClaim = false
 	}
 	if hasIPAMClaim {
-		ipamClaim, err = claimsReconciler.FindIPAMClaim(network.IPAMClaimReference, network.Namespace)
+		ipamClaim, err = claimsReconciler.FindIPAMClaim(network.IPAMClaimReference, pod.GetNamespace())
 		if err != nil {
 			err = fmt.Errorf("error retrieving IPAMClaim for pod %s/%s: %w", pod.GetNamespace(), pod.GetName(), err)
 			return
@@ -458,7 +471,7 @@ func allocatePodAnnotationWithRollback(
 			return
 		}
 		updatedClaim := claimsReconciler.UpdateIPAMClaimStatus(ipamClaim, podAnnotation, pod.Name, err)
-		if reconcileErr := claimsReconciler.Reconcile(ipamClaim, updatedClaim, ipAllocator); reconcileErr != nil {
+		if reconcileErr := claimsReconciler.Reconcile(ctx, ipamClaim, updatedClaim, ipAllocator); reconcileErr != nil {
 			err = errors.Join(err, fmt.Errorf("failed to reconcile IPAM claim %s/%s: %w", ipamClaim.Namespace, ipamClaim.Name, reconcileErr))
 		}
 	}()
@@ -632,10 +645,6 @@ func AddRoutesGatewayIP(
 			if !util.IsNetworkSegmentationSupportEnabled() || !netinfo.IsPrimaryNetwork() {
 				return nil
 			}
-			// logical router port MAC is based on IPv4 subnet if there is one, else IPv6
-			// hasV4 is used to ensure that if ipv4 address was found, it is not overridden by an ipv6 address
-			var nodeLRPMAC net.HardwareAddr
-			var hasV4 bool
 			for _, podIfAddr := range podAnnotation.IPs {
 				isIPv6 := utilnet.IsIPv6CIDR(podIfAddr)
 				nodeSubnet, err := util.MatchFirstIPNetFamily(isIPv6, nodeSubnets)
@@ -650,16 +659,6 @@ func AddRoutesGatewayIP(
 				if network != nil && len(network.GatewayRequest) == 0 { // if specific default route for pod was not requested then add gatewayIP
 					podAnnotation.Gateways = append(podAnnotation.Gateways, gatewayIPnet.IP)
 				}
-				if !isIPv6 {
-					hasV4 = true
-					nodeLRPMAC = util.IPAddrToHWAddr(gatewayIPnet.IP)
-				} else if !hasV4 {
-					// only use IPv6 address to derive MAC if IPv4 address hasn't been found yet
-					nodeLRPMAC = util.IPAddrToHWAddr(gatewayIPnet.IP)
-				}
-			}
-			if _, isIPv6Mode := netinfo.IPMode(); isIPv6Mode {
-				podAnnotation.GatewayIPv6LLA = util.HWAddrToIPv6LLA(nodeLRPMAC)
 			}
 			return nil
 		case types.Layer3Topology:
