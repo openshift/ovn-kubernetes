@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net"
 	osExec "os/exec"
 	"strings"
 	"time"
@@ -18,6 +19,9 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/remotecommand"
+
+	deploymentconfigapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig/api"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
 )
 
 var _ = g.Describe("[OTP] OVN Networking Tools", func() {
@@ -30,7 +34,6 @@ var _ = g.Describe("[OTP] OVN Networking Tools", func() {
 	g.BeforeEach(func() {
 		ctx = context.Background()
 
-		// Load kubeconfig
 		loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
 		configOverrides := &clientcmd.ConfigOverrides{}
 		kubeConfig := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, configOverrides)
@@ -43,7 +46,9 @@ var _ = g.Describe("[OTP] OVN Networking Tools", func() {
 		o.Expect(err).NotTo(o.HaveOccurred())
 	})
 
-	g.It("55889-should execute ovn-db-run-command script successfully", func() {
+	// OTP case 55889 historically named "ovn-db-run-command"; that wrapper is not
+	// reliably present, so the case validates the equivalent ovn-nbctl path used in OCP.
+	g.It("55889-should execute ovn-nbctl show successfully", func() {
 		g.By("Finding an ovnkube-node pod with northd container")
 		pods, err := clientset.CoreV1().Pods("openshift-ovn-kubernetes").List(ctx, metav1.ListOptions{
 			LabelSelector: "app=ovnkube-node",
@@ -53,9 +58,7 @@ var _ = g.Describe("[OTP] OVN Networking Tools", func() {
 
 		nodePod := pods.Items[0].Name
 
-		g.By("Testing ovn-nbctl command (equivalent to ovn-db-run-command)")
-		// Execute: ovn-nbctl show
-		// Note: ovn-db-run-command script may not exist in older versions
+		g.By("Running ovn-nbctl --no-leader-only show in northd")
 		execCmd := []string{
 			"ovn-nbctl",
 			"--no-leader-only",
@@ -86,14 +89,12 @@ var _ = g.Describe("[OTP] OVN Networking Tools", func() {
 			Stdout: &stdout,
 			Stderr: &stderr,
 		})
-		o.Expect(err).NotTo(o.HaveOccurred(), "ovn-db-run-command execution failed: %s", stderr.String())
+		o.Expect(err).NotTo(o.HaveOccurred(), "ovn-nbctl show failed: %s", stderr.String())
 
 		output := stdout.String()
 		g.By("Verifying command output contains expected OVN database content")
-		// The 'show' command should produce non-empty output showing OVN topology
 		o.Expect(output).NotTo(o.BeEmpty(), "ovn-nbctl produced no output")
 
-		// Verify output looks like OVN Northbound DB content (contains typical elements)
 		hasValidContent := strings.Contains(output, "switch") ||
 			strings.Contains(output, "router") ||
 			strings.Contains(output, "port") ||
@@ -124,7 +125,7 @@ var _ = g.Describe("[OTP] OVN Networking Tools", func() {
 		o.Expect(err).NotTo(o.HaveOccurred())
 
 		defer func() {
-			_ = osExec.CommandContext(ctx, "oc", "delete", "clusterrolebinding", crbName, "--ignore-not-found").Run()
+			deleteClusterRoleBinding(ctx, crbName)
 			_ = clientset.CoreV1().Namespaces().Delete(ctx, testNS, metav1.DeleteOptions{})
 		}()
 
@@ -219,7 +220,7 @@ var _ = g.Describe("[OTP] OVN Networking Tools", func() {
 		o.Expect(err).NotTo(o.HaveOccurred())
 
 		defer func() {
-			_ = osExec.CommandContext(ctx, "oc", "delete", "clusterrolebinding", crbName, "--ignore-not-found").Run()
+			deleteClusterRoleBinding(ctx, crbName)
 			_ = clientset.CoreV1().Namespaces().Delete(ctx, traceNS, metav1.DeleteOptions{})
 		}()
 
@@ -230,41 +231,15 @@ var _ = g.Describe("[OTP] OVN Networking Tools", func() {
 		rbacOut, err := rbacCmd.CombinedOutput()
 		o.Expect(err).NotTo(o.HaveOccurred(), "Failed to create ClusterRoleBinding: %s", string(rbacOut))
 
+		testImage := agnhostPullSpec()
+
 		g.By("Creating source pod")
-		srcPod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "src-pod",
-				Namespace: traceNS,
-			},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{
-					{
-						Name:    "test",
-						Image:   "registry.access.redhat.com/ubi8/ubi-minimal:latest",
-						Command: []string{"sleep", "3600"},
-					},
-				},
-			},
-		}
+		srcPod := sleepPod("src-pod", testImage, false)
 		_, err = clientset.CoreV1().Pods(traceNS).Create(ctx, srcPod, metav1.CreateOptions{})
 		o.Expect(err).NotTo(o.HaveOccurred())
 
 		g.By("Creating destination pod")
-		dstPod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "dst-pod",
-				Namespace: traceNS,
-			},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{
-					{
-						Name:    "test",
-						Image:   "registry.access.redhat.com/ubi8/ubi-minimal:latest",
-						Command: []string{"sleep", "3600"},
-					},
-				},
-			},
-		}
+		dstPod := sleepPod("dst-pod", testImage, false)
 		_, err = clientset.CoreV1().Pods(traceNS).Create(ctx, dstPod, metav1.CreateOptions{})
 		o.Expect(err).NotTo(o.HaveOccurred())
 
@@ -273,18 +248,20 @@ var _ = g.Describe("[OTP] OVN Networking Tools", func() {
 			src, _ := clientset.CoreV1().Pods(traceNS).Get(ctx, "src-pod", metav1.GetOptions{})
 			dst, _ := clientset.CoreV1().Pods(traceNS).Get(ctx, "dst-pod", metav1.GetOptions{})
 			return src.Status.Phase == corev1.PodRunning && dst.Status.Phase == corev1.PodRunning
-		}, 60, 5).Should(o.BeTrue(), "Pods did not reach Running state")
+		}, 120, 5).Should(o.BeTrue(), "Pods did not reach Running state")
 
-		g.By("Running ovnkube-trace from src to dst pod")
-		output, err := runOVNKubeTrace(ctx, clientset, config, traceNS,
-			traceNS, "src-pod",
-			traceNS, "dst-pod",
-			"tcp", "8080")
-		o.Expect(err).NotTo(o.HaveOccurred(), "ovnkube-trace failed with output:\n%s", output)
+		for _, addrFamily := range clusterAddrFamilies(ctx, clientset) {
+			g.By(fmt.Sprintf("Running ovnkube-trace from src to dst pod (%s)", addrFamily))
+			output, err := runOVNKubeTrace(ctx, clientset, config, traceNS,
+				traceNS, "src-pod",
+				traceNS, "dst-pod",
+				"tcp", "8080", addrFamily)
+			o.Expect(err).NotTo(o.HaveOccurred(), "ovnkube-trace (%s) failed with output:\n%s", addrFamily, output)
 
-		g.By("Verifying trace output shows packet delivery")
-		o.Expect(output).To(o.ContainSubstring("indicates success"), "Trace should indicate success")
-		o.Expect(output).NotTo(o.ContainSubstring("drop"), "Trace should not show packet drops")
+			g.By(fmt.Sprintf("Verifying trace output shows packet delivery (%s)", addrFamily))
+			o.Expect(output).To(o.ContainSubstring("indicates success"), "Trace should indicate success")
+			o.Expect(output).NotTo(o.ContainSubstring("drop"), "Trace should not show packet drops")
+		}
 	})
 
 	g.It("67648-should trace pod-to-hostnetworkpod traffic successfully", func() {
@@ -307,7 +284,7 @@ var _ = g.Describe("[OTP] OVN Networking Tools", func() {
 		o.Expect(err).NotTo(o.HaveOccurred())
 
 		defer func() {
-			_ = osExec.CommandContext(ctx, "oc", "delete", "clusterrolebinding", crbName, "--ignore-not-found").Run()
+			deleteClusterRoleBinding(ctx, crbName)
 			_ = clientset.CoreV1().Namespaces().Delete(ctx, traceNS, metav1.DeleteOptions{})
 		}()
 
@@ -318,42 +295,15 @@ var _ = g.Describe("[OTP] OVN Networking Tools", func() {
 		rbacOut, err := rbacCmd.CombinedOutput()
 		o.Expect(err).NotTo(o.HaveOccurred(), "Failed to create ClusterRoleBinding: %s", string(rbacOut))
 
+		testImage := agnhostPullSpec()
+
 		g.By("Creating source pod (regular overlay pod)")
-		srcPod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "src-pod",
-				Namespace: traceNS,
-			},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{
-					{
-						Name:    "test",
-						Image:   "registry.access.redhat.com/ubi8/ubi-minimal:latest",
-						Command: []string{"sleep", "3600"},
-					},
-				},
-			},
-		}
+		srcPod := sleepPod("src-pod", testImage, false)
 		_, err = clientset.CoreV1().Pods(traceNS).Create(ctx, srcPod, metav1.CreateOptions{})
 		o.Expect(err).NotTo(o.HaveOccurred())
 
 		g.By("Creating destination host-network pod")
-		dstPod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "dst-hostnet-pod",
-				Namespace: traceNS,
-			},
-			Spec: corev1.PodSpec{
-				HostNetwork: true,
-				Containers: []corev1.Container{
-					{
-						Name:    "test",
-						Image:   "registry.access.redhat.com/ubi8/ubi-minimal:latest",
-						Command: []string{"sleep", "3600"},
-					},
-				},
-			},
-		}
+		dstPod := sleepPod("dst-hostnet-pod", testImage, true)
 		_, err = clientset.CoreV1().Pods(traceNS).Create(ctx, dstPod, metav1.CreateOptions{})
 		o.Expect(err).NotTo(o.HaveOccurred())
 
@@ -362,33 +312,108 @@ var _ = g.Describe("[OTP] OVN Networking Tools", func() {
 			src, _ := clientset.CoreV1().Pods(traceNS).Get(ctx, "src-pod", metav1.GetOptions{})
 			dst, _ := clientset.CoreV1().Pods(traceNS).Get(ctx, "dst-hostnet-pod", metav1.GetOptions{})
 			return src.Status.Phase == corev1.PodRunning && dst.Status.Phase == corev1.PodRunning
-		}, 60, 5).Should(o.BeTrue(), "Pods did not reach Running state")
+		}, 120, 5).Should(o.BeTrue(), "Pods did not reach Running state")
 
-		g.By("Running ovnkube-trace from overlay pod to host-network pod")
-		output, err := runOVNKubeTrace(ctx, clientset, config, traceNS,
-			traceNS, "src-pod",
-			traceNS, "dst-hostnet-pod",
-			"tcp", "22")
-		o.Expect(err).NotTo(o.HaveOccurred(), "ovnkube-trace failed with output:\n%s", output)
+		for _, addrFamily := range clusterAddrFamilies(ctx, clientset) {
+			g.By(fmt.Sprintf("Running ovnkube-trace from overlay pod to host-network pod (%s)", addrFamily))
+			output, err := runOVNKubeTrace(ctx, clientset, config, traceNS,
+				traceNS, "src-pod",
+				traceNS, "dst-hostnet-pod",
+				"tcp", "22", addrFamily)
+			o.Expect(err).NotTo(o.HaveOccurred(), "ovnkube-trace (%s) failed with output:\n%s", addrFamily, output)
 
-		g.By("Verifying trace shows routing to host network")
-		o.Expect(output).NotTo(o.BeEmpty(), "Trace should produce output")
-		o.Expect(output).To(o.ContainSubstring("indicates success"), "Trace should indicate success")
-		o.Expect(output).NotTo(o.ContainSubstring("policy drop"), "Should not be blocked by policy")
+			g.By(fmt.Sprintf("Verifying trace shows routing to host network (%s)", addrFamily))
+			o.Expect(output).NotTo(o.BeEmpty(), "Trace should produce output")
+			o.Expect(output).To(o.ContainSubstring("indicates success"), "Trace should indicate success")
+			o.Expect(output).NotTo(o.ContainSubstring("policy drop"), "Should not be blocked by policy")
+		}
 	})
 
 })
 
+func deleteClusterRoleBinding(ctx context.Context, crbName string) {
+	var out []byte
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		cmd := osExec.CommandContext(ctx, "oc", "delete", "clusterrolebinding", crbName, "--ignore-not-found")
+		out, err = cmd.CombinedOutput()
+		if err == nil {
+			return
+		}
+		time.Sleep(time.Second)
+	}
+	o.Expect(err).NotTo(o.HaveOccurred(),
+		"failed to delete ClusterRoleBinding %s after retries (may leave cluster-admin binding): %s",
+		crbName, string(out))
+}
+
+func agnhostPullSpec() string {
+	img := deploymentconfig.Get().GetImage(deploymentconfigapi.Agnhost)
+	o.Expect(img.PullSpec).NotTo(o.BeEmpty(), "agnhost pull spec from deploymentconfig is empty")
+	return img.PullSpec
+}
+
+func sleepPod(name, image string, hostNetwork bool) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name,
+		},
+		Spec: corev1.PodSpec{
+			HostNetwork: hostNetwork,
+			Containers: []corev1.Container{
+				{
+					Name:    "test",
+					Image:   image,
+					Command: []string{"/agnhost", "pause"},
+				},
+			},
+			RestartPolicy: corev1.RestartPolicyNever,
+		},
+	}
+}
+
+// clusterAddrFamilies returns ovnkube-trace -addr-family values for this cluster.
+// IPv4-only → ["ip4"], IPv6-only → ["ip6"], dual-stack → both.
+func clusterAddrFamilies(ctx context.Context, clientset *kubernetes.Clientset) []string {
+	nodes, err := clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	o.Expect(err).NotTo(o.HaveOccurred())
+
+	hasV4, hasV6 := false, false
+	for _, node := range nodes.Items {
+		for _, addr := range node.Status.Addresses {
+			if addr.Type != corev1.NodeInternalIP {
+				continue
+			}
+			ip := net.ParseIP(addr.Address)
+			if ip == nil {
+				continue
+			}
+			if ip.To4() != nil {
+				hasV4 = true
+			} else {
+				hasV6 = true
+			}
+		}
+	}
+
+	switch {
+	case hasV4 && hasV6:
+		return []string{"ip4", "ip6"}
+	case hasV6:
+		return []string{"ip6"}
+	default:
+		return []string{"ip4"}
+	}
+}
+
 // runOVNKubeTrace creates a trace runner pod with the OVN image and executes ovnkube-trace.
 // The traceNS must have a default SA with cluster-admin ClusterRoleBinding (set up by the caller).
-// ovnkube-trace needs cluster-wide pods list/get, nodes list/get, and pods/exec in the OVN namespace.
 func runOVNKubeTrace(ctx context.Context, clientset *kubernetes.Clientset, config *rest.Config,
-	traceNS, srcNS, srcPod, dstNS, dstPod, protocol, port string) (string, error) {
+	traceNS, srcNS, srcPod, dstNS, dstPod, protocol, port, addrFamily string) (string, error) {
 
 	const tracePodName = "ovnkube-trace-runner"
 	const traceContainer = "trace"
 
-	// Get OVN image from an existing ovnkube-node pod
 	ovnPods, err := clientset.CoreV1().Pods("openshift-ovn-kubernetes").List(ctx, metav1.ListOptions{
 		LabelSelector: "app=ovnkube-node",
 	})
@@ -410,10 +435,11 @@ func runOVNKubeTrace(ctx context.Context, clientset *kubernetes.Clientset, confi
 		return "", fmt.Errorf("could not find ovnkube-controller or ovnkube-node container in pod %s", ovnPods.Items[0].Name)
 	}
 
-	// Create a trace runner pod using the OVN image (which contains ovnkube-trace binary)
+	// Unique name per addr-family so dual-stack loops do not collide.
+	runnerName := fmt.Sprintf("%s-%s", tracePodName, addrFamily)
 	tracePod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      tracePodName,
+			Name:      runnerName,
 			Namespace: traceNS,
 		},
 		Spec: corev1.PodSpec{
@@ -432,12 +458,11 @@ func runOVNKubeTrace(ctx context.Context, clientset *kubernetes.Clientset, confi
 		return "", fmt.Errorf("failed to create trace runner pod: %v", err)
 	}
 	defer func() {
-		_ = clientset.CoreV1().Pods(traceNS).Delete(ctx, tracePodName, metav1.DeleteOptions{})
+		_ = clientset.CoreV1().Pods(traceNS).Delete(ctx, runnerName, metav1.DeleteOptions{})
 	}()
 
-	// Wait for trace runner pod to be running
 	for i := 0; i < 24; i++ {
-		p, getErr := clientset.CoreV1().Pods(traceNS).Get(ctx, tracePodName, metav1.GetOptions{})
+		p, getErr := clientset.CoreV1().Pods(traceNS).Get(ctx, runnerName, metav1.GetOptions{})
 		if getErr == nil && p.Status.Phase == corev1.PodRunning {
 			break
 		}
@@ -459,14 +484,13 @@ func runOVNKubeTrace(ctx context.Context, clientset *kubernetes.Clientset, confi
 		"-dst", dstPod,
 		"-" + protocol,
 		"-dst-port", port,
+		"-addr-family", addrFamily,
 		"-loglevel", "2",
 	}
 
-	return execCommandInPod(ctx, clientset, config, traceNS, tracePodName, traceContainer, traceCmd)
+	return execCommandInPod(ctx, clientset, config, traceNS, runnerName, traceContainer, traceCmd)
 }
 
-
-// execCommandInPod executes a command in a specific pod/container
 func execCommandInPod(ctx context.Context, clientset *kubernetes.Clientset, config *rest.Config,
 	namespace, podName, containerName string, command []string) (string, error) {
 
