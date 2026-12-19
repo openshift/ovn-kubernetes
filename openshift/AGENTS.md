@@ -26,6 +26,7 @@ openshift/
     deploymentconfig/           # OpenShift deployment config (images, node subnets, interface)
     namespace.go                # Namespace helpers
     e2e_test.go                 # go:generate directive for annotations
+    otp/                        # OpenShift OTP→OTE migrated cases ([OTP] specs)
   hack/
     build-tests-ext.sh          # Build the OTE binary
     update-tests-annotation.sh  # Regenerate zz_generated.annotations.go
@@ -58,11 +59,12 @@ make license-fix
 ## How Tests Get Registered
 
 1. Upstream Ginkgo tests are imported via `_ "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e"`
-2. `BuildExtensionTestSpecsFromOpenShiftGinkgoSuite` walks the Ginkgo tree and creates specs
-3. Each spec gets labels (`sig-network`, `ovn-kubernetes-ote`) and prepended feature labels
-4. `zz_generated.annotations.go` appends suite names (`[Suite:ovn-kubernetes/conformance/...]`)
-5. Specs are matched against `tests.go` to assign lifecycle (informing/blocking); unmatched tests get empty lifecycle and are filtered out
-6. `shouldIncludeTest` filters based on cluster capabilities (EVPN, GCP, secondary-host-eip)
+2. OTP migration tests are imported via `_ "github.com/ovn-kubernetes/ovn-kubernetes/openshift/test/otp"`
+3. `BuildExtensionTestSpecsFromOpenShiftGinkgoSuite` walks the Ginkgo tree and creates specs
+4. Non-OTP specs get labels (`sig-network`, `ovn-kubernetes-ote`) and prepended feature labels; `zz_generated.annotations.go` appends suite names
+5. OTP specs (`[OTP]` in the name) skip that prepend path: `main.go` appends `[Suite:ovn-kubernetes/conformance/parallel]` when missing and sets lifecycle to **informing**
+6. Non-OTP specs are matched against `tests.go` for informing/blocking; unmatched tests get empty lifecycle and are filtered out. Still list OTP names in `InformingTests` for validate-test-lists sync
+7. `shouldIncludeTest` filters based on cluster capabilities (EVPN, GCP, secondary-host-eip)
 
 ## How to Add a Test to tests.go
 
