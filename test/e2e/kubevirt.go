@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -17,6 +18,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	gomegatypes "github.com/onsi/gomega/types"
 	"gopkg.in/yaml.v2"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
@@ -2572,6 +2574,100 @@ chpasswd: { expire: False }
 			Entry("after succeeded live migration", liveMigrateSucceed),
 			Entry("after failed live migration", liveMigrateFailed),
 		)
+	})
+
+	It("user-defined network port-security, should drop MAC spoofed traffic", func(ctx SpecContext) {
+		clientsCIDRs := filterCIDRs(fr.ClientSet, "10.10.10.20/24", "2001:db8:abcd:1234::20/64")
+		Expect(clientsCIDRs).NotTo(BeEmpty())
+		serverCIDRs := filterCIDRs(fr.ClientSet, "10.10.10.10/24", "2001:db8:abcd:1234::10/64")
+		Expect(serverCIDRs).NotTo(BeEmpty())
+		var serverIPs []string
+		for _, cidr := range serverCIDRs {
+			serverIPs = append(serverIPs, netip.MustParsePrefix(cidr).Addr().String())
+		}
+
+		nodes, err := e2enode.GetBoundedReadySchedulableNodes(ctx, fr.ClientSet, 2)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(len(nodes.Items)).To(BeNumerically(">=", 2), "requires at least 2 nodes")
+
+		By("create test namespace")
+		fr.BaseName = "kv-mac-spoof-protection-test"
+		ns, err := fr.CreateNamespace(context.Background(), fr.BaseName, map[string]string{"e2e-framework": fr.BaseName})
+		Expect(err).NotTo(HaveOccurred())
+		fr.Namespace = ns
+		namespace = fr.Namespace.Name
+
+		By("Creating network resource")
+		cudn, networkName := kubevirt.GenerateCUDN(namespace, "net", udnv1.NetworkTopologyLocalnet, udnv1.NetworkRoleSecondary, nil)
+		createCUDN(ctx, cudn)
+		By("Setup underlay")
+		Expect(providerCtx.SetupUnderlay(fr, infraapi.Underlay{LogicalNetworkName: networkName})).To(Succeed())
+
+		By("Creating server (VM)")
+		const guestIface = "eth0"
+		const guestMAC = "02:00:00:10:10:10"
+		netSrc := kubevirtv1.NetworkSource{Multus: &kubevirtv1.MultusNetwork{NetworkName: cudn.Name}}
+		netData, err := kubevirt.UplinkStaticIPsNetworkData(guestIface, guestMAC, serverCIDRs)
+		vm := fedoraWithTestToolingVM(nil, nil, nil, netSrc, "#cloud-config", netData)
+		vm.Spec.Template.Spec.Domain.Devices.Interfaces[0].MacAddress = guestMAC
+		createVirtualMachine(vm)
+
+		By("Creating client (pods)")
+		clientPods, err := createNetshootTestPods(nodes.Items, cudn.Name, cudn.Spec.Network.Localnet.Role, clientsCIDRs, "sleep infinity")
+		Expect(err).NotTo(HaveOccurred())
+
+		step := by(vm.Name, "Waiting for VM readiness")
+		vmi := &kubevirtv1.VirtualMachineInstance{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: vm.Name}}
+		waitVirtualMachineInstanceReadinessWith(vmi, kubevirtv1.VirtualMachineInstanceAgentConnected, corev1.ConditionTrue)
+		Expect(virtClient.LoginToFedora(vmi, "fedora", "fedora")).To(Succeed(), step)
+		step = by(vm.Name, "Waiting for VM status report IPs")
+		Eventually(func(g Gomega) {
+			g.Expect(crClient.Get(context.Background(), crclient.ObjectKeyFromObject(vmi), vmi)).To(Succeed())
+			g.Expect(vmi.Status.Interfaces).To(ContainElement(SatisfyAll(
+				HaveField("InterfaceName", guestIface),
+				HaveField("MAC", guestMAC),
+				HaveField("IPs", ContainElements(serverIPs)),
+			)))
+		}).WithTimeout(2*time.Minute).WithPolling(1*time.Second).Should(Succeed(), step)
+
+		clientIPsByName := podsMultusNetworkIPs(clientPods, podNetworkStatusByNetConfigPredicate(namespace, cudn.Name, ""))
+		Expect(clientIPsByName).NotTo(BeEmpty())
+		connCheck := func(expectMatcher gomegatypes.GomegaMatcher) {
+			GinkgoHelper()
+			var errs []error
+			for podName, podIPs := range clientIPsByName {
+				for _, podIP := range podIPs {
+					cmd := fmt.Sprintf("ping -c 5 -W 5 %s", podIP)
+					step = by(vm.Name, fmt.Sprintf("check connectivity from VM to pod(%s) via ip(%s)", podName, podIP))
+					if output, err := virtClient.RunCommand(vmi, cmd, 15*time.Second); err != nil {
+						errs = append(errs, fmt.Errorf("failed %s: %v. stdout: %s", step, err, output))
+					}
+				}
+			}
+			Expect(errors.Join(errs...)).To(expectMatcher)
+		}
+
+		step = by(vmi.Name, "Connectivity check between client pods to server VM")
+		connCheck(Succeed())
+
+		step = by(vmi.Name, "Changing VM MAC address (spoofing)")
+		const spoofedMAC = "02:00:00:fa:fb:fc"
+		cmd := fmt.Sprintf(`ip link set dev %[1]s address %[2]s && cat /sys/class/net/%[1]s/address | grep %[2]s`, guestIface, spoofedMAC)
+		output, err := virtClient.RunCommand(vmi, cmd, 15*time.Second)
+		Expect(err).NotTo(HaveOccurred(), output, step)
+
+		step = by(vm.Name, "Waiting for VM status spoofed MAC")
+		Eventually(func(g Gomega) {
+			g.Expect(crClient.Get(context.Background(), crclient.ObjectKeyFromObject(vmi), vmi)).To(Succeed())
+			g.Expect(vmi.Status.Interfaces).To(ContainElement(SatisfyAll(
+				HaveField("InterfaceName", guestIface),
+				HaveField("MAC", spoofedMAC),
+				HaveField("IPs", ContainElements(serverIPs)),
+			)))
+		}).WithTimeout(2*time.Minute).WithPolling(1*time.Second).Should(Succeed(), step)
+
+		step = by(vmi.Name, "Connectivity check between client pods to server VM (after MAC spoofing)")
+		connCheck(Not(Succeed()))
 	})
 
 	DescribeTable("user-defined network port-security disabled, TCP connections with spoofed MAC should survive successful and failed live migration", feature.MACSecurity,
