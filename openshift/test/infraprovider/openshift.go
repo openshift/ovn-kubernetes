@@ -218,7 +218,9 @@ func (o *OpenshiftInfraProvider) CheckForEVPN() bool {
 		return false
 	}
 	// feature-gate name is hardcoded because GA features eventually removed from github.com/openshift/api/features.
-	return featureGateEnabled(o.clusterFeatureGate, "EVPN") &&
+	// EVPN is enabled by default starting in 4.22.
+	return (o.clusterVersion.AtLeast(version.MajorMinor(4, 22)) ||
+		featureGateEnabled(o.clusterFeatureGate, "EVPN")) &&
 		hasFRRRouteProvider(o.operNetwork) &&
 		isLocalGatewayMode(o.operNetwork) &&
 		o.hasFRRExternalContainer
