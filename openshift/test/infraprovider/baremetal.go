@@ -7,9 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"strings"
 
 	"k8s.io/apimachinery/pkg/util/sets"
+	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 
 	configv1 "github.com/openshift/api/config/v1"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
@@ -49,7 +49,7 @@ type baremetalInfra struct {
 }
 
 // initializeBaremetalInfra sets up the hypervisor-backed provider.
-func initializeBaremetalInfra(infra *configv1.Infrastructure) (*baremetalInfra, error) {
+func initializeBaremetalInfra(infra *configv1.Infrastructure, nodes coreclient.NodeInterface) (*baremetalInfra, error) {
 	// Initialize command runner for executing commands on hypervisor
 	// (optional, may not be available)
 	sshRunner, err := hypervisorSshCmdRunner()
@@ -95,6 +95,14 @@ func initializeBaremetalInfra(infra *configv1.Infrastructure) (*baremetalInfra, 
 	if err != nil {
 		return nil, fmt.Errorf("failed to retrieve hypervisor node interface for machine network: %w", err)
 	}
+	bm := &baremetalInfra{base: h}
+	externalGatewaySupported := bm.hasExternalGatewaySupport()
+	if externalGatewaySupported {
+		// Prepare before the existing startup reload, not while specs are running.
+		if err := prepareExGwFirewallPolicy(sshRunner); err != nil {
+			return nil, fmt.Errorf("prepare external gateway firewall policy: %w", err)
+		}
+	}
 	// Open the external container port range (12000-65535/tcp) in the
 	// hypervisor firewall once, instead of per-port during each test.
 	if h.hostNetworkInfo != nil {
@@ -103,7 +111,15 @@ func initializeBaremetalInfra(infra *configv1.Infrastructure) (*baremetalInfra, 
 		}
 	}
 
-	bm := &baremetalInfra{base: h}
+	if externalGatewaySupported {
+		if err := validateExGwClusterAddresses(infra, nodes, sshRunner, v4, v6); err != nil {
+			return nil, fmt.Errorf("validate external gateway address reservations: %w", err)
+		}
+		if err := setupExternalGatewayNetwork(sshRunner, h.hostNetworkInfo, v4, v6); err != nil {
+			return nil, fmt.Errorf("prepare xgw on a clean hypervisor (remove residual test resources before retrying): %w", err)
+		}
+	}
+
 	bm.isolated = newIsolatedContainers(sshRunner, h.machineNetwork, h.hostNetworkInfo)
 
 	// Discover secondary network interface on hypervisor (optional).
@@ -306,8 +322,22 @@ func hypervisorSshCmdRunner() (api.Runner, error) {
 
 // findHypervisorNodeInterface retrieves attached interface for the matching subnets from the hypervisor node.
 func findHypervisorNodeInterface(runner api.Runner, v4Subnet, v6Subnet string) (*api.NetworkInterface, error) {
-	ipAddrCmdArgs := []string{"-j", "addr"}
-	result, err := runner.Run("ip", ipAddrCmdArgs...)
+	links, err := hypervisorNetworkLinks(runner)
+	if err != nil {
+		return nil, fmt.Errorf("discover hypervisor interface for subnets v4=%s v6=%s: %w", v4Subnet, v6Subnet, err)
+	}
+
+	for _, link := range links {
+		if netInfo := tryMatchLink(link, v4Subnet, v6Subnet); netInfo != nil {
+			return netInfo, nil
+		}
+	}
+	return nil, fmt.Errorf("no network interface found matching subnets v4=%s v6=%s", v4Subnet, v6Subnet)
+}
+
+// hypervisorNetworkLinks includes secondary addresses on every host interface.
+func hypervisorNetworkLinks(runner api.Runner) ([]linkInfo, error) {
+	result, err := runner.Run("ip", "-j", "addr")
 	if err != nil {
 		return nil, fmt.Errorf("failed to retrieve network links: %w", err)
 	}
@@ -317,12 +347,7 @@ func findHypervisorNodeInterface(runner api.Runner, v4Subnet, v6Subnet string) (
 		return nil, fmt.Errorf("failed to parse network links: %w", err)
 	}
 
-	for _, link := range links {
-		if netInfo := tryMatchLink(link, v4Subnet, v6Subnet); netInfo != nil {
-			return netInfo, nil
-		}
-	}
-	return nil, fmt.Errorf("no network interface found matching subnets v4=%s v6=%s", v4Subnet, v6Subnet)
+	return links, nil
 }
 
 func tryMatchLink(link linkInfo, v4Subnet, v6Subnet string) *api.NetworkInterface {
@@ -365,11 +390,10 @@ func tryMatchLink(link linkInfo, v4Subnet, v6Subnet string) *api.NetworkInterfac
 // port allocator in the container engine. The rule is added as permanent and
 // reloaded so it survives firewall restarts during the test run.
 func configureFirewallForExternalContainerPorts(runner api.Runner, interfaceName string) error {
-	zone, err := runner.Run("firewall-cmd", "--get-zone-of-interface="+interfaceName)
+	zone, err := firewallParentZone(runner, interfaceName)
 	if err != nil {
-		return fmt.Errorf("failed to get firewall zone for interface %s: %w", interfaceName, err)
+		return err
 	}
-	zone = strings.TrimSpace(zone)
 	if _, err := runner.Run("firewall-cmd", "--zone="+zone, "--add-port=12000-65535/tcp", "--permanent"); err != nil {
 		return fmt.Errorf("failed to add firewall port range 12000-65535/tcp to zone %s: %w", zone, err)
 	}

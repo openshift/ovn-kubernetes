@@ -95,6 +95,62 @@ containers. On both baremetal (hypervisor with host networking) and cloud
 (bastion with `--network host`), all containers share the host IP, making
 CIDR-based firewall rules ineffective.
 
+## External Gateway Tests
+
+Baremetal only -- return-route setup requires L2 adjacency to worker nodes.
+
+```
++--------------------------------------------+--------+------+-------+------+
+| Test Scenario                              | BM[5]  | AWS  | Azure | GCP  |
++--------------------------------------------+--------+------+-------+------+
+| External Gateway (APB / non-vxlan)         | Y      | -    | -     | -    |
++--------------------------------------------+--------+------+-------+------+
+```
+
+**[5]** Non-vxlan External Gateway setup adds a return route on the gateway
+container (`ip route add <podIP> via <nodeInternalIP>`), which requires L2
+adjacency to the worker. Baremetal shares the machine network with nodes. On
+bastion-based clouds the node InternalIP is in another VPC subnet, so the
+kernel rejects the nexthop (`Nexthop has invalid gateway`).
+
+On supported bare-metal infrastructure, provider initialization prepares
+`xgw`, a macvlan on the hypervisor's machine-network interface. A setup
+failure is retained with other provider initialization errors. Discovery can
+still list the tests; `BeforeAll` reports the saved error before any test body
+executes.
+This initialization also runs for other suites and metadata commands when
+connected to supported bare-metal infrastructure. Offline listing and cloud
+platforms do not prepare the gateway network.
+
+Podman allocates container IPs from the last 16 addresses of each machine
+subnet. The preceding address is assigned to the host sibling `xgw-host` as
+/32 or /128, with explicit pool routes, forwarding, and pool-scoped NAT for
+Internet access. Setup rejects gateway reservations that overlap hypervisor
+addresses, node addresses, or cluster VIPs. The primary test IP allocator
+excludes hypervisor addresses as well as the gateway reservations.
+Machine networks must be at least IPv4 /27 or IPv6 /123.
+
+Setup targets fresh, disposable CI environments. OTE runs specs in separate
+processes, so each process reuses the prepared network and ensures its pool
+firewall rules exist. Setup does not migrate old configurations or repair
+missing interfaces, addresses, or routes. Manual users
+must remove residual `xgw` containers/network, `xgw-host`, and the
+`ovn-exgw-forward` firewalld policy before rerunning. Per-test gateway containers
+use the normal engine cleanup. Host networking and firewall setup remain until
+the test hypervisor is destroyed; manual users must also remove any pool NAT
+and forwarding rules left by an earlier run.
+
+IPv6 RA reception is preserved when enabling forwarding. The sibling shares
+the uplink's firewalld zone, and the gateway policy permits pool traffic to
+other zones without opening additional host-input access. The policy is
+prepared before the provider's existing startup firewall reload; specs do not
+reload the host firewall.
+
+The provider derives gateway support and address reservations from the
+bare-metal infrastructure and exports `OVN_TEST_EX_GW_NETWORK=xgw` for the
+upstream tests. The environment variable is an output of this setup; it does
+not select a different network or change reservations inside the provider.
+
 ## EVPN Tests
 
 ```
@@ -188,6 +244,15 @@ All external containers on cloud platforms share the bastion host's IP via
 EgressIP tests against host-networked pods require opening NodePort range
 (30000-32767) on cluster nodes via firewall rules. This is not yet configured
 on bastion-based cloud platforms.
+
+### Cloud Platforms: External Gateway Return Route
+
+External Gateway tests require installing a return route on the external
+gateway container via the worker's InternalIP. That assumes L2 adjacency
+(Kind/baremetal). Cloud bastion hosts are typically in a different VPC subnet
+than workers, so `via <nodeInternalIP>` fails with `Nexthop has invalid
+gateway`. These tests are filtered out on AWS/Azure/GCP via
+`shouldIncludeTest`.
 
 ### UDN Subnet Overlap with Bastion Network
 

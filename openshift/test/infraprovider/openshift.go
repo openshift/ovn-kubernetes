@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"strconv"
@@ -134,6 +135,21 @@ func (o *OpenshiftInfraProvider) configureTestEnvs() {
 	if featureGateEnabled(o.clusterFeatureGate, apifeatures.FeatureGateDNSNameResolver) {
 		_ = os.Setenv("OVN_ENABLE_DNSNAMERESOLVER", "true")
 	}
+	o.configureExternalGatewayEnvs()
+}
+
+// configureExternalGatewayEnvs exports OVN_TEST_EX_GW_NETWORK for upstream
+// External Gateway e2es on baremetal. EG specs are filtered out on cloud
+// platforms (no L2 adjacency from bastion to worker InternalIPs), so host
+// networking env vars are never set. On baremetal, point tests at the
+// dedicated macvlan (xgw); do not set IPV4/IPV6 — the engine discovers
+// addresses from isolated containers.
+func (o *OpenshiftInfraProvider) configureExternalGatewayEnvs() {
+	_, ok := o.clusterInfra.(*baremetalInfra)
+	if !ok {
+		return
+	}
+	_ = os.Setenv("OVN_TEST_EX_GW_NETWORK", bmExGwNetworkName)
 }
 
 // IsArpfloodDisabled reports whether the CNO config override that disables
@@ -151,6 +167,64 @@ func (o *OpenshiftInfraProvider) IsArpfloodDisabled() bool {
 // during test listing without a kubeconfig.
 func (o *OpenshiftInfraProvider) HasClusterInfra() bool {
 	return o.initialized
+}
+
+// HasExternalGatewaySupport reports whether external containers can share the
+// cluster machine network through an initialized bare-metal provider.
+func (o *OpenshiftInfraProvider) HasExternalGatewaySupport() bool {
+	bm, ok := o.clusterInfra.(*baremetalInfra)
+	if !ok {
+		return false
+	}
+
+	return bm.hasExternalGatewaySupport()
+}
+
+// ExternalGatewayIPAMExclusions reserves hypervisor addresses and the gateway
+// pool from the primary test IP allocator.
+func (o *OpenshiftInfraProvider) ExternalGatewayIPAMExclusions() ([]string, error) {
+	bm, ok := o.clusterInfra.(*baremetalInfra)
+	if !ok {
+		return nil, nil
+	}
+
+	v4, v6, err := bm.base.machineNetwork.IPv4IPv6Subnets()
+	if err != nil {
+		return nil, fmt.Errorf("read machine-network subnets for primary IP exclusions: %w", err)
+	}
+	links, err := hypervisorNetworkLinks(bm.base.runner)
+	if err != nil {
+		return nil, fmt.Errorf("discover hypervisor addresses for primary IP exclusions: %w", err)
+	}
+	ranges := sets.New[string]()
+	for _, link := range links {
+		for _, address := range link.AddrInfo {
+			bits := 128
+			if net.ParseIP(address.Local).To4() != nil {
+				bits = 32
+			}
+			ranges.Insert(fmt.Sprintf("%s/%d", address.Local, bits))
+		}
+	}
+	if !bm.hasExternalGatewaySupport() {
+		return sets.List(ranges), nil
+	}
+	for _, subnet := range []string{v4, v6} {
+		if subnet == "" {
+			continue
+		}
+		ipam, err := reservedExGwIPAM(subnet)
+		if err != nil {
+			return nil, fmt.Errorf("calculate gateway IP exclusions for subnet %s: %w", subnet, err)
+		}
+		bits := 128
+		if net.ParseIP(ipam.Gateway).To4() != nil {
+			bits = 32
+		}
+		ranges.Insert(fmt.Sprintf("%s/%d", ipam.Gateway, bits), ipam.IPRange)
+	}
+
+	return sets.List(ranges), nil
 }
 
 // HasSecondaryHostEIPSupport checks if the platform supports secondary-host-eip
@@ -511,7 +585,11 @@ func initializePlatformInfra(config *rest.Config) (platformInfra, configv1.Platf
 	platformType := infra.Spec.PlatformSpec.Type
 	switch platformType {
 	case configv1.BareMetalPlatformType:
-		bm, err := initializeBaremetalInfra(infra)
+		kubeClient, err := kubernetes.NewForConfig(config)
+		if err != nil {
+			return nil, platformType, err
+		}
+		bm, err := initializeBaremetalInfra(infra, kubeClient.CoreV1().Nodes())
 		if err != nil || bm == nil {
 			return nil, platformType, err
 		}
