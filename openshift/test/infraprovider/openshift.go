@@ -217,7 +217,8 @@ func (o *OpenshiftInfraProvider) CheckForEVPN() bool {
 	if o.operNetwork == nil {
 		return false
 	}
-	return featureGateEnabled(o.clusterFeatureGate, apifeatures.FeatureGateEVPN) &&
+	// feature-gate name is hardcoded because GA features eventually removed from github.com/openshift/api/features.
+	return featureGateEnabled(o.clusterFeatureGate, "EVPN") &&
 		hasFRRRouteProvider(o.operNetwork) &&
 		isLocalGatewayMode(o.operNetwork) &&
 		o.hasFRRExternalContainer
