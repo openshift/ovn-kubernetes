@@ -223,6 +223,11 @@ func (o *OpenshiftInfraProvider) CheckForEVPN() bool {
 		o.hasFRRExternalContainer
 }
 
+func (o *OpenshiftInfraProvider) MACSecuritySupported() bool {
+	// MACSecurity feature has been introduced in OpenShift 5.1
+	return o.clusterVersion.AtLeast(version.MajorMinor(5, 1))
+}
+
 // featureGateEnabled checks if the feature gate is enabled in the cluster
 func featureGateEnabled(clusterFeatureGate *configv1.FeatureGate, featureGateName configv1.FeatureGateName) bool {
 	if clusterFeatureGate == nil {
