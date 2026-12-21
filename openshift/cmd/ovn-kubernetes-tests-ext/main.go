@@ -124,6 +124,10 @@ func shouldIncludeTest(spec *extensiontests.ExtensionTestSpec) bool {
 	// run what we want through the definition of the appropriate test
 	// suites
 
+	if spec.Labels.Has(featureLabelMACSecurity) && !ocpInfra.MACSecuritySupported() {
+		return false
+	}
+
 	return true
 }
 
