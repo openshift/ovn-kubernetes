@@ -122,6 +122,11 @@ func shouldIncludeTest(spec *extensiontests.ExtensionTestSpec) bool {
 	// run what we want through the definition of the appropriate test
 	// suites
 
+	// MACSecurity tests: do not run as the feature introduced in newer versions
+	if spec.Labels.Has("Feature:MACSecurity") {
+		return false
+	}
+
 	return true
 }
 
