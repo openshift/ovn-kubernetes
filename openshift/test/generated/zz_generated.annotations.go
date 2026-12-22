@@ -760,6 +760,8 @@ var AppendedAnnotations = map[string]string{
 
 	"BGP: Pod to external server when CUDN network is advertised restores overlay pod SNAT on withdrawal and skips it again while another node is degraded": "[Disabled:Unimplemented]",
 
+	"BGP: RouteAdvertisements waits for selected network state generates the selected CUDN routes before reporting Accepted": "[Suite:ovn-kubernetes/conformance/parallel]",
+
 	"BGP: UDN service marks after advertisement updates refreshes unchanged services when network selection changes": "[Suite:ovn-kubernetes/conformance/parallel]",
 
 	"BGP: When an advertised CUDN network is dynamically allocated is accepted when the network is allocated on a subset of the nodes only": "[Suite:ovn-kubernetes/conformance/parallel]",
@@ -767,6 +769,8 @@ var AppendedAnnotations = map[string]string{
 	"BGP: When default podNetwork is advertised when a client ovnk pod is created can connect to an external server and another cluster node after toggling default network advertisement off and back on": "[Disabled:Unimplemented]",
 
 	"BGP: When default podNetwork is advertised when a client ovnk pod is created tests are run towards the external agnhost echo server": "[Disabled:Unimplemented]",
+
+	"BGP: advertised Layer2 CUDN creation race passes external traffic through each advertising node": "[Suite:ovn-kubernetes/conformance/parallel]",
 
 	"BGP: isolation between advertised networks Layer2 connectivity between networks UDN pod to a different node should work": "[Disabled:Unimplemented]",
 
@@ -1277,6 +1281,8 @@ var AppendedAnnotations = map[string]string{
 	"Kubevirt Virtual Machines with user defined networks with ipamless localnet topology should resolve the VM address from a peer after live migration with a northd recompute": "[Disabled:Unimplemented]",
 
 	"Kubevirt Virtual Machines with user defined networks with ipamless localnet topology should start multiple VMs with same hostname": "[Disabled:Unimplemented]",
+
+	"Kubevirt Virtual Machines: advertised Layer2 CUDN startup preserves external connectivity while VMs start [Serial]": "[Suite:ovn-kubernetes/conformance/serial]",
 
 	"Load Balancer Service Tests with MetalLB Should ensure connectivity works on an external service when mtu changes in intermediate node": "[Disabled:Unimplemented]",
 
