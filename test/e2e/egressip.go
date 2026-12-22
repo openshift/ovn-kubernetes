@@ -388,9 +388,32 @@ func targetExternalContainerAndTest(externalContainer infraapi.ExternalContainer
 		framework.Fail("target container IP is not set")
 	}
 	URL := net.JoinHostPort(targetIP, externalContainer.GetPortStr()) + aghHostNetexecSrcIPPath
+	traceBindings := expectSuccess && utilnet.IsIPv4String(targetIP) && externalContainer.Network != nil &&
+		externalContainer.Network.Name() == "ovnk-e2e-isolated" && externalContainer.Name == "egressTargetNode-allowed"
+	var firstError time.Time
+	var sampledAgain bool
 
 	return func() (bool, error) {
 		clientStdOut, err := e2ekubectl.RunKubectl(podNamespace, "exec", podName, "--", "curl", "--connect-timeout", "2", URL)
+		if traceBindings {
+			switch {
+			case err != nil && firstError.IsZero():
+				firstError = time.Now()
+				framework.Logf("EIP-MAC first error expectedSrc=%v err=%v", verifyIPs, err)
+				logEgressIPBindings(podNamespace, podName, targetIP, "first-error")
+			case err != nil && !sampledAgain && time.Since(firstError) >= 90*time.Second:
+				sampledAgain = true
+				ginkgo.AddReportEntry("EIP-ARP pending", egressARPTrace{podNamespace, podName, targetIP, firstError})
+				logEgressIPBindings(podNamespace, podName, targetIP, "still-failing")
+			case err == nil && !firstError.IsZero():
+				framework.Logf("EIP-MAC first reply after %s src=%q", time.Since(firstError), strings.TrimSpace(clientStdOut))
+				logEgressIPBindings(podNamespace, podName, targetIP, "first-reply")
+				if sampledAgain {
+					ginkgo.AddReportEntry("EIP-ARP recovered")
+				}
+				traceBindings = false
+			}
+		}
 		if err != nil {
 			if !expectSuccess {
 				// curl should timeout with a string containing this error, and this should be the case if we expect a failure
@@ -424,6 +447,79 @@ func targetExternalContainerAndTest(externalContainer infraapi.ExternalContainer
 		}
 		return true, nil
 	}
+}
+
+type egressARPTrace struct {
+	namespace, pod, ip string
+	firstError         time.Time
+}
+
+// The normal poll ends after 120s, before OVN may switch from unicast to
+// broadcast. Only after a failed assertion, keep the target in place and
+// sample the binding without generating any more traffic to the target.
+func observeEgressARPAfterFailure() {
+	report := ginkgo.CurrentSpecReport()
+	if !report.Failed() {
+		return
+	}
+	var trace egressARPTrace
+	for _, entry := range report.ReportEntries {
+		switch entry.Name {
+		case "EIP-ARP pending":
+			trace, _ = entry.GetRawValue().(egressARPTrace)
+		case "EIP-ARP recovered":
+			trace = egressARPTrace{}
+		}
+	}
+	if trace.ip == "" {
+		return
+	}
+	// Allow a full aging interval plus one controller sweep from first error.
+	end := trace.firstError.Add(360 * time.Second)
+	for {
+		logEgressIPBindings(trace.namespace, trace.pod, trace.ip, "after-failure")
+		if time.Now().After(end) {
+			return
+		}
+		time.Sleep(min(30*time.Second, time.Until(end)))
+	}
+}
+
+// The pod and the active egress gateway can be in different zones. Read each
+// zone's binding for the recycled target IP without probing it or forcing ARP.
+func logEgressIPBindings(namespace, podName, targetIP, phase string) {
+	prefix := fmt.Sprintf("EIP-MAC phase=%s pod=%s/%s target=%s", phase, namespace, podName, targetIP)
+	ovnNS := deploymentconfig.Get().OVNKubernetesNamespace()
+	// Bound the time taken from the connectivity poll even if a node is down.
+	deadline := time.Now().Add(5 * time.Second)
+	run := func(ns string, args ...string) (string, error) {
+		return e2ekubectl.NewKubectlCommand(ns, args...).WithTimeout(time.After(time.Until(deadline))).Exec()
+	}
+	pods, err := run(ovnNS, "get", "pods", "-l", "app=ovnkube-node", "--no-headers",
+		"-o", "custom-columns=NODE:.spec.nodeName,POD:.metadata.name")
+	if err != nil || strings.TrimSpace(pods) == "" {
+		framework.Logf("%s no OVN pods found err=%v", prefix, err)
+		return
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		node, err := run(namespace, "get", "pod", podName, "-o", "jsonpath={.spec.nodeName}")
+		framework.Logf("%s sourceNode=%s err=%v", prefix, node, err)
+	})
+	for line := range strings.Lines(pods) {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			framework.Logf("%s unexpected OVN pod row %q", prefix, line)
+			continue
+		}
+		wg.Go(func() {
+			out, err := run(ovnNS, "exec", fields[1], "-c", "sbdb", "--", "ovn-sbctl", "--timeout=3",
+				"--format=csv", "--no-headings", "--data=bare", "--columns=logical_port,ip,mac,timestamp,_uuid",
+				"find", "MAC_Binding", fmt.Sprintf("ip=%q", targetIP))
+			framework.Logf("%s node=%s bindings=%q err=%v", prefix, fields[0], strings.TrimSpace(out), err)
+		})
+	}
+	wg.Wait()
 }
 
 // targetExternalContainerOrBGPServerAndTest returns a poll ConditionFunc verifying that a pod with NO
@@ -1056,6 +1152,8 @@ var _ = ginkgo.Describe("e2e egress IP validation", feature.EgressIP, func() {
 			)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		})
+
+		ginkgo.JustAfterEach(observeEgressARPAfterFailure)
 
 		ginkgo.AfterEach(func() {
 			// ensure all nodes are ready and reachable before any other cleanup;
