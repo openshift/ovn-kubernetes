@@ -3153,10 +3153,15 @@ spec:
 				_, err := infraprovider.Get().ExecK8NodeCommand(egress1Node.name, []string{
 					"ip", "link", "del", vrfName,
 				})
+				if err != nil && strings.Contains(err.Error(), "Cannot find device") {
+					return nil
+				}
 				return err
 			})
 			_, err = infraprovider.Get().ExecK8NodeCommand(egress1Node.name, []string{"ip", "link", "set", "dev", egressInterface, "master", vrfName})
 			framework.ExpectNoError(err, "failed to enslave interface %s to VRF %s node %s", egressInterface, vrfName, egress1Node.name)
+			// DNM PROBE: remove before merge.
+			logVRFState(egress1Node.name, vrfName, egressInterface, "after enslave")
 
 			if isV6Node {
 				gomega.Expect(restoreLinkIPv6AddrFn()).Should(gomega.Succeed(), "restoring IPv6 address should succeed")
@@ -3208,6 +3213,8 @@ spec:
 				podNamespace.Name, pod1Name, true, []string{egressIP1}))
 			framework.ExpectNoError(err, "5. Check connectivity a pod to an external \"node\" hosted on a secondary host network "+
 				"and verify the expected IP, failed for EgressIP %s: %v", egressIPName, err)
+			// DNM PROBE: remove before merge.
+			logVRFState(egress1Node.name, vrfName, egressInterface, "after assertions")
 		})
 
 		ginkgo.It("[secondary-host-eip] should send address advertisements for EgressIP", func() {
@@ -5670,3 +5677,14 @@ spec:
 		),
 	)
 })
+
+// DNM PROBE: remove before merge. Records whether the VRF device and the
+// enslavement survive to the point the spec is observed at.
+func logVRFState(nodeName, vrfName, egressInterface, stage string) {
+	vrfOut, vrfErr := infraprovider.Get().ExecK8NodeCommand(nodeName, []string{"ip", "-d", "link", "show", vrfName})
+	framework.Logf("DNMPROBE %s: vrf %q present=%t out=%q err=%v", stage, vrfName, vrfErr == nil, strings.TrimSpace(vrfOut), vrfErr)
+	ifOut, ifErr := infraprovider.Get().ExecK8NodeCommand(nodeName, []string{"ip", "-d", "link", "show", egressInterface})
+	framework.Logf("DNMPROBE %s: iface %q out=%q err=%v", stage, egressInterface, strings.TrimSpace(ifOut), ifErr)
+	rtOut, rtErr := infraprovider.Get().ExecK8NodeCommand(nodeName, []string{"ip", "rule", "show"})
+	framework.Logf("DNMPROBE %s: ip rules out=%q err=%v", stage, strings.TrimSpace(rtOut), rtErr)
+}
