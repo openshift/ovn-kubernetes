@@ -1178,7 +1178,6 @@ func TestLayer2UDNClusterSubnetSNATReplacesPreviousAdvertisementState(t *gotesti
 		ovntest.MustParseIPNets("100.128.0.0/16", "ae70::/64"),
 	)
 	nbClient := bsnc.nbClient
-	config.Layer2UsesTransitRouter = true
 	asf := addressset.NewOvnAddressSetFactory(nbClient, config.IPv4Mode, config.IPv6Mode)
 	bsnc.addressSetFactory = asf
 	seedAdvertisedSNATAddressSets(t, asf)
@@ -1213,7 +1212,7 @@ func TestLayer2UDNClusterSubnetSNATReplacesPreviousAdvertisementState(t *gotesti
 
 	assertSNATs := func(advertised bool) {
 		t.Helper()
-		g.Expect(oc.addOrUpdateUDNClusterSubnetEgressSNAT(localPodSubnets, "worker1", advertised)).To(Succeed())
+		g.Expect(oc.addOrUpdateUDNClusterSubnetEgressSNAT(localPodSubnets, advertised)).To(Succeed())
 
 		routerNATs, err := libovsdbops.GetRouterNATs(nbClient, router)
 		g.Expect(err).NotTo(HaveOccurred())

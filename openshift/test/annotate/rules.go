@@ -14,14 +14,12 @@ var (
 	LabelToLabelMaps = map[string][]string{
 		"[Disabled:Unimplemented]": {
 			`[Feature:Service]`,
-			`[Feature:NetworkPolicy]`,
 			`[Feature:AdminNetworkPolicy]`,
 			`[Feature:BaselineNetworkPolicy]`,
 			`[Feature:EgressService]`,
 			`[Feature:EgressQos]`,
 			`[Feature:ExternalGateway]`,
 			`[Feature:DisablePacketMTUCheck]`,
-			`[Feature:VirtualMachineSupport]`,
 			`[Feature:Interconnect]`,
 			`[Feature:Multicast]`,
 			`[Feature:MultiHoming]`,
@@ -38,6 +36,8 @@ var (
 		"[Disabled:Alpha]": {},
 		// tests for features that are not implemented in openshift
 		"[Disabled:Unimplemented]": {
+			// Uplink is not supported on OpenShift.
+			"MAC binding mirroring for multiple UDNs on same uplink",
 			`Creating a static pod on a node Should successfully create then remove a static pod`,
 			`Pod to external server PMTUD`,
 			`Pod to pod TCP with low MTU`,
@@ -110,14 +110,33 @@ var (
 			// Multiple host-networked external containers with different IP addresses
 			// are needed for these tests. Currently, this is not supported.
 			"e2e egress firewall policy validation with external containers",
-			// network-segmentation mac-security tests over localnet topology
-			".*MAC security.*localnet.*",
+			// Pending to implement virt tests
+			"Kubevirt Virtual Machines with user defined networks and persistent ips",
+			"Kubevirt Virtual Machines IP family validation",
+			"Kubevirt Virtual Machines duplicate addresses validation",
+			"Kubevirt Virtual Machines with default pod network",
+			"Kubevirt Virtual Machines ipv4 subnet exhaustion",
+			"Kubevirt Virtual Machines with kubevirt VM using layer2 UDPN should configure IPv4 and IPv6 using DHCP and NDP",
+			"Kubevirt Virtual Machines with user defined networks with ipamless localnet",
 		},
 		// tests that rely on special configuration that we do not yet support
 		"[Disabled:SpecialConfig]": {},
 		// tests that are known broken and need to be fixed upstream or in openshift
 		// always add an issue here
-		"[Disabled:Broken]": {},
+		"[Disabled:Broken]": {
+			// The following noflood specs below are Ordered-dependent: they assert on the
+			// mirrored bindings primed by the earlier specs of their Ordered
+			// container, but openshift-tests runs each spec in its own process,
+			// so the bindings are missing and they fail on the first assertion.
+			// Will be fixed upstream to be self-contained.
+			"does not mirror onto a secondary CUDN",
+			"converges every gateway router onto the new MAC when the external container changes it",
+			"keeps the mirrored bindings stable while the traffic lasts",
+			"backfills a CUDN created after the bindings were learned, and reaps it on delete",
+			// Flaky test that needs to be fixed upstream.
+			// See https://github.com/ovn-kubernetes/ovn-kubernetes/pull/7300/
+			"reconverges after ovnkube-node restarts, without leaving orphan static bindings",
+		},
 		// tests that need to be temporarily disabled while the rebase is in progress.
 		"[Disabled:RebaseInProgress]": {},
 		// tests that may work, but we don't support them
@@ -130,6 +149,11 @@ var (
 		"[Serial]": {
 			"e2e egress IP validation",
 			"Status manager validation Should validate the egress firewall status when adding a new node zone",
+			"connectivity between client and server pods over localnet, when mac-security",
+		},
+
+		"[Suite:ovn-kubernetes/conformance/serial/virtualization]": {
+			".*Network Segmentation: MAC security.*over localnet.*",
 		},
 		// Tests that don't pass on disconnected, either due to requiring
 		// internet access for GitHub (e.g. many of the s2i builds), or

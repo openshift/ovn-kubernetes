@@ -52,6 +52,24 @@ A rocket emoji reaction on your comment should appear when the retest is trigger
 
 Before running this command, please reference existing or newly opened issues to justify the retest request.
 
+### Download E2E JUnit reports
+
+From the pull request's **Checks** tab, open the GitHub Actions workflow run.
+Under **Summary → Artifacts**, download the `junit-*` artifact for the job
+and run attempt you're investigating. Reports are collected from the E2E
+matrix, OVN upgrade, and IPv4-to-dual-stack conversion jobs.
+
+Inside the archive, reports are grouped by suite. For example,
+`network-segmentation/` and `cluster-network-connect/` contain reports from
+separate runs of the same Make target. Upgrade reports are grouped first by
+stage, such as `nodes-first/network-segmentation/` and
+`control-plane-last/network-segmentation/`.
+
+The upload step collects any JUnit XML written before a test failure. If no
+XML was written (for example, setup failed or the job only ran traffic flow
+tests), there is no artifact. If you expected a report, check the job's
+**Upload E2E JUnit reports** step for upload errors.
+
 ## Understanding the CI Test Suite
 
 The tests are broken into 2 categories, `shard` tests which execute tests from the Kubernetes E2E test suite and the
@@ -136,14 +154,10 @@ be verified without live pod networking:
 - **CEL rules** — `+kubebuilder:validation:XValidation` expressions behave as
   specified
 
-Do **not** add these to `test/e2e/` or `test/e2e/testscenario/`.  The E2E
-suite requires a full KinD cluster; CRD admission tests do not.  Adding them
-to the E2E suite makes them slower, harder to run locally, and harder to
-iterate on.  `test/crd-integration/testscenario/` is the new home for
-schema-only scenarios. The remaining un-migrated scenarios still in
-[`test/e2e/testscenario/`](https://github.com/ovn-kubernetes/ovn-kubernetes/tree/master/test/e2e/testscenario)
-should be migrated over time (tracked in
-[ovn-kubernetes#6932](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/6932)).
+Do **not** add these to `test/e2e/`.  The E2E suite requires a full KinD
+cluster; CRD admission tests do not.  Adding them to the E2E suite makes them
+slower, harder to run locally, and harder to iterate on.
+`test/crd-integration/testscenario/` is the home for schema-only scenarios.
 
 # Conformance Tests
 

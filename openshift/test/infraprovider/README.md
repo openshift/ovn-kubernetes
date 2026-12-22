@@ -47,6 +47,36 @@ machine network.
 - **IP forwarding**: Enabled on secondary interfaces of cluster nodes when a
   secondary network is discovered
 
+#### Isolated External Containers
+
+Some specs need external containers with their own IP and MAC on the machine
+network, and change the container's MAC or take its link down, which host
+networking can't provide safely. Primary-network containers whose name is
+listed in `isolatedContainerNames` are therefore not host-networked:
+`baremetal_isolated.go` creates them through the normal container engine
+(`podman run` with `--ip`/`--ip6`, cleanup with the test context) on a
+dedicated network. All other containers keep the host-networked behaviour.
+
+- **Addresses**: the e2e primary IP allocator (`test/e2e/allocators/
+  ipalloc.go`), which the other specs already use for machine-network
+  addresses: its reserved per-node range (`.200`-`.254` / `::c8`-`::ff` by
+  default), handed out per test process and checked against the node host
+  addresses (`k8s.ovn.org/host-cidrs`). The fixture only turns the allocated
+  IPs into `--ip`/`--ip6`. Like the allocator's other users, it relies on the
+  lane's dev-scripts profile to keep that range free.
+- **Network**: `ovnk-e2e-isolated`, a podman network that plugs containers
+  into the existing machine network bridge (`ostestbm` on dev-scripts, found at
+  provider initialisation). It is never `ostestbm_net`, which belongs to the BGP
+  setup. It's created once, when missing, with:
+  - `--opt mode=unmanaged`: podman only attaches the containers. In its
+    default (managed) mode it would set the hypervisor up around the bridge:
+    a gateway address on the bridge, firewall/NAT rules and forwarding sysctls.
+    The bridge belongs to libvirt and must stay as libvirt configured it;
+  - `--opt no_default_route=true`: the containers only talk to the machine
+    subnet, so they need no gateway (none is passed);
+  - `--disable-dns`: no podman DNS server next to libvirt's dnsmasq;
+  - the machine subnets, so the allocated addresses fit.
+
 ### Cloud Platforms (AWS, Azure, GCP)
 
 A bastion host in the same VPC runs external test containers via podman with
@@ -77,6 +107,52 @@ A bastion host in the same VPC runs external test containers via podman with
 - **No secondary network**: `secondary-host-eip` tests are not supported
 - **Shared IP**: All containers share the bastion's host IP, which limits tests
   that require distinct container IPs (e.g., Egress Firewall CIDR rules)
+
+### Localnet Underlay
+
+The localnet MAC-security tests use `SetupUnderlay` to map the test's logical
+network to the existing external OVS bridge, `br-ex`, on every node. No
+dedicated OVS bridge, physical NIC, or external container is created.
+
+The **kubernetes-nmstate operator and its CRDs must already be installed**,
+including `NMState`, `NodeNetworkConfigurationPolicy` (NNCP), and
+`NodeNetworkConfigurationEnactment` (NNCE). The test identity needs permission
+to create, read, and patch NMState and NNCP resources, delete NNCPs, read
+NNCEs, and list Nodes.
+
+The setup and cleanup lifecycle is:
+
+1. `nmstate.Deploy` creates or patches the `NMState` resource named `nmstate`
+   and waits for it to become Available. It does **not** install the operator
+   or its CRDs.
+2. `SetupUnderlay` creates or patches an NNCP named after the test framework's
+   unique name, adding the logical-network-to-`br-ex` bridge mapping.
+3. Setup waits for the NNCP to become Available and for every selected node's
+   NNCE to report Available for the written policy generation.
+4. When the test context is cleaned up, the mapping is first marked `absent`
+   in the NNCP and the helper waits for that update to be applied. Only after
+   removal succeeds does it delete the NNCP and wait for it to disappear.
+   Deleting an NNCP alone does not undo the applied network configuration.
+   The NMState resource and operator are left in place.
+
+If mapping removal fails, cleanup returns an error identifying the NNCP and
+does not delete it. Inspect the policy and its per-node NNCEs, resolve the
+node or NMState failure, and retry mapping removal before deleting the policy.
+If the update failed before being persisted, the policy might still request
+the mapping to be present; ensure it requests `absent` first. Retaining the
+policy preserves the desired state for recovery but does not guarantee
+automatic retries. Delete it only after every selected node's NNCE reports
+Available for the policy's removal generation.
+
+The helpers bound the complete operation, including API writes and polling:
+five minutes for NMState deployment and one minute for each NNCP update or
+deletion. Earlier caller deadlines are preserved, and each cleanup operation
+receives a fresh budget.
+
+Run these tests through `ovn-kubernetes/conformance/serial/virtualization`,
+whose `Parallelism: 1` setting prevents the fixed VLAN and IP configuration
+from overlapping between tests. A `[Serial]` label in a test name alone does
+not serialize execution by the extension runner.
 
 ### UDN Subnet Allocation
 

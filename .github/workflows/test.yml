@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  K8S_VERSION: v1.36.4
+  K8S_VERSION: v1.37.0
   KIND_CLUSTER_NAME: ovn
   KIND_INSTALL_INGRESS: true
   KIND_ALLOW_SYSTEM_WRITES: true
@@ -518,18 +518,6 @@ jobs:
       run: |
         docker load --input ${CI_IMAGE_PR_TAR} && rm -rf ${CI_IMAGE_PR_TAR}
 
-    # install-kind ran from the base branch, so the e2e binary matches the base
-    # Kubernetes version. Refresh it if the PR branch pins a different one.
-    - name: Refresh e2e binary to PR branch Kubernetes version
-      run: |
-        K8S_VERSION=$(sed -n 's/^K8S_VERSION="\(.*\)"/\1/p' test/scripts/install-kind.sh)
-        if [[ "$(/usr/local/bin/e2e.test --version)" != "${K8S_VERSION}" ]]; then
-          curl -LO https://dl.k8s.io/${K8S_VERSION}/kubernetes-test-linux-amd64.tar.gz
-          tar xvzf kubernetes-test-linux-amd64.tar.gz
-          sudo mv kubernetes/test/bin/e2e.test kubernetes/test/bin/ginkgo /usr/local/bin/
-          rm -rf kubernetes kubernetes-test-linux-amd64.tar.gz
-        fi
-
     # Stage 1 rolls every ovnkube-node but one to the PR image while the
     # cluster-manager stays on the base image, so e2e covers both skews the
     # supported order produces: new nodes with an old control plane, and new
@@ -542,7 +530,8 @@ jobs:
 
     - name: Run E2E shard-conformance after nodes-first
       run: |
-        JOB_NAME="${JOB_NAME}-nodes-first" make -C test shard-conformance
+        JOB_NAME="${JOB_NAME}-nodes-first" make -C test shard-conformance \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/shard-conformance"
 
     # Primary UDN east/west, isolation, overlapping CIDRs, services, node
     # annotations and the UDN/CUDN controllers: the state that crosses the
@@ -556,6 +545,7 @@ jobs:
     - name: Run E2E Network Segmentation after nodes-first
       run: |
         JOB_NAME="${JOB_NAME}-nodes-first-udn" make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/network-segmentation" \
           WHAT="Network Segmentation can perform east/west traffic between nodes|created using ClusterUserDefinedNetwork is isolated from the default network|isolates overlapping CIDRs with L2 primary UDN|Network Segmentation: services|Network Segmentation: Node Annotations|UserDefinedNetwork CRD Controller|ClusterUserDefinedNetwork CRD Controller"
 
     # Default-network features whose protocol spans cluster-manager and node:
@@ -565,6 +555,7 @@ jobs:
     - name: Run E2E control-plane skew suites after nodes-first
       run: |
         JOB_NAME="${JOB_NAME}-nodes-first-cp" make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/control-plane-skew" \
           WHAT="Should validate the egress IP functionality against remote hosts|Should re-assign egress IPs when node readiness / reachability goes down/up|Should validate the egress firewall policy functionality for allowed IP|Should validate the egress firewall policy functionality for allowed CIDR and port|should provide Internet connection continuously when|Validating ingress traffic|queries to the nodePort service shall work|Creates a host-network service|session-affinity|Maintains service connectivity during rolling update|e2e network policy hairpinning validation|Network Policy: ICMP bypass"
 
     - name: ovn upgrade stage 2 (control-plane-last)
@@ -574,11 +565,13 @@ jobs:
 
     - name: Run E2E shard-conformance after control-plane-last
       run: |
-        JOB_NAME="${JOB_NAME}-control-plane-last" make -C test shard-conformance
+        JOB_NAME="${JOB_NAME}-control-plane-last" make -C test shard-conformance \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/shard-conformance"
 
     - name: Run E2E Network Segmentation after control-plane-last
       run: |
         JOB_NAME="${JOB_NAME}-control-plane-last-udn" make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/network-segmentation" \
           WHAT="Network Segmentation can perform east/west traffic between nodes|created using ClusterUserDefinedNetwork is isolated from the default network|isolates overlapping CIDRs with L2 primary UDN|Network Segmentation: services|Network Segmentation: Node Annotations|UserDefinedNetwork CRD Controller|ClusterUserDefinedNetwork CRD Controller"
 
     # Default-network features whose protocol spans cluster-manager and node:
@@ -588,7 +581,17 @@ jobs:
     - name: Run E2E control-plane skew suites after control-plane-last
       run: |
         JOB_NAME="${JOB_NAME}-control-plane-last-cp" make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/control-plane-skew" \
           WHAT="Should validate the egress IP functionality against remote hosts|Should re-assign egress IPs when node readiness / reachability goes down/up|Should validate the egress firewall policy functionality for allowed IP|Should validate the egress firewall policy functionality for allowed CIDR and port|should provide Internet connection continuously when|Validating ingress traffic|queries to the nodePort service shall work|Creates a host-network service|session-affinity|Maintains service connectivity during rolling update|e2e network policy hairpinning validation|Network Policy: ICMP bypass"
+
+    - name: Upload E2E JUnit reports
+      if: always()
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: junit-${{ env.JOB_NAME }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+        path: test/_artifacts/junit/**/junit*.xml
+        if-no-files-found: ignore
 
     - name: Export kind logs
       if: always()
@@ -637,6 +640,7 @@ jobs:
         # forwarding : ["", "disable-forwarding"]
         # dns-name-resolver : ["", "enable-dns-name-resolver"]
         # network-segmentation : ["", "enable-network-segmentation"]
+        # observability : ["", "enable-observability"]
         # traffic-flow-tests : "<tests range. i.e. 1-24>"
         include:
           - {"target": "shard-conformance", "gateway-mode": "local",  "ipfamily": "dualstack", "disable-snat-multiple-gws": "snatGW",   "second-bridge": "1br", "cni-mode": "privileged"}
@@ -649,9 +653,9 @@ jobs:
           - {"target": "shard-conformance", "gateway-mode": "local",  "ipfamily": "dualstack", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "routeadvertisements": "managed", "no-overlay": "managed"}
           - {"target": "shard-conformance", "gateway-mode": "shared", "ipfamily": "ipv6",      "disable-snat-multiple-gws": "snatGW",   "second-bridge": "1br", "cni-mode": "privileged"}
           - {"target": "shard-conformance", "gateway-mode": "shared", "ipfamily": "ipv4",      "disable-snat-multiple-gws": "snatGW",   "second-bridge": "1br", "cni-mode": "privileged"}
-          - {"target": "control-plane", "gateway-mode": "shared", "ipfamily": "ipv4",      "disable-snat-multiple-gws": "snatGW",   "second-bridge": "1br", "cni-mode": "privileged", "dns-name-resolver": "enable-dns-name-resolver"}
+          - {"target": "control-plane", "gateway-mode": "shared", "ipfamily": "ipv4",      "disable-snat-multiple-gws": "snatGW",   "second-bridge": "1br", "cni-mode": "privileged", "dns-name-resolver": "enable-dns-name-resolver", "observability": "enable-observability"}
           - {"target": "control-plane", "gateway-mode": "local",  "ipfamily": "ipv4",      "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged", "dns-name-resolver": "enable-dns-name-resolver", "image_family": "ubuntu"}
-          - {"target": "control-plane", "gateway-mode": "local",  "ipfamily": "ipv6",      "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged"}
+          - {"target": "control-plane", "gateway-mode": "local",  "ipfamily": "ipv6",      "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged", "observability": "enable-observability"}
           - {"target": "control-plane", "gateway-mode": "shared", "ipfamily": "ipv4",      "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "2br", "cni-mode": "privileged"}
           - {"target": "control-plane", "gateway-mode": "shared", "ipfamily": "ipv6",      "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "2br", "cni-mode": "unprivileged"}
           - {"target": "multi-homing", "gateway-mode": "shared",  "ipfamily": "dualstack",      "disable-snat-multiple-gws": "SnatGW",   "second-bridge": "1br", "cni-mode": "privileged"}
@@ -669,7 +673,7 @@ jobs:
           # the Serial label. This lane reuses that lane's network settings.
           - {"target": "kv-live-migration-serial", "gateway-mode": "shared", "ipfamily": "dualstack", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "3", "network-segmentation": "enable-network-segmentation", "routeadvertisements": "true"}
           - {"target": "control-plane", "gateway-mode": "shared", "ipfamily": "ipv4", "disable-snat-multiple-gws": "SnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "forwarding": "disable-forwarding"}
-          - {"target": "network-segmentation", "gateway-mode": "shared", "ipfamily": "dualstack", "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged", "forwarding": "disable-forwarding"}
+          - {"target": "network-segmentation", "gateway-mode": "shared", "ipfamily": "dualstack", "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged", "forwarding": "disable-forwarding", "observability": "enable-observability"}
           - {"target": "network-segmentation", "gateway-mode": "local", "ipfamily": "dualstack", "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "unprivileged"}
           - {"target": "network-segmentation-dynamic", "gateway-mode": "shared", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "unprivileged"}
           - {"target": "network-segmentation", "gateway-mode": "shared", "ipfamily": "ipv6", "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged"}
@@ -718,6 +722,7 @@ jobs:
       KIND_NUM_WORKER: "${{ matrix.num-workers }}"
       OVN_DISABLE_FORWARDING: "${{ matrix.forwarding == 'disable-forwarding' }}"
       OVN_ENABLE_DNSNAMERESOLVER: "${{ matrix.dns-name-resolver == 'enable-dns-name-resolver' }}"
+      OVN_OBSERV_ENABLE: "${{ matrix.observability == 'enable-observability' }}"
       OVN_NETWORK_QOS_ENABLE: "${{ matrix.target == 'control-plane' || startsWith(matrix.target, 'kv-live-migration') }}"
       TRAFFIC_FLOW_TESTS: "${{ matrix.traffic-flow-tests }}"
       ENABLE_ROUTE_ADVERTISEMENTS: "${{ matrix.routeadvertisements != '' }}"
@@ -884,35 +889,50 @@ jobs:
       # get its output
       timeout-minutes: ${{ startsWith(matrix.target, 'bgp') && 190 || matrix.target == 'evpn' && 190 || matrix.target == 'control-plane' && 190 || matrix.target == 'external-gateway' && 190 || startsWith(matrix.target, 'network-segmentation') && 190 || 130 }}
       run: |
+        # Filtered runs can override the directory without using the WHAT regex.
+        run_junit_suite() {
+          local target=$1
+          local report_label=$target
+          shift
+          if [ "${1:-}" = --report-label ]; then
+            report_label=$2
+            shift 2
+          fi
+          make -C test "$target" E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/${report_label}" "$@"
+        }
+
         if [ "${{ matrix.target }}" == "multi-homing" ]; then
-          make -C test control-plane WHAT="Multi Homing"
+          run_junit_suite control-plane --report-label multi-homing WHAT="Multi Homing"
         elif [ "${{ matrix.target }}" == "no-uplink" ]; then
-          make -C test shard-network
+          run_junit_suite shard-network
         elif [ "${{ matrix.target }}" == "node-ip-mac-migration" ]; then
-          make -C test control-plane WHAT="Node IP and MAC address migration"
+          run_junit_suite control-plane --report-label node-ip-mac-migration WHAT="Node IP and MAC address migration"
         elif [ "${{ matrix.target }}" == "external-gateway" ]; then
-          make -C test control-plane WHAT="External Gateway"
+          run_junit_suite control-plane --report-label external-gateway WHAT="External Gateway"
         elif [ "${{ matrix.target }}" == "kv-live-migration" ]; then
           # the DHCP IPAM suite (dhcp_ipam.go) rides this lane: it is the one
           # provisioned with the dhcp CNI plugin (KIND_INSTALL_PLUGINS),
           # kubevirt and NetworkQoS
-          make -C test control-plane WHAT="Kubevirt Virtual Machines|Localnet DHCP IPAM"
+          run_junit_suite control-plane --report-label kubevirt-live-migration-and-localnet-dhcp-ipam \
+            WHAT="Kubevirt Virtual Machines|Localnet DHCP IPAM"
         elif [ "${{ matrix.target }}" == "kv-live-migration-serial" ]; then
-          # Non-parallel: run only the advertised-flow Serial spec that the
-          # parallel kv-live-migration lane skips. Keep the full Describe name
-          # as the focus so this lane does not repeat the non-Serial KubeVirt
-          # migration specs already covered above.
-          make -C test control-plane WHAT="Kubevirt Virtual Machines: advertised flows survive CUDN, RA, and VM recreation"
+          run_junit_suite control-plane --report-label kubevirt-advertised-flow-recreation \
+            WHAT="Kubevirt Virtual Machines: advertised Layer2 CUDN startup"
         elif [[ "${{ matrix.target }}" == network-segmentation* ]]; then
-          make -C test control-plane WHAT="Network Segmentation"
-          make -C test control-plane WHAT="ClusterNetworkConnect"
+          run_junit_suite control-plane --report-label network-segmentation WHAT="Network Segmentation"
+          run_junit_suite control-plane --report-label cluster-network-connect WHAT="ClusterNetworkConnect"
+          # the observability specs are not matched by the focus regexes above,
+          # so run them explicitly on the lane that enables sampling
+          if [ "${OVN_OBSERV_ENABLE}" == "true" ]; then
+            run_junit_suite control-plane --report-label observability WHAT="OVN Observability"
+          fi
         elif [ "${{ matrix.target }}" == "evpn" ]; then
-          make -C test control-plane WHAT="EVPN"
+          run_junit_suite control-plane --report-label evpn WHAT="EVPN"
         elif [ "${{ matrix.target }}" == "bgp" ] || [ "${{ matrix.target }}" == "bgp-no-overlay" ] || [ "${{ matrix.target }}" == "bgp-no-overlay-dynamic" ] || [ "${{ matrix.target }}" == "bgp-loose-isolation" ]; then
-          make -C test control-plane
+          run_junit_suite control-plane
         elif [ "${{ matrix.target }}" == "serial" ] || [ "${{ matrix.target }}" == "bgp-managed" ]; then
           # Run the Serial suite with the environment's compatibility filters.
-          make -C test control-plane WHAT=Serial
+          run_junit_suite control-plane --report-label serial WHAT=Serial
         elif [ "${{ matrix.target }}" == "tools" ]; then
           make -C go-controller build
           make -C test tools
@@ -921,8 +941,9 @@ jobs:
           # set of test, set via TRAFFIC_FLOW_TESTS. See below.
           :
         else
-          make -C test "${{ matrix.target }}"
+          run_junit_suite "${{ matrix.target }}"
           if [ "${{ matrix.ipfamily }}" != "ipv6" ]; then
+            # This standalone conformance target doesn't write JUnit XML.
             make -C test conformance
           fi
         fi
@@ -931,6 +952,15 @@ jobs:
         if [ -n "${TRAFFIC_FLOW_TESTS}" ]; then
           make -C test traffic-flow-tests WHAT="run"
         fi
+
+    - name: Upload E2E JUnit reports
+      if: always()
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: junit-${{ env.JOB_NAME }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+        path: test/_artifacts/junit/**/junit*.xml
+        if-no-files-found: ignore
 
     - name: Export kind logs
       if: always()
@@ -1032,11 +1062,26 @@ jobs:
 
     - name: Run Dual-Stack Tests
       run: |
-        make -C test shard-test WHAT="Networking Granular Checks\|DualStack"
+        # The job env describes the cluster before conversion; the converted
+        # cluster is dual-stack, so lift the dual-stack-only skips here.
+        PLATFORM_IPV6_SUPPORT=true make -C test shard-test \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/dual-stack-shard-test" \
+          WHAT="Networking Granular Checks|DualStack"
 
     - name: Run Dual-Stack Control-Plane Tests
       run: |
-        make -C test control-plane WHAT="DualStack"
+        make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/dual-stack-control-plane" \
+          WHAT="DualStack"
+
+    - name: Upload E2E JUnit reports
+      if: always()
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: junit-${{ env.JOB_NAME }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: test/_artifacts/junit/**/junit*.xml
+        if-no-files-found: ignore
 
     - name: Export kind logs
       if: always()

@@ -46,12 +46,16 @@ var ocpInfra *ocpinfraprovider.OpenshiftInfraProvider
 
 const (
 	// Feature labels used for test categorization and filtering
-	featureLabelEVPN                = "Feature:EVPN"
-	featureLabelNetworkSegmentation = "Feature:NetworkSegmentation"
-	featureLabelEgressIP            = "Feature:EgressIP"
-	featureLabelMACSecurity         = "Feature:MACSecurity"
+	featureLabelEVPN                  = "Feature:EVPN"
+	featureLabelNetworkSegmentation   = "Feature:NetworkSegmentation"
+	featureLabelVirtualMachineSupport = "Feature:VirtualMachineSupport"
+	featureLabelEgressIP              = "Feature:EgressIP"
+	featureLabelMACSecurity           = "Feature:MACSecurity"
 	// Test constants used for test categorization and filtering
 	EIPSecondaryNetworkTestPrefix = "secondary-host-eip"
+	// nofloodMACBindingDescribe is the Describe text of the upstream no-flood
+	// MAC binding mirroring specs that run against isolated external containers.
+	nofloodMACBindingDescribe = "MAC binding mirroring with ARP/NDP flood disabled"
 )
 
 // shouldIncludeTest determines if a test should be included based on cluster capabilities
@@ -84,7 +88,20 @@ func shouldIncludeTest(spec *extensiontests.ExtensionTestSpec) bool {
 	}
 	// EgressIP host-networked pods tests require opening ports (30000 to 32767) on cluster nodes,
 	// which is not yet configured on bastion-based platforms.
-	if strings.Contains(spec.Name, "Should validate the egress IP SNAT functionality against host-networked pods") && ocpInfra.IsCloudPlatform() {
+	// They are also excluded on clusters with UDN ARP/NDP flood disabled: the
+	// spec has failed there and, because failed specs keep their namespace
+	// (DeleteNamespaceOnFailure=false in the ext harness), the leftover
+	// primary UDN of its network joins the MAC binding mirror group and
+	// breaks the exact-set assertions of the no-flood specs that follow.
+	if strings.Contains(spec.Name, "Should validate the egress IP SNAT functionality against host-networked pods") &&
+		(ocpInfra.IsCloudPlatform() || ocpInfra.IsArpfloodDisabled()) {
+		return false
+	}
+	// The no-flood MAC binding mirroring specs need two external containers
+	// with their own IP and MAC on the cluster's L2 network. On cloud
+	// platforms the external containers share the bastion's IP, so the specs
+	// could pass without exercising two distinct hosts.
+	if strings.Contains(spec.Name, nofloodMACBindingDescribe) && ocpInfra.IsCloudPlatform() {
 		return false
 	}
 	// On GCP, nodes have a /32 primary interface address
@@ -121,12 +138,17 @@ func main() {
 	ovnTestsExtension.AddSuite(extension.Suite{
 		Name:        "ovn-kubernetes/conformance/serial",
 		Parallelism: 1,
-		Qualifiers:  []string{"name.contains('[Suite:ovn-kubernetes/conformance/serial')"},
+		Qualifiers:  []string{"name.contains('[Suite:ovn-kubernetes/conformance/serial') && !name.contains('[Suite:ovn-kubernetes/conformance/serial/virtualization')"},
 	})
 
 	ovnTestsExtension.AddSuite(extension.Suite{
 		Name:       "ovn-kubernetes/conformance/parallel",
-		Qualifiers: []string{"name.contains('[Suite:ovn-kubernetes/conformance/parallel')"},
+		Qualifiers: []string{"name.contains('[Suite:ovn-kubernetes/conformance/parallel') && !name.contains('[Suite:ovn-kubernetes/conformance/parallel/virtualization')"},
+	})
+
+	ovnTestsExtension.AddSuite(extension.Suite{
+		Name:       "ovn-kubernetes/conformance/serial/virtualization",
+		Qualifiers: []string{"name.contains('[Suite:ovn-kubernetes/conformance/serial/virtualization')"},
 	})
 
 	// Initialize cluster infra if kubeconfig is available. When no kubeconfig is present
@@ -139,7 +161,11 @@ func main() {
 	cfg, cfgErr := getKubeConfig()
 	// Set deployment config before infra provider initialization, because
 	// ocpinfraprovider.New → configureTestEnvs calls deploymentconfig.Get().
-	deploymentconfig.Set(ocpdeploymentconfig.New(cfg))
+	ocpDeploymentConfig, err := ocpdeploymentconfig.New(cfg)
+	if err != nil {
+		panic(err)
+	}
+	deploymentconfig.Set(ocpDeploymentConfig)
 	var infraErr error
 	if cfgErr == nil {
 		infra, err := ocpinfraprovider.New(cfg)
@@ -162,11 +188,11 @@ func main() {
 		panic(err)
 	}
 
-	// Add the agnhost image to the required images
-	deploymentconfig.Get().AddRequiredImage(deploymentconfigapi.Agnhost)
-	// Register OVN-Kubernetes e2e images to the openshift-tests extension
-	err = registerTestImages(ovnTestsExtension)
-	if err != nil {
+	// Select the external images used by the enabled OTE tests.
+	deploymentconfig.Get().AddRequiredImage(deploymentconfigapi.Agnhost,
+		deploymentconfigapi.FedoraKubevirtContainerDisk,
+		deploymentconfigapi.Netshoot)
+	if err := registerTestImages(ovnTestsExtension); err != nil {
 		panic(err)
 	}
 
@@ -201,9 +227,9 @@ func main() {
 			spec.Labels.Insert(label)
 		}
 
-		// Exclude Network Segmentation tests on SingleReplica topology (e.g., MicroShift, SNO)
+		// Exclude Network Segmentation and Kubevirt tests on SingleReplica topology (e.g., MicroShift, SNO)
 		// These tests require at least 2 nodes and will fail on single-node deployments
-		if spec.Labels.Has(featureLabelNetworkSegmentation) {
+		if spec.Labels.HasAny(featureLabelNetworkSegmentation, featureLabelVirtualMachineSupport) {
 			spec.Exclude(extensiontests.TopologyEquals("SingleReplica"))
 		}
 

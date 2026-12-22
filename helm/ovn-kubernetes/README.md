@@ -49,6 +49,15 @@ false
 			<td>Controls if forwarding is allowed on OVNK controlled interfaces</td>
 		</tr>
 		<tr>
+			<td>global.disableKubevirtLiveMigration</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Disable OVN-Kubernetes handling of KubeVirt live migration on all networks. KubeVirt can still migrate VMs, but their pods are handled as regular pods and do not keep their connectivity across a migration, and keep their addresses only when they come from an IPAMClaim (see `global.enablePersistentIPs`).</td>
+		</tr>
+		<tr>
 			<td>global.disablePacketMtuCheck</td>
 			<td>string</td>
 			<td><pre lang="json">
@@ -483,6 +492,15 @@ unlimited
 </pre>
 </td>
 			<td>OVN remote probe interval in ms  @default 100000</td>
+		</tr>
+		<tr>
+			<td>global.secureNADNames</td>
+			<td>bool</td>
+			<td><pre lang="json">
+true
+</pre>
+</td>
+			<td>Reject hand-written ovn-kubernetes NetworkAttachmentDefinitions whose network name is reserved for a ClusterUserDefinedNetwork or for a UserDefinedNetwork of another namespace. Requires the ovnkube identity webhook</td>
 		</tr>
 		<tr>
 			<td>global.sflowTargets</td>

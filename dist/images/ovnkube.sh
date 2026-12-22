@@ -238,6 +238,8 @@ ovn_multi_network_enable=${OVN_MULTI_NETWORK_ENABLE:-false}
 ovn_network_segmentation_enable=${OVN_NETWORK_SEGMENTATION_ENABLE:=false}
 #OVN_DISABLE_UDN_ARP_NDP_FLOOD - disable UDN ARP/NDP flood for ovn-kubernetes
 ovn_disable_udn_arp_ndp_flood=${OVN_DISABLE_UDN_ARP_NDP_FLOOD:=false}
+#OVN_DISABLE_KUBEVIRT_LIVE_MIGRATION - disable KubeVirt live migration on all networks
+ovn_disable_kubevirt_live_migration=${OVN_DISABLE_KUBEVIRT_LIVE_MIGRATION:=false}
 #OVN_NETWORK_CONNECT_ENABLE - enable network connect for ovn-kubernetes
 ovn_network_connect_enable=${OVN_NETWORK_CONNECT_ENABLE:=false}
 #OVN_UPLINK_ENABLE - enable uplink for ovn-kubernetes
@@ -300,7 +302,7 @@ ovn_conntrack_zone=${OVN_KUBERNETES_CONNTRACK_ZONE:-64000}
 
 ovn_ex_gw_network_interface=${OVN_EX_GW_NETWORK_INTERFACE:-}
 # OVN_NORTHD_BACKOFF_INTERVAL - northd backoff interval in ms
-# defualt is 300; no backoff delay if set to 0
+# default is 300; no backoff delay if set to 0
 ovn_northd_backoff_interval=${OVN_NORTHD_BACKOFF_INTERVAL:-"300"}
 # OVN_ENABLE_SVC_TEMPLATE_SUPPORT - enable svc template support
 ovn_enable_svc_template_support=${OVN_ENABLE_SVC_TEMPLATE_SUPPORT:-true}
@@ -321,7 +323,7 @@ ovn_disable_requestedchassis=${OVN_DISABLE_REQUESTEDCHASSIS:-false}
 
 # external_ids:host-k8s-nodename is set on an Open_vSwitch enabled system if the ovnkube stack
 # should function on behalf of a different host than external_ids:hostname. This includes
-# all the components that belond in an ovnkube stack (i.e. NB DB, SB DB, ovnkube etc)
+# all the components that belong in an ovnkube stack (i.e. NB DB, SB DB, ovnkube etc)
 # overwrite the K8S_NODE env var with the one found within the OVS metadata in this case
 ovn_k8s_node=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:host-k8s-nodename | tr -d '\"')
 if [[ ! -z $ovn_k8s_node ]]; then
@@ -412,7 +414,7 @@ wait_for_event() {
 # wait_ovnkube_controller_with_node_done - Wait for ovnkube-controller-with-node process to complete
 # Checks if the ovnkube-controller-with-node process is running by looking for its PID file.
 # If the PID file exists, waits for that process to finish before continuing.
-# If the PID file doesnt exist, it means the process has already exited.
+# If the PID file doesn't exist, it means the process has already exited.
 wait_ovnkube_controller_with_node_done() {
   local pid_file=${OVN_RUNDIR}/ovnkube-controller-with-node.pid
    if [[ -f ${pid_file} ]]; then
@@ -979,11 +981,24 @@ ovnkube-identity() {
       ovnkube_enable_hybrid_overlay_flag="--enable-hybrid-overlay"
     fi
 
+    disable_kubevirt_live_migration_flag=
+    if [[ ${ovn_disable_kubevirt_live_migration} == "true" ]]; then
+      disable_kubevirt_live_migration_flag="--disable-kubevirt-live-migration"
+    fi
+
+    # ovnkube also enables multi-network when network segmentation is enabled
+    ovnkube_enable_multi_network_flag=
+    if [[ ${ovn_multi_network_enable} == "true" || ${ovn_network_segmentation_enable} == "true" ]]; then
+      ovnkube_enable_multi_network_flag="--enable-multi-network"
+    fi
+
     # extra-allowed-user:
     #   ovnkube-cluster-manager service account - required for multi-homing
     exec /usr/bin/ovnkube-identity  --k8s-apiserver="${K8S_APISERVER}" \
     --webhook-cert-dir="/etc/webhook-cert" \
     ${ovnkube_enable_hybrid_overlay_flag} \
+    ${disable_kubevirt_live_migration_flag} \
+    ${ovnkube_enable_multi_network_flag} \
     --extra-allowed-user="system:serviceaccount:${ovn_kubernetes_namespace}:ovnkube-cluster-manager" \
     --loglevel="${ovnkube_loglevel}"
 
@@ -1121,6 +1136,12 @@ ovnkube-controller() {
 	  network_segmentation_enabled_flag="--enable-multi-network --enable-network-segmentation"
   fi
   echo "network_segmentation_enabled_flag=${network_segmentation_enabled_flag}"
+
+  disable_kubevirt_live_migration_flag=
+  if [[ ${ovn_disable_kubevirt_live_migration} == "true" ]]; then
+	  disable_kubevirt_live_migration_flag="--disable-kubevirt-live-migration"
+  fi
+  echo "disable_kubevirt_live_migration_flag=${disable_kubevirt_live_migration_flag}"
 
   network_connect_enabled_flag=
   if [[ ${ovn_network_connect_enable} == "true" ]]; then
@@ -1276,6 +1297,7 @@ ovnkube-controller() {
     ${multicast_enabled_flag} \
     ${multi_network_enabled_flag} \
     ${network_segmentation_enabled_flag} \
+    ${disable_kubevirt_live_migration_flag} \
     ${network_connect_enabled_flag} \
     ${uplink_enabled_flag} \
     ${pre_conf_udn_addr_enable_flag} \
@@ -1325,7 +1347,7 @@ ovnkube-controller() {
 ovnkube-controller-with-node() {
   # send sig term to background job (ovnkube-node process), remove CNI conf and resume background job until it ends.
   # currently we the process to background, therefore wait until that process removes its pid file on exit.
-  # if the pid file doesnt exist, we exit immediately.
+  # if the pid file doesn't exist, we exit immediately.
   trap 'kill $(jobs -p) ; rm -f /etc/cni/net.d/10-ovn-kubernetes.conf ; wait_ovnkube_controller_with_node_done; exit 0' TERM
   check_ovn_daemonset_version "1.4.0"
   rm -f ${OVN_RUNDIR}/ovnkube-controller-with-node.pid
@@ -1348,7 +1370,7 @@ ovnkube-controller-with-node() {
   fi
 
   # start temp work around
-  # remove when https://issues.redhat.com/browse/FDP-1537 is avilable
+  # remove when https://issues.redhat.com/browse/FDP-1537 is available
   if [[ ${ovnkube_node_mode} == "full" && ${ovn_egressip_enable} == "true" ]]; then
     echo "=============== ovnkube-controller-with-node - (add GARP drop flows if external bridge exists)"
     # bridge may not yet exist
@@ -1466,6 +1488,12 @@ ovnkube-controller-with-node() {
 	  network_segmentation_enabled_flag="--enable-multi-network --enable-network-segmentation"
   fi
   echo "network_segmentation_enabled_flag=${network_segmentation_enabled_flag}"
+
+  disable_kubevirt_live_migration_flag=
+  if [[ ${ovn_disable_kubevirt_live_migration} == "true" ]]; then
+	  disable_kubevirt_live_migration_flag="--disable-kubevirt-live-migration"
+  fi
+  echo "disable_kubevirt_live_migration_flag=${disable_kubevirt_live_migration_flag}"
 
   disable_udn_arp_ndp_flood_flag=
   if [[ ${ovn_disable_udn_arp_ndp_flood} == "true" ]]; then
@@ -1798,6 +1826,7 @@ ovnkube-controller-with-node() {
     ${multicast_enabled_flag} \
     ${multi_network_enabled_flag} \
     ${network_segmentation_enabled_flag} \
+    ${disable_kubevirt_live_migration_flag} \
     ${disable_udn_arp_ndp_flood_flag} \
     ${network_connect_enabled_flag} \
     ${uplink_enabled_flag} \
@@ -1977,6 +2006,12 @@ ovn-cluster-manager() {
   fi
   echo "network_segmentation_enabled_flag=${network_segmentation_enabled_flag}"
 
+  disable_kubevirt_live_migration_flag=
+  if [[ ${ovn_disable_kubevirt_live_migration} == "true" ]]; then
+	  disable_kubevirt_live_migration_flag="--disable-kubevirt-live-migration"
+  fi
+  echo "disable_kubevirt_live_migration_flag=${disable_kubevirt_live_migration_flag}"
+
   network_connect_enabled_flag=
   if [[ ${ovn_network_connect_enable} == "true" ]]; then
 	  network_connect_enabled_flag="--enable-network-connect"
@@ -2112,6 +2147,7 @@ ovn-cluster-manager() {
     ${multicast_enabled_flag} \
     ${multi_network_enabled_flag} \
     ${network_segmentation_enabled_flag} \
+    ${disable_kubevirt_live_migration_flag} \
     ${network_connect_enabled_flag} \
     ${uplink_enabled_flag} \
     ${pre_conf_udn_addr_enable_flag} \
@@ -2275,6 +2311,12 @@ ovn-node() {
   if [[ ${ovn_network_segmentation_enable} == "true" ]]; then
 	  network_segmentation_enabled_flag="--enable-multi-network --enable-network-segmentation"
   fi
+
+  disable_kubevirt_live_migration_flag=
+  if [[ ${ovn_disable_kubevirt_live_migration} == "true" ]]; then
+	  disable_kubevirt_live_migration_flag="--disable-kubevirt-live-migration"
+  fi
+  echo "disable_kubevirt_live_migration_flag=${disable_kubevirt_live_migration_flag}"
 
   network_connect_enabled_flag=
   if [[ ${ovn_network_connect_enable} == "true" ]]; then
@@ -2515,6 +2557,7 @@ ovn-node() {
         ${multicast_enabled_flag} \
         ${multi_network_enabled_flag} \
         ${network_segmentation_enabled_flag} \
+        ${disable_kubevirt_live_migration_flag} \
         ${network_connect_enabled_flag} \
         ${uplink_enabled_flag} \
         ${pre_conf_udn_addr_enable_flag} \

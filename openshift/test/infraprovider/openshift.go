@@ -24,9 +24,10 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	ovnkconfig "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
+	"github.com/ovn-kubernetes/ovn-kubernetes/openshift/test/cnooverrides"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/allocators"
 	deploymentconfigapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig/api"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
-	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/engine/portalloc"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/engine/testcontext"
 
 	"github.com/onsi/ginkgo/v2"
@@ -48,7 +49,7 @@ type OpenshiftInfraProvider struct {
 	clusterFeatureGate      *configv1.FeatureGate
 	operNetwork             *operv1.Network
 	hasFRRExternalContainer bool
-	hostPort                *portalloc.PortAllocator
+	arpFloodDisabled        bool
 	clusterInfra            platformInfra
 	initialized             bool // true when New() was called with cluster access
 	platformType            configv1.PlatformType
@@ -62,7 +63,6 @@ func New(config *rest.Config) (*OpenshiftInfraProvider, error) {
 		return nil, err
 	}
 	o := &OpenshiftInfraProvider{
-		hostPort:     portalloc.New(30000, 32767),
 		clusterInfra: clusterInfra,
 		initialized:  true,
 		platformType: platformType,
@@ -81,6 +81,16 @@ func (o *OpenshiftInfraProvider) initClusterObjects(config *rest.Config) error {
 	operatorClient, err := operatorv1client.NewForConfig(config)
 	if err != nil {
 		return fmt.Errorf("failed to retrieve operator client: %w", err)
+	}
+	kubeClient, err := kubernetes.NewForConfig(config)
+	if err != nil {
+		return fmt.Errorf("failed to retrieve kubernetes client: %w", err)
+	}
+	// Read once here: IsArpfloodDisabled is called during test selection at
+	// process startup, and the answer does not change during a run.
+	o.arpFloodDisabled, err = cnooverrides.IsUDNARPNDPFloodDisabled(kubeClient)
+	if err != nil {
+		return fmt.Errorf("failed to determine the UDN ARP/NDP flood override: %w", err)
 	}
 	o.operNetwork, err = operatorClient.OperatorV1().Networks().Get(context.Background(), "cluster", metav1.GetOptions{})
 	if err != nil {
@@ -124,6 +134,16 @@ func (o *OpenshiftInfraProvider) configureTestEnvs() {
 	if featureGateEnabled(o.clusterFeatureGate, apifeatures.FeatureGateDNSNameResolver) {
 		_ = os.Setenv("OVN_ENABLE_DNSNAMERESOLVER", "true")
 	}
+}
+
+// IsArpfloodDisabled reports whether the CNO config override that disables
+// UDN ARP/NDP flooding is set on this cluster, read once through the
+// cnooverrides package shared with deploymentconfig (the same override
+// ConfigMap the ovn-conf-disable-udn-arp-ndp-flood-verify CI step gates on).
+// Reports false for the zero-value provider used during test listing
+// without a kubeconfig.
+func (o *OpenshiftInfraProvider) IsArpfloodDisabled() bool {
+	return o.arpFloodDisabled
 }
 
 // HasClusterInfra returns true when the provider was fully initialized with
@@ -283,8 +303,12 @@ func (o *OpenshiftInfraProvider) GetNetwork(name string) (api.Network, error) {
 
 }
 
-func (o *OpenshiftInfraProvider) GetK8HostPort() uint16 {
-	return o.hostPort.Allocate()
+func (o *OpenshiftInfraProvider) GetK8HostPort(f *framework.Framework, cleanup api.ContextCleanUp) uint16 {
+	// Stay within the NodePort range (30000-32767) because it is the range expected
+	// to be reachable on cluster nodes (see openshift/test/README.md).
+	port, err := allocators.AllocateHostPort(f, cleanup, 30000, 32767)
+	framework.ExpectNoError(err)
+	return port
 }
 
 // GetK8NodeNetworkInterface returns the network interface on the given node whose
@@ -470,10 +494,6 @@ func (o *contextOpenshift) DeleteNetwork(network api.Network) error {
 		panic("not implemented")
 	}
 	return o.externalContainerContextProvider.DeleteNetwork(network)
-}
-
-func (o *contextOpenshift) SetupUnderlay(f *framework.Framework, underlay api.Underlay) error {
-	panic("not implemented")
 }
 
 // initializePlatformInfra fetches the cluster infrastructure object, checks the

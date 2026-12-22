@@ -164,7 +164,7 @@ usage: kind-helm.sh [--delete]
 -obs | --observability                        Enable observability. DEFAULT: Disabled
 -upm | --unprivileged-mode                    Run ovnkube-node without privileged: true.
                                               Installs the OVS client tools (ovs-vsctl, ovs-ofctl) on the
-                                              kind nodes, which the CNI plugin needs in this mode.
+                                              kind nodes for diagnostics; CNI operations use libovsdb.
                                               DEFAULT: Disabled
 -el  | --ovn-empty-lb-events                  Enable empty-lb-events generation for LB without backends. DEFAULT: Disabled
 -ii  | --install-ingress                      Flag to install Ingress Components.
@@ -261,9 +261,11 @@ sudo PATH=$PATH:/usr/local/go/bin ./kind.sh -ep podman
 `NET_ADMIN` added to its capabilities. In this mode ovnkube-node only hands
 the CNI plugin, `ovn-k8s-cni-overlay` in `/opt/cni/bin`, the pod's addresses,
 and the plugin running on the node creates the veth, plugs it into `br-int`
-and waits for the OVN binding itself. For that the plugin runs `ovs-vsctl`
-and `ovs-ofctl` from the node's `PATH`, talking to the `ovs-node` pod through
-the sockets it exposes in `/var/run/openvswitch`.
+and waits for the OVN binding itself. The plugin uses a short-lived libovsdb
+client to configure OVS and observe interface readiness through the OVSDB
+socket exposed by the `ovs-node` pod in `/var/run/openvswitch`. It no longer
+requires `ovs-vsctl` or `ovs-ofctl` on the node's `PATH` for these CNI
+operations.
 
 The container's own `/proc/sys` is read-only without `privileged: true`, so
 the chart mounts the host's `/proc/sys/net` at `/host/proc/sys/net` and
@@ -281,8 +283,8 @@ for the workarounds.
 
 The kind node image does not ship these tools, so the script installs the
 `openvswitch-switch` package on every node before deploying OVN-Kubernetes.
-Only `-upm` strictly needs it, but the tools are installed for every
-deployment because they make debugging OVS from the node easier. The
+They are installed for debugging OVS from the node; CNI operations in
+both privileged and unprivileged modes use libovsdb instead. The
 package's systemd units are masked first, so the node never starts OVS
 daemons of its own; only the client binaries are used. Nodes that already
 have both binaries are left untouched.
@@ -383,7 +385,7 @@ the cluster:
 ```
 :
 Creating cluster "ovn" ...
- ✓ Ensuring node image (kindest/node:v1.18.2) 🖼
+ ✓ Ensuring node image (kindest/node:v1.37.0) 🖼
  ✓ Preparing nodes 📦 📦 📦
  ✓ Writing configuration 📜
  ✓ Starting control-plane 🕹️
@@ -465,15 +467,15 @@ sudo ln -s /usr/bin/kubectl-v1.17.3 /usr/bin/kubectl
 Download and install latest version of `kubectl`:
 
 ```
-$ K8S_VERSION=v1.36.4
+$ K8S_VERSION=v1.37.0
 $ curl -LO https://storage.googleapis.com/kubernetes-release/release/$K8S_VERSION/bin/linux/amd64/kubectl
 $ chmod +x kubectl
 $ sudo mv kubectl /usr/bin/kubectl-$K8S_VERSION
 $ sudo rm /usr/bin/kubectl
 $ sudo ln -s /usr/bin/kubectl-$K8S_VERSION /usr/bin/kubectl
 $ kubectl version --client
-Client Version: v1.32.3
-Kustomize Version: v5.0.4-0.20230601165947-6ce0bf390ce3
+Client Version: v1.37.2
+Kustomize Version: v5.8.1
 ```
 
 ### Docker Changes For Dual-stack
@@ -521,7 +523,7 @@ $ cd ../dist/images/
 $ make fedora-image
 
 $ cd ../../contrib/
-$ PLATFORM_IPV4_SUPPORT=true PLATFORM_IPV6_SUPPORT=true K8S_VERSION=v1.36.4 ./kind.sh
+$ PLATFORM_IPV4_SUPPORT=true PLATFORM_IPV6_SUPPORT=true K8S_VERSION=v1.37.0 ./kind.sh
 ```
 
 Once `kind.sh` completes, setup kube config file:
@@ -547,7 +549,7 @@ one (or both of) the following variables:
 
 ```
 $ cd ../../contrib/
-$ KIND_IMAGE=example.com/kindest/node K8S_VERSION=v1.36.4 ./kind.sh
+$ KIND_IMAGE=example.com/kindest/node K8S_VERSION=v1.37.0 ./kind.sh
 ```
 
 ### Using KinD local registry to deploy non ovn-k containers

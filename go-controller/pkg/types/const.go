@@ -138,7 +138,6 @@ const (
 	MGMTPortPolicyPriority                = "1005"
 	NodeSubnetPolicyPriority              = "1004"
 	InterNodePolicyPriority               = "1003"
-	UDNHostCIDRPolicyPriority             = "99"
 	HybridOverlaySubnetPriority           = 1002
 	HybridOverlayReroutePriority          = 501
 	DefaultNoRereoutePriority             = 102
@@ -238,6 +237,14 @@ const (
 	// generated from input validated by the RouteAdvertisements controller
 	OvnRouteAdvertisementsValidatedKey = OvnK8sPrefix + "/route-advertisements-validated"
 
+	// OvnRouteAdvertisementsIntentKey annotates a NAD with what each applied
+	// RouteAdvertisements that advertises its pod network asks for: the target
+	// VRF and whether EgressIPs are advertised too. Nodes read this instead
+	// of the RouteAdvertisements itself.
+	OvnRouteAdvertisementsIntentKey = OvnK8sPrefix + "/route-advertisements-intent"
+	// OvnRouteAdvertisementsNodeKey labels generated configurations for node-scoped watches.
+	OvnRouteAdvertisementsNodeKey = OvnK8sPrefix + "/route-advertisements-node"
+
 	// name of the configmap used to synchronize status (e.g. watch for topology changes)
 	OvnK8sStatusCMName         = "control-plane-status"
 	OvnK8sStatusKeyTopoVersion = "topology-version"
@@ -292,6 +299,8 @@ const (
 	UDNEnabledServiceExternalID = OvnK8sPrefix + "/" + "udn-enabled-default-service"
 	// key for management port name, indicating the netdev link name associated with the given management port representor OVS interface
 	OvnManagementPortNameExternalID = OvnK8sPrefix + "/management-port-name"
+	// OvnOriginalManagementPortRepNameExternalID preserves the representor name before renaming it.
+	OvnOriginalManagementPortRepNameExternalID = "ovn-orig-mgmt-port-rep-name"
 	// EVPNVTEPExternalID is the external-id key used to tag OVS ports with their EVPN VTEP name
 	EVPNVTEPExternalID = "evpn-vtep"
 	// RequiredUDNNamespaceLabel is the required namespace label for enabling primary UDNs
