@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	configv1 "github.com/openshift/api/config/v1"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/allocators"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/engine/container"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/engine/container/network"
@@ -31,13 +32,15 @@ const (
 	externalFRRContainerName   = "frr"
 
 	bmSecondaryNetworkName = "secondarynetwork"
-	// Secondary subnets must match the values in test/e2e/egressip.go
-	// (secondaryIPV4Subnet / secondaryIPV6Subnet) because EgressIP tests
-	// hardcode addresses from these ranges. The CI step that provisions
-	// the baremetal secondary network must use the same subnets.
-	bmSecondaryIPv4Subnet = "10.10.10.0/24"
-	bmSecondaryIPv6Subnet = "2001:db8:abcd:1234::/64"
 )
+
+// The secondary network is pre-provisioned by CI rather than created here, so
+// the provider has to recognise it: these subnets are what it looks for when
+// picking the secondary interface out of the hypervisor's and each node's
+// addresses. They come from the test subnet registry so this file and the
+// tests cannot drift apart, and the CI step that provisions the network has
+// to keep using the same values.
+var bmSecondaryIPv4Subnet, bmSecondaryIPv6Subnet = allocators.SecondaryHostNetworkSubnets()
 
 type baremetalInfra struct {
 	base                 *baseInfra
