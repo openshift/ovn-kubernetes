@@ -57,11 +57,13 @@ var _ = ginkgo.Describe("EgressService", feature.EgressService, func() {
 		command = []string{"/agnhost", "netexec", fmt.Sprintf("--http-port=%s", podHTTPPort)}
 		pods    = []string{"pod1", "pod2", "pod3"}
 		// Routing table IDs on cluster nodes are a shared, physical resource.
-		// Each OTE test spec runs as its own process. A fixed table ID would
-		// collide with every other EgressService test running against the
-		// same nodes at the same time. Pick one randomly instead, inside the
-		// range not reserved by the kernel (0, 253-255).
-		blackholeRoutingTable = fmt.Sprintf("%d", rand.IntnRange(10, 250))
+		// Each OTE test spec runs as its own process. A random table ID could
+		// collide with a leftover table from another spec that already ran
+		// (or is running concurrently) on the same nodes. Derive it from the
+		// Ginkgo parallel process index instead, inside the range not reserved
+		// by the kernel (0, 253-255), so concurrently running processes never
+		// pick the same table.
+		blackholeRoutingTable = fmt.Sprintf("%d", 10+(ginkgo.GinkgoParallelProcess()-1)%241)
 		podsLabels            = map[string]string{"egress": "please"}
 		nodes                 []v1.Node
 		externalContainer     infraapi.ExternalContainer
@@ -1977,22 +1979,21 @@ func setBlackholeRoutesOnRoutingTable(providerCtx infraapi.Context, nodeName, ip
 	doesNotExistMsg := "RTNETLINK answers: No such process"
 	isAlreadyDeletedFn := func(s string) bool { return strings.Contains(s, doesNotExistMsg) }
 
+	// The table is exclusive to this process (see blackholeRoutingTable), so
+	// flushing it on cleanup removes both the regular and blackhole routes
+	// added below in one step, regardless of which one the test replaced or
+	// deleted along the way. This runs via providerCtx's DeferCleanup, so it
+	// executes even if the spec fails, leaving no stale routes behind for a
+	// later spec that's assigned the same table.
 	providerCtx.AddCleanUpFn(func() error {
-		out, err = infraprovider.Get().ExecK8NodeCommand(nodeName, []string{"ip", "route", "del", "blackhole", ip, "table", table})
+		out, err := infraprovider.Get().ExecK8NodeCommand(nodeName, []string{"ip", "route", "flush", "table", table})
 		if err != nil && !isAlreadyDeletedFn(err.Error()) {
-			return fmt.Errorf("failed to remove black hole route in table 100: stdout %q, err: %q", out, err)
+			return fmt.Errorf("failed to flush routing table %s on node %s: stdout %q, err: %w", table, nodeName, out, err)
 		}
 		return nil
 	})
 
 	out, err = infraprovider.Get().ExecK8NodeCommand(nodeName, []string{"ip", "route", "replace", "blackhole", ip, "table", table, "prio", "50"})
-	providerCtx.AddCleanUpFn(func() error {
-		out, err = infraprovider.Get().ExecK8NodeCommand(nodeName, []string{"ip", "route", "del", "blackhole", ip, "table", table})
-		if err != nil && !isAlreadyDeletedFn(err.Error()) {
-			return fmt.Errorf("failed to remove black hole route in table 50: stdout %q, err: %q", out, err)
-		}
-		return nil
-	})
 	framework.ExpectNoError(err, fmt.Sprintf("failed to set blackhole route to %s on node %s table %s, out: %s", ip, nodeName, table, out))
 }
 
