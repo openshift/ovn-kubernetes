@@ -142,6 +142,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 			gomega.Expect(ok).To(gomega.BeTrue())
 			l3Controller.lastNADKeys = sets.New[string](ns + "/" + nadName)
 			gomega.Expect(fakeOvn.registerUDNNodeHandler(netInfoBefore.netName)).To(gomega.Succeed())
+			defer l3Controller.DeregisterNodeHandler()
 
 			netInfoAfter := dummyPrimaryLayer3UserDefinedNetwork("192.168.0.0/16,192.169.0.0/16", "192.168.1.0/24")
 			nadAfter, err := newNetworkAttachmentDefinition(ns, nadName, *netInfoAfter.netconf())
