@@ -3213,8 +3213,14 @@ spec:
 				podNamespace.Name, pod1Name, true, []string{egressIP1}))
 			framework.ExpectNoError(err, "5. Check connectivity a pod to an external \"node\" hosted on a secondary host network "+
 				"and verify the expected IP, failed for EgressIP %s: %v", egressIPName, err)
-			// DNM PROBE: remove before merge.
+			// DNM PROBE: remove before merge. Assert rather than log, because Ginkgo
+			// only dumps GinkgoWriter output for specs that fail.
 			logVRFState(egress1Node.name, vrfName, egressInterface, "after assertions")
+			vrfOut, vrfErr := infraprovider.Get().ExecK8NodeCommand(egress1Node.name, []string{"ip", "-d", "link", "show", vrfName})
+			gomega.Expect(vrfErr).NotTo(gomega.HaveOccurred(), "DNMPROBE: VRF %s must still exist after the assertions, out: %s", vrfName, vrfOut)
+			ifOut, ifErr := infraprovider.Get().ExecK8NodeCommand(egress1Node.name, []string{"ip", "-d", "link", "show", egressInterface})
+			gomega.Expect(ifErr).NotTo(gomega.HaveOccurred(), "DNMPROBE: failed to look up %s", egressInterface)
+			gomega.Expect(ifOut).To(gomega.ContainSubstring("master "+vrfName), "DNMPROBE: %s must still be enslaved to %s, out: %s", egressInterface, vrfName, ifOut)
 		})
 
 		ginkgo.It("[secondary-host-eip] should send address advertisements for EgressIP", func() {
