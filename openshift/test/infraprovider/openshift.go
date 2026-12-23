@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"time"
 
 	configv1 "github.com/openshift/api/config/v1"
@@ -397,6 +398,60 @@ func (o *OpenshiftInfraProvider) ExecK8NodeCommand(nodeName string, cmd []string
 }
 
 const ErrExternalInfraNotAvailable = "external container infrastructure is not available"
+
+// CreateK8NodeVRF creates the VRF as a NetworkManager connection and moves the
+// interface under it by editing the interface's own profile. Enslaving with plain
+// iproute2 does not survive, because NetworkManager owns the interface and puts its
+// profile back, which releases the interface and leaves the VRF to be reaped.
+func (o *OpenshiftInfraProvider) CreateK8NodeVRF(nodeName, vrfName, routingTable, interfaceName string) error {
+	if _, err := o.ExecK8NodeCommand(nodeName, []string{"nmcli", "connection", "add", "type", "vrf",
+		"con-name", vrfName, "ifname", vrfName, "table", routingTable}); err != nil {
+		return fmt.Errorf("failed to add VRF connection %s: %w", vrfName, err)
+	}
+	slaveConn, err := o.nmConnectionForInterface(nodeName, interfaceName)
+	if err != nil {
+		return err
+	}
+	if _, err := o.ExecK8NodeCommand(nodeName, []string{"nmcli", "connection", "modify", slaveConn,
+		"connection.master", vrfName, "connection.slave-type", "vrf"}); err != nil {
+		return fmt.Errorf("failed to set %s as a port of %s: %w", slaveConn, vrfName, err)
+	}
+	if _, err := o.ExecK8NodeCommand(nodeName, []string{"nmcli", "connection", "up", slaveConn}); err != nil {
+		return fmt.Errorf("failed to reactivate %s: %w", slaveConn, err)
+	}
+	return nil
+}
+
+func (o *OpenshiftInfraProvider) DeleteK8NodeVRF(nodeName, vrfName, interfaceName string) error {
+	slaveConn, err := o.nmConnectionForInterface(nodeName, interfaceName)
+	if err != nil {
+		return err
+	}
+	if _, err := o.ExecK8NodeCommand(nodeName, []string{"nmcli", "connection", "modify", slaveConn,
+		"connection.master", "", "connection.slave-type", ""}); err != nil {
+		return fmt.Errorf("failed to release %s from %s: %w", slaveConn, vrfName, err)
+	}
+	if _, err := o.ExecK8NodeCommand(nodeName, []string{"nmcli", "connection", "up", slaveConn}); err != nil {
+		return fmt.Errorf("failed to reactivate %s: %w", slaveConn, err)
+	}
+	_, err = o.ExecK8NodeCommand(nodeName, []string{"nmcli", "connection", "delete", vrfName})
+	if err != nil && strings.Contains(err.Error(), "unknown connection") {
+		return nil
+	}
+	return err
+}
+
+func (o *OpenshiftInfraProvider) nmConnectionForInterface(nodeName, interfaceName string) (string, error) {
+	out, err := o.ExecK8NodeCommand(nodeName, []string{"nmcli", "-g", "GENERAL.CONNECTION", "device", "show", interfaceName})
+	if err != nil {
+		return "", fmt.Errorf("failed to find the connection of interface %s: %w", interfaceName, err)
+	}
+	conn := strings.TrimSpace(out)
+	if conn == "" || conn == "--" {
+		return "", fmt.Errorf("interface %s has no NetworkManager connection", interfaceName)
+	}
+	return conn, nil
+}
 
 func (o *OpenshiftInfraProvider) ExecExternalContainerCommand(container api.ExternalContainer, cmd []string) (string, error) {
 	if o.clusterInfra == nil {
