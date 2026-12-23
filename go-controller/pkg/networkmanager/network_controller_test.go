@@ -834,7 +834,7 @@ func TestNetworkControllerSyncRunningNetworksQueuesKnownNetworks(t *testing.T) {
 	g.Expect(controller.Start(fakeReconciler)).To(gomega.Succeed())
 	t.Cleanup(func() { controller.Stop(fakeReconciler) })
 
-	nm := newNetworkController("", "", &testControllerManager{controllers: map[string]NetworkController{}}, nil)
+	nm := newNetworkController("", "", &testControllerManager{controllers: map[string]NetworkController{}}, nil, false)
 	nm.networkReconciler = fakeReconciler
 	// Place the network directly in c.networks without going through
 	// EnsureNetwork/Start, so no networkControllerState exists for it yet.
