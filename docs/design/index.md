@@ -60,6 +60,10 @@ How OVN ACLs implement network policy and related features.
 
 How EgressIP assignment, failover, and GARP handling work.
 
+**[RFC: EgressIP CNI readiness race](egressip-cni-readiness-race-rfc.md)**
+
+Draft discussion of a pod-startup race where CNI can return before EgressIP policy is programmed (OCPBUGS-161245). Not a final fix.
+
 **[Gateway Accelerated Interface](gateway-accelerated-interface-configuration.md)**
 
 Using a switchdev VF or SF as the gateway interface for hardware acceleration.
