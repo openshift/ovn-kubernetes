@@ -117,7 +117,7 @@ var (
 			"Kubevirt Virtual Machines with default pod network",
 			"Kubevirt Virtual Machines ipv4 subnet exhaustion",
 			"Kubevirt Virtual Machines with kubevirt VM using layer2 UDPN should configure IPv4 and IPv6 using DHCP and NDP",
-			"Kubevirt Virtual Machines with user defined networks with ipamless localnet",
+			"Kubevirt Virtual Machines with user defined networks with ipamless localnet topology should start multiple VMs with same hostname",
 		},
 		// tests that rely on special configuration that we do not yet support
 		"[Disabled:SpecialConfig]": {},
@@ -154,6 +154,8 @@ var (
 
 		"[Suite:ovn-kubernetes/conformance/serial/virtualization]": {
 			".*Network Segmentation: MAC security.*over localnet.*",
+			"Kubevirt Virtual Machines with user defined networks with ipamless localnet topology should maintain tcp connection with minimal downtime after succeeded live migration",
+			"Kubevirt Virtual Machines with user defined networks with ipamless localnet topology should maintain tcp connection with minimal downtime after failed live migration",
 		},
 		// Tests that don't pass on disconnected, either due to requiring
 		// internet access for GitHub (e.g. many of the s2i builds), or
