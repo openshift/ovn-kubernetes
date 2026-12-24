@@ -65,6 +65,11 @@ var InformingTests = []string{
 // BlockingTests lists tests that are considered stable and should block CI jobs
 // if they fail.
 var BlockingTests = []string{
+	// Host-generated PMTUD through a NodePort Service.
+	"[Feature:NetworkSegmentation][Feature:Service][ovn-kubernetes-ote][sig-network] Service host-generated PMTUD delivers related ICMP errors to the TCP backend [IPv4] with a backend on the ingress node [Suite:ovn-kubernetes/conformance/parallel]",
+	"[Feature:NetworkSegmentation][Feature:Service][ovn-kubernetes-ote][sig-network] Service host-generated PMTUD delivers related ICMP errors to the TCP backend [IPv4] with a backend on another node [Suite:ovn-kubernetes/conformance/parallel]",
+	"[Feature:NetworkSegmentation][Feature:Service][ovn-kubernetes-ote][sig-network] Service host-generated PMTUD delivers related ICMP errors to the TCP backend [IPv6] with a backend on the ingress node [Suite:ovn-kubernetes/conformance/parallel]",
+	"[Feature:NetworkSegmentation][Feature:Service][ovn-kubernetes-ote][sig-network] Service host-generated PMTUD delivers related ICMP errors to the TCP backend [IPv6] with a backend on another node [Suite:ovn-kubernetes/conformance/parallel]",
 	// Network Segmentation tests
 	"[Feature:NetworkSegmentation][Feature:PersistentIPs][ovn-kubernetes-ote][sig-network] Network Segmentation: Default network multus annotation when added with static IP and MAC to a pod belonging to primary UDN should create the pod with the specified static IP and MAC address with persistent IPAM [Suite:ovn-kubernetes/conformance/parallel]",
 	"[Feature:NetworkSegmentation][ovn-kubernetes-ote][sig-network] Network Segmentation a user defined primary network created using ClusterUserDefinedNetwork can perform east/west traffic between nodes two pods connected over a L2 primary UDN [Suite:ovn-kubernetes/conformance/parallel]",

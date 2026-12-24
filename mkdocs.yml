@@ -114,6 +114,7 @@ nav:
     - ACLs: design/acls.md
     - EgressIP Design: design/egressip.md
     - Gateway Accelerated Interface: design/gateway-accelerated-interface-configuration.md
+    - Upgrades: design/upgrades.md
     - Kubevirt VM Live Migration: features/live-migration.md
   - Getting Started:
     - getting-started/index.md
@@ -244,5 +245,6 @@ nav:
     - EgressIP Node Selector: okeps/okep-6800-egressip-node-selector.md
     - NetworkQoS for Ipamless Localnet Networks: okeps/okep-6815-network-qos-ipamless.md
     - Scalable ARP/NDP Broadcast Handling for UDN: okeps/okep-6691-scalable-arp-ndp-broadcast-udn.md
+    - Multiple OVN-Kubernetes Instances on a Node: okeps/okep-5861-two-ovnks.md
   - Blog:
     - OVN-Kubernetes Blog: blog/index.md
