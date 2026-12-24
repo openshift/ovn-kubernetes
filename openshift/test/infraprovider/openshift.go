@@ -405,7 +405,8 @@ const ErrExternalInfraNotAvailable = "external container infrastructure is not a
 // profile back, which releases the interface and leaves the VRF to be reaped.
 func (o *OpenshiftInfraProvider) CreateK8NodeVRF(nodeName, vrfName, routingTable, interfaceName string) error {
 	if _, err := o.ExecK8NodeCommand(nodeName, []string{"nmcli", "connection", "add", "type", "vrf",
-		"con-name", vrfName, "ifname", vrfName, "table", routingTable}); err != nil {
+		"con-name", vrfName, "ifname", vrfName, "table", routingTable,
+		"ipv4.method", "disabled", "ipv6.method", "disabled"}); err != nil {
 		return fmt.Errorf("failed to add VRF connection %s: %w", vrfName, err)
 	}
 	if _, err := o.ExecK8NodeCommand(nodeName, []string{"nmcli", "--wait", "30", "connection", "up", vrfName}); err != nil {
