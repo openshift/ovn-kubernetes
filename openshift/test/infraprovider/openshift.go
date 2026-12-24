@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"time"
 
 	configv1 "github.com/openshift/api/config/v1"
@@ -397,6 +398,73 @@ func (o *OpenshiftInfraProvider) ExecK8NodeCommand(nodeName string, cmd []string
 }
 
 const ErrExternalInfraNotAvailable = "external container infrastructure is not available"
+
+// CreateK8NodeVRF creates the VRF as a NetworkManager connection and moves the
+// interface under it by editing the interface's own profile. Enslaving with plain
+// iproute2 does not survive, because NetworkManager owns the interface and puts its
+// profile back, which releases the interface and leaves the VRF to be reaped.
+func (o *OpenshiftInfraProvider) CreateK8NodeVRF(nodeName, vrfName, routingTable, interfaceName string) error {
+	if _, err := o.ExecK8NodeCommand(nodeName, []string{"nmcli", "connection", "add", "type", "vrf",
+		"con-name", vrfName, "ifname", vrfName, "table", routingTable,
+		"ipv4.method", "disabled", "ipv6.method", "disabled"}); err != nil {
+		return fmt.Errorf("failed to add VRF connection %s: %w", vrfName, err)
+	}
+	if _, err := o.ExecK8NodeCommand(nodeName, []string{"nmcli", "--wait", "30", "connection", "up", vrfName}); err != nil {
+		return fmt.Errorf("failed to activate VRF connection %s: %w", vrfName, err)
+	}
+	portConn, err := o.nmConnectionForInterface(nodeName, interfaceName)
+	if err != nil {
+		return err
+	}
+	if _, err := o.ExecK8NodeCommand(nodeName, []string{"nmcli", "connection", "modify", portConn,
+		"connection.master", vrfName, "connection.slave-type", "vrf"}); err != nil {
+		return fmt.Errorf("failed to set %s as a port of %s: %w", portConn, vrfName, err)
+	}
+	if _, err := o.ExecK8NodeCommand(nodeName, []string{"nmcli", "--wait", "60", "connection", "up", portConn}); err != nil {
+		return fmt.Errorf("failed to reactivate %s: %w", portConn, err)
+	}
+	return nil
+}
+
+// DeleteK8NodeVRF undoes CreateK8NodeVRF. Every step runs even if an earlier one
+// fails: an interface left enslaved breaks every later spec that uses it.
+func (o *OpenshiftInfraProvider) DeleteK8NodeVRF(nodeName, vrfName, interfaceName string) error {
+	var errs []error
+	if portConn, err := o.nmConnectionForInterface(nodeName, interfaceName); err != nil {
+		errs = append(errs, err)
+	} else {
+		if _, err := o.ExecK8NodeCommand(nodeName, []string{"nmcli", "connection", "modify", portConn,
+			"connection.master", "", "connection.slave-type", ""}); err != nil {
+			errs = append(errs, fmt.Errorf("failed to release %s from %s: %w", portConn, vrfName, err))
+		}
+		if _, err := o.ExecK8NodeCommand(nodeName, []string{"nmcli", "--wait", "60", "connection", "up", portConn}); err != nil {
+			errs = append(errs, fmt.Errorf("failed to reactivate %s: %w", portConn, err))
+		}
+	}
+	if _, err := o.ExecK8NodeCommand(nodeName, []string{"nmcli", "connection", "delete", vrfName}); err != nil &&
+		!strings.Contains(err.Error(), "unknown connection") {
+		errs = append(errs, fmt.Errorf("failed to delete VRF connection %s: %w", vrfName, err))
+	}
+	// Last resort, so the interface is usable again even if NetworkManager did not cooperate.
+	if _, err := o.ExecK8NodeCommand(nodeName, []string{"ip", "link", "set", "dev", interfaceName, "nomaster"}); err != nil {
+		framework.Logf("could not clear the master of %s on node %s: %v", interfaceName, nodeName, err)
+	}
+	return errors.Join(errs...)
+}
+
+// nmConnectionForInterface returns the UUID of the interface's active connection; the
+// name can contain spaces.
+func (o *OpenshiftInfraProvider) nmConnectionForInterface(nodeName, interfaceName string) (string, error) {
+	out, err := o.ExecK8NodeCommand(nodeName, []string{"nmcli", "-g", "GENERAL.CON-UUID", "device", "show", interfaceName})
+	if err != nil {
+		return "", fmt.Errorf("failed to find the connection of interface %s: %w", interfaceName, err)
+	}
+	conn := strings.TrimSpace(out)
+	if conn == "" || conn == "--" {
+		return "", fmt.Errorf("interface %s has no NetworkManager connection", interfaceName)
+	}
+	return conn, nil
+}
 
 func (o *OpenshiftInfraProvider) ExecExternalContainerCommand(container api.ExternalContainer, cmd []string) (string, error) {
 	if o.clusterInfra == nil {
