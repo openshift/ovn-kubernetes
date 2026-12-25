@@ -38,27 +38,13 @@ var (
 		"[Disabled:Unimplemented]": {
 			// Uplink is not supported on OpenShift.
 			"MAC binding mirroring for multiple UDNs on same uplink",
-			`Creating a static pod on a node Should successfully create then remove a static pod`,
-			`Pod to external server PMTUD`,
-			`Pod to pod TCP with low MTU`,
-			`blocking ICMP needs frag`,
 			// UDN test requires egress
 			`pod2Egress on a user defined primary network`,
 			`is isolated from the default network`,
 			// requires host net port collision avoidance
 			`EndpointSlices mirroring`,
-			// reference kind nodes
-			`Should validate connectivity within a namespace of pods on separate nodes`,
 			// tied to KinD / container runtime
 			`e2e delete databases`,
-			`test e2e inter-node connectivity between worker nodes`,
-			`e2e control plane`,
-			`test e2e pod connectivity to host addresses`,
-			`e2e br-int flow monitoring export validation`,
-			`e2e ingress to host-networked pods traffic validation`,
-			`e2e ingress traffic validation`,
-			// pods dont drop privileges
-			`Should validate the hairpinned traffic is always allowed`,
 			// refactor to give pod sufficient privs for tcpdump
 			`should be able to receive multicast IGMP query`,
 			// refactor to give pod sufficient privs

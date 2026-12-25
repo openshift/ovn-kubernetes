@@ -15,6 +15,31 @@ package test
 // InformingTests lists tests that generally pass but are not considered stable
 // and should not block CI jobs if they fail.
 var InformingTests = []string{
+	"[ovn-kubernetes-ote][sig-network] Pod to external server PMTUD when a client ovnk pod targeting an external server is created when tests are run towards the agnhost echo server queries to the hostNetworked server pod on another node shall work for TCP [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] Pod to external server PMTUD when a client ovnk pod targeting an external server is created when tests are run towards the agnhost echo server queries to the hostNetworked server pod on another node shall work for UDP [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] Pod to pod TCP with low MTU when a client ovnk pod targeting an ovnk pod server(running on another node) with low mtu when MTU is lowered between the two nodes large queries to the server pod on another node shall work for TCP [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] blocking ICMP needs frag when a client VM pod with 1500 MTU targets a host networked pod should be able to send large TCP packet and not get a route cache entry [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] blocking ICMP needs frag when a client host networked pod with targets a proxy node nodeport service with ovnk networked backend should be able to send large UDP packet and not get a route cache entry [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] blocking ICMP needs frag when an ovnk pod targets a host networked pod with large UDP should be able to send large UDP packet and not get a route cache entry [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e br-int flow monitoring export validation Should validate flow data of br-int is sent to an external gateway with netflow v5 [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e br-int flow monitoring export validation Should validate flow data of br-int is sent to an external gateway with sflow [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e control plane should provide Internet connection continuously when all ovnkube-control-plane pods are killed [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e control plane should provide Internet connection continuously when ovnkube-node pod is killed [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e control plane should provide Internet connection continuously when all pods are killed on node running leader instance of ovnkube-control-plane [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e control plane should provide Internet connection continuously when pod running leader instance of ovnkube-control-plane is killed [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e control plane should provide connection to external host by DNS name from a pod [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e control plane test node readiness according to its defaults interface MTU size should get node not ready with a too small MTU [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e control plane test node readiness according to its defaults interface MTU size should get node ready with a big enough MTU [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e ingress to host-networked pods traffic validation Validating ingress traffic to Host Networked pods with externalTrafficPolicy=local Should be allowed to node local host-networked endpoints by nodeport services [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e ingress traffic validation Validating ingress traffic Should be allowed by externalip services [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e ingress traffic validation Validating ingress traffic Should be allowed by nodeport services after upgrade to DualStack [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e ingress traffic validation Validating ingress traffic Should be allowed by nodeport services [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e ingress traffic validation Validating ingress traffic Should be allowed to node local cluster-networked endpoints by nodeport services with externalTrafficPolicy=local [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e ingress traffic validation Validating ingress traffic to manually added node IPs Should be allowed by externalip services to a new node ip [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] e2e network policy hairpinning validation Should validate the hairpinned traffic is always allowed [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] test e2e inter-node connectivity between worker nodes Should validate connectivity within a namespace of pods on separate nodes [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] test e2e pod connectivity to host addresses Should validate connectivity from a pod to a non-node host address on same node [Suite:ovn-kubernetes/conformance/parallel]",
+	"[ovn-kubernetes-ote][sig-network] Creating a static pod on a node Should successfully create then remove a static pod [Suite:ovn-kubernetes/conformance/parallel]",
 	// The NetworkSegmentation NodePort service E2E is perma failing.
 	"[Feature:NetworkSegmentation][ovn-kubernetes-ote][sig-network] Network Segmentation: services on a user defined primary network should be reachable through their cluster IP, node port and load balancer L2 primary UDN with custom network, cluster-networked pods, NodePort service [Suite:ovn-kubernetes/conformance/parallel]",
 	// EgressIP flaky tests on baremetal cluster

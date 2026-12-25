@@ -391,7 +391,7 @@ func findNetworkInterfaceForSubnets(links []linkInfo, v4Subnet, v6Subnet string)
 		}
 	}
 
-	return api.NetworkInterface{}, fmt.Errorf("no node network interface found matching subnets v4=%s v6=%s", v4Subnet, v6Subnet)
+	return api.NetworkInterface{}, fmt.Errorf("no node network interface found matching subnets v4=%s v6=%s: %w", v4Subnet, v6Subnet, api.NotFound)
 }
 
 func (o *OpenshiftInfraProvider) ExecK8NodeCommand(nodeName string, cmd []string) (string, error) {
