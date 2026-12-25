@@ -60,6 +60,11 @@ var InformingTests = []string{
 	"[Feature:EgressIP][Feature:NetworkSegmentation][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type IPv6 L3 role primary [secondary-host-eip] Using different methods to disable a node or pod availability for egress [Serial][Suite:ovn-kubernetes/conformance/serial]",
 	"[Feature:EgressIP][Feature:NetworkSegmentation][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type IPv6 L3 role primary [secondary-host-eip] should send address advertisements for EgressIP [Serial][Suite:ovn-kubernetes/conformance/serial]",
 	"[Feature:EgressIP][Feature:NetworkSegmentation][ovn-kubernetes-ote][sig-network] e2e egress IP validation on network of type IPv6 L3 role primary [secondary-host-eip] uses VRF routing table if EIP assigned interface is VRF slave [Serial][Suite:ovn-kubernetes/conformance/serial]",
+	// OTP networking tools (OpenShift d/s OTE; network-tools / ovnkube-trace)
+	"[OTP] OVN Networking Tools 55889-should execute ovn-nbctl show successfully [Suite:ovn-kubernetes/conformance/parallel]",
+	"[OTP] OVN Networking Tools 55890-should verify network-tools ovn-get script functionality [Suite:ovn-kubernetes/conformance/parallel]",
+	"[OTP] OVN Networking Tools 67625-should trace pod-to-pod traffic successfully [Suite:ovn-kubernetes/conformance/parallel]",
+	"[OTP] OVN Networking Tools 67648-should trace pod-to-hostnetworkpod traffic successfully [Suite:ovn-kubernetes/conformance/parallel]",
 }
 
 // BlockingTests lists tests that are considered stable and should block CI jobs
