@@ -223,7 +223,6 @@ func main() {
 		}
 	})
 
-	informingTests := sets.New(test.InformingTests...)
 	blockingTests := sets.New(test.BlockingTests...)
 
 	specs.Walk(func(spec *extensiontests.ExtensionTestSpec) {
@@ -248,12 +247,9 @@ func main() {
 
 		spec.Name = generatePrependedLabelsStr(spec.Labels) + " " + spec.Name // prepend ginkgo labels to test name
 
-		switch {
-		case informingTests.Has(spec.Name):
-			spec.Lifecycle = extensiontests.LifecycleInforming
-		case blockingTests.Has(spec.Name):
+		if blockingTests.Has(spec.Name) {
 			spec.Lifecycle = extensiontests.LifecycleBlocking
-		default:
+		} else {
 			spec.Lifecycle = ""
 		}
 	})
