@@ -20,6 +20,9 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
 
+	// import OTE migrated tests
+	_ "github.com/ovn-kubernetes/ovn-kubernetes/openshift/test/ote"
+
 	kclientset "k8s.io/client-go/kubernetes"
 
 	"github.com/openshift-eng/openshift-tests-extension/pkg/cmd"
@@ -47,6 +50,7 @@ var ocpInfra *ocpinfraprovider.OpenshiftInfraProvider
 const (
 	// Feature labels used for test categorization and filtering
 	featureLabelEVPN                  = "Feature:EVPN"
+	featureLabelMetrics               = "Feature:Metrics"
 	featureLabelNetworkSegmentation   = "Feature:NetworkSegmentation"
 	featureLabelVirtualMachineSupport = "Feature:VirtualMachineSupport"
 	featureLabelEgressIP              = "Feature:EgressIP"
