@@ -4,7 +4,12 @@
 package infraprovider
 
 import (
+	"fmt"
 	"testing"
+
+	configv1 "github.com/openshift/api/config/v1"
+
+	kubefake "k8s.io/client-go/kubernetes/fake"
 )
 
 func TestIpInCIDR(t *testing.T) {
@@ -240,6 +245,86 @@ func TestTryMatchLink(t *testing.T) {
 			}
 			if got.IPv6 != tt.wantIPv6 {
 				t.Errorf("IPv6 = %q, want %q", got.IPv6, tt.wantIPv6)
+			}
+		})
+	}
+}
+
+func TestReservedExGwIPAM(t *testing.T) {
+	tests := []struct {
+		name      string
+		subnet    string
+		wantGW    string
+		wantRange string
+		wantErr   bool
+	}{
+		{
+			name:      "IPv4 /24",
+			subnet:    "192.168.111.0/24",
+			wantGW:    "192.168.111.239",
+			wantRange: "192.168.111.240/28",
+		},
+		{
+			name:      "IPv6 /64",
+			subnet:    "fd2e:6f44:5dd8:c956::/64",
+			wantGW:    "fd2e:6f44:5dd8:c956:ffff:ffff:ffff:ffef",
+			wantRange: "fd2e:6f44:5dd8:c956:ffff:ffff:ffff:fff0/124",
+		},
+		{
+			// Metal dualstack MachineNetworks IPv6 is typically /120.
+			name:      "IPv6 /120 metal machine network",
+			subnet:    "fd2e:6f44:5dd8:c956::/120",
+			wantGW:    "fd2e:6f44:5dd8:c956::ef",
+			wantRange: "fd2e:6f44:5dd8:c956::f0/124",
+		},
+		{
+			name:    "IPv4 too small",
+			subnet:  "192.168.111.0/28",
+			wantErr: true,
+		},
+		{
+			name:    "invalid subnet",
+			subnet:  "not-a-cidr",
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := reservedExGwIPAM(tt.subnet)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("reservedExGwIPAM() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if tt.wantErr {
+				return
+			}
+			if got.Gateway != tt.wantGW || got.IPRange != tt.wantRange {
+				t.Errorf("reservedExGwIPAM(%q) = %+v, want gw=%s range=%s",
+					tt.subnet, got, tt.wantGW, tt.wantRange)
+			}
+		})
+	}
+}
+
+func TestGatewayHypervisorAddressConflicts(t *testing.T) {
+	for _, tc := range []struct {
+		name, iface, address string
+		wantConflict         bool
+	}{
+		{"IPv4 gateway", "ostestbm", "192.168.111.239", true},
+		{"IPv4 pool", "other-interface", "192.168.111.241", true},
+		{"IPv6 gateway", "ostestbm", "fd2e:6f44:5dd8:c956::ef", true},
+		{"IPv6 pool", "other-interface", "fd2e:6f44:5dd8:c956::f1", true},
+		{"outside pool", "ostestbm", "192.168.111.1", false},
+		{"own sibling", bmExGwHostLinkName, "192.168.111.239", false},
+		{"own IPv6 sibling", bmExGwHostLinkName, "fd2e:6f44:5dd8:c956::ef", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fakeRunner{output: fmt.Sprintf(`[{"ifname":%q,"addr_info":[{"local":"192.168.111.1"},{"local":%q}]}]`, tc.iface, tc.address)}
+			err := validateExGwClusterAddresses(&configv1.Infrastructure{}, kubefake.NewClientset().CoreV1().Nodes(), runner,
+				"192.168.111.0/24", "fd2e:6f44:5dd8:c956::/120")
+			if (err != nil) != tc.wantConflict {
+				t.Fatalf("hypervisor address %s on %s: err=%v, want conflict=%t", tc.address, tc.iface, err, tc.wantConflict)
 			}
 		})
 	}
