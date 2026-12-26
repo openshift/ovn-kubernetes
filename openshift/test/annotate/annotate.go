@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -192,6 +193,11 @@ func (r *labelAppender) generate(name string, node types.TestSpec) {
 			if !isLabelRequired {
 				if potentialLabels, ok := r.labelToLabel[label]; ok {
 					for _, potentialLabel := range potentialLabels {
+						if slices.ContainsFunc(labelToLabelNameExemptions[potentialLabel], func(prefix string) bool {
+							return strings.HasPrefix(name, prefix)
+						}) {
+							continue
+						}
 						isLabelRequired = containsLabel(node.Labels(), potentialLabel)
 						if isLabelRequired {
 							break
