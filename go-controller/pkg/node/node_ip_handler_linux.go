@@ -426,10 +426,17 @@ func (c *addressManager) updateHostCIDRs() error {
 		return nil
 	}
 
-	if err := util.SetNodeHostCIDRs(c.nodeAnnotator, c.cidrs); err != nil {
+	// Snapshot under the manager lock so publication does not race with
+	// addAddr/delAddr mutating the live sets (sets.List iterates them).
+	c.Lock()
+	hostCIDRs := c.cidrs.Clone()
+	egressIPHostCIDRs := c.egressIPHostCIDRs.Clone()
+	c.Unlock()
+
+	if err := util.SetNodeHostCIDRs(c.nodeAnnotator, hostCIDRs); err != nil {
 		return err
 	}
-	return util.SetNodeEgressIPHostCIDRs(c.nodeAnnotator, c.egressIPHostCIDRs)
+	return util.SetNodeEgressIPHostCIDRs(c.nodeAnnotator, egressIPHostCIDRs)
 }
 
 // refreshEgressIPHostCIDRs reloads the EgressIP prefix set from netlink so VIP
