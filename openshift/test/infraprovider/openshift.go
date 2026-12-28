@@ -22,6 +22,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/version"
 
 	ovnkconfig "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/openshift/test/cnooverrides"
@@ -46,6 +47,7 @@ type platformInfra interface {
 }
 
 type OpenshiftInfraProvider struct {
+	clusterVersion          *version.Version
 	clusterFeatureGate      *configv1.FeatureGate
 	operNetwork             *operv1.Network
 	hasFRRExternalContainer bool
@@ -98,6 +100,14 @@ func (o *OpenshiftInfraProvider) initClusterObjects(config *rest.Config) error {
 			return fmt.Errorf("failed to retrieve network operator cluster object: %w", err)
 		}
 		o.operNetwork = nil
+	}
+	cv, err := configClient.ConfigV1().ClusterVersions().Get(context.Background(), "version", metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to retrieve cluster version: %w", err)
+	}
+	o.clusterVersion, err = version.ParseGeneric(cv.Status.Desired.Version)
+	if err != nil {
+		return fmt.Errorf("failed to parse cluster version %q: %w", cv.Status.Desired.Version, err)
 	}
 	o.clusterFeatureGate, err = configClient.ConfigV1().FeatureGates().Get(context.Background(), "cluster", metav1.GetOptions{})
 	if err != nil {
@@ -207,10 +217,18 @@ func (o *OpenshiftInfraProvider) CheckForEVPN() bool {
 	if o.operNetwork == nil {
 		return false
 	}
-	return featureGateEnabled(o.clusterFeatureGate, apifeatures.FeatureGateEVPN) &&
+	// feature-gate name is hardcoded because GA features eventually removed from github.com/openshift/api/features.
+	// EVPN is enabled by default starting in 4.22.
+	return (o.clusterVersion.AtLeast(version.MajorMinor(4, 22)) ||
+		featureGateEnabled(o.clusterFeatureGate, "EVPN")) &&
 		hasFRRRouteProvider(o.operNetwork) &&
 		isLocalGatewayMode(o.operNetwork) &&
 		o.hasFRRExternalContainer
+}
+
+func (o *OpenshiftInfraProvider) MACSecuritySupported() bool {
+	// MACSecurity feature has been introduced in OpenShift 5.1
+	return o.clusterVersion.AtLeast(version.MajorMinor(5, 1))
 }
 
 // featureGateEnabled checks if the feature gate is enabled in the cluster
