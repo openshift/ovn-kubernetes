@@ -122,6 +122,7 @@ usage() {
     echo "-mtu                                          Define the overlay mtu. DEFAULT: 1400 (1500 for no-overlay mode)"
     echo "--enable-coredumps                            Enable coredump collection on kind nodes. DEFAULT: Disabled"
     echo "-dns | --enable-dnsnameresolver               Enable DNSNameResolver for resolving the DNS names used in the DNS rules of EgressFirewall."
+    echo "-smgmt | --enable-stateless-mgmt-acl          Provision the management-port ACLs stateless (with companion reply ACL)."
     echo "-mps | --multi-pod-subnet                     Use multiple subnets for the default cluster network"
     echo "--allow-icmp-netpol                           Allows ICMP and ICMPv6 traffic globally, regardless of network policy rules"
     echo "-ecp | --encap-port                           GENEVE UDP tunnel port."
@@ -294,6 +295,8 @@ parse_args() {
                                                   KIND_CLUSTER_NAME=$1
                                                   ;;
             -dns | --enable-dnsnameresolver )     OVN_ENABLE_DNSNAMERESOLVER=true
+                                                  ;;
+            -smgmt | --enable-stateless-mgmt-acl ) OVN_ENABLE_STATELESS_MGMT_ACL=true
                                                   ;;
             --allow-icmp-netpol )                 OVN_ALLOW_ICMP_NETPOL=true
                                                   ;;
@@ -555,6 +558,7 @@ print_params() {
      echo "KIND_NUM_MASTER = $KIND_NUM_MASTER"
      echo "KIND_NUM_WORKER = $KIND_NUM_WORKER"
      echo "OVN_ENABLE_DNSNAMERESOLVER= $OVN_ENABLE_DNSNAMERESOLVER"
+     echo "OVN_ENABLE_STATELESS_MGMT_ACL= $OVN_ENABLE_STATELESS_MGMT_ACL"
      echo "MULTI_POD_SUBNET= $MULTI_POD_SUBNET"
      echo "OVN_ALLOW_ICMP_NETPOL= $OVN_ALLOW_ICMP_NETPOL"
      echo "DYNAMIC_UDN_ALLOCATION = $DYNAMIC_UDN_ALLOCATION"
@@ -696,6 +700,7 @@ helm upgrade --install ovn-kubernetes . -f "${value_file}" ${extra_values_args} 
           --set global.enableObservability=$(if [ "${OVN_OBSERV_ENABLE}" == "true" ]; then echo "true"; else echo "false"; fi) \
           --set global.emptyLbEvents=$(if [ "${OVN_EMPTY_LB_EVENTS}" == "true" ]; then echo "true"; else echo "false"; fi) \
           --set global.enableDNSNameResolver=$(if [ "${OVN_ENABLE_DNSNAMERESOLVER}" == "true" ]; then echo "true"; else echo "false"; fi) \
+          --set global.enableStatelessMgmtPortACL=$(if [ "${OVN_ENABLE_STATELESS_MGMT_ACL}" == "true" ]; then echo "true"; else echo "false"; fi) \
           --set global.enableNetworkQos=$(if [ "${OVN_NETWORK_QOS_ENABLE}" == "true" ]; then echo "true"; else echo "false"; fi) \
           --set global.enableNoOverlay=$(if [ "${ENABLE_NO_OVERLAY}" == "true" ]; then echo "true"; else echo "false"; fi) \
           --set global.enableNoOverlaySnat=$(if [ "${ENABLE_NO_OVERLAY_OUTBOUND_SNAT}" == "true" ]; then echo "true"; else echo "false"; fi) \

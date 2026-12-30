@@ -123,6 +123,8 @@ global:
   enablePersistentIPs: false
   # -- Configure to use DNSNameResolver feature with ovn-kubernetes
   enableDNSNameResolver: false
+  # -- Provision the management-port ACLs stateless (allow-stateless with a companion reply ACL)
+  enableStatelessMgmtPortACL: false
   # -- Whether to disable SNAT of egress traffic in namespaces with external gateways configured via AdminPolicyBasedExternalRoute CRs
   disableSnatMultipleGws: ""
   # -- Controls if forwarding is allowed on OVNK controlled interfaces

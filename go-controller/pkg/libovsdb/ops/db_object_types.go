@@ -39,6 +39,7 @@ const (
 	MulticastNamespaceOwnerType ownerType = "MulticastNS"
 	MulticastClusterOwnerType   ownerType = "MulticastCluster"
 	NetpolNodeOwnerType         ownerType = "NetpolNode"
+	NetpolNodeReplyOwnerType    ownerType = "NetpolNodeReply"
 	NetpolNamespaceOwnerType    ownerType = "NetpolNamespace"
 	VirtualMachineOwnerType     ownerType = "VirtualMachine"
 	UDNEnabledServiceOwnerType  ownerType = "UDNEnabledService"
@@ -246,6 +247,18 @@ var ACLMulticastCluster = newObjectIDsType(acl, MulticastClusterOwnerType, []Ext
 })
 
 var ACLNetpolNode = newObjectIDsType(acl, NetpolNodeOwnerType, []ExternalIDKey{
+	// node name
+	ObjectNameKey,
+	// exact ip for management port, every node may have more than 1 management ip
+	IpKey,
+})
+
+// ACLNetpolNodeReply identifies the companion reply-direction ACL provisioned on
+// the node switch alongside ACLNetpolNode when the stateless management-port ACL
+// feature gate (EnableStatelessMgmtPortACL) is enabled: allow-stateless on the
+// from-node ACL no longer lets pod->node replies ride conntrack-permitted
+// traffic, so the reply direction must be allowed explicitly.
+var ACLNetpolNodeReply = newObjectIDsType(acl, NetpolNodeReplyOwnerType, []ExternalIDKey{
 	// node name
 	ObjectNameKey,
 	// exact ip for management port, every node may have more than 1 management ip

@@ -2613,6 +2613,40 @@ func asMatch(hashedAddressSets []string) string {
 }
 
 func getAllowFromNodeExpectedACL(nodeName, mgmtIP string, logicalSwitch *nbdb.LogicalSwitch, controllerName string) *nbdb.ACL {
+	return getAllowFromNodeExpectedACLWithAction(nodeName, mgmtIP, logicalSwitch, controllerName, nbdb.ACLActionAllowRelated)
+}
+
+// getAllowToNodeExpectedACL builds the companion reply-direction ACL expected on
+// the node switch. It appends to (not replaces) logicalSwitch.ACLs, so call it
+// after getAllowFromNodeExpectedACLWithAction with the same logicalSwitch.
+func getAllowToNodeExpectedACL(nodeName, mgmtIP string, logicalSwitch *nbdb.LogicalSwitch, controllerName string, action nbdb.ACLAction) *nbdb.ACL {
+	var ipFamily = "ip4"
+	if utilnet.IsIPv6(ovntest.MustParseIP(mgmtIP)) {
+		ipFamily = "ip6"
+	}
+	match := fmt.Sprintf("%s.dst==%s", ipFamily, mgmtIP)
+
+	dbIDs := getAllowToNodeACLDbIDs(nodeName, mgmtIP, controllerName)
+	replyACL := libovsdbops.BuildACL(
+		libovsdbutil.GetACLName(dbIDs),
+		nbdb.ACLDirectionFromLport,
+		types.DefaultAllowPriority,
+		match,
+		action,
+		types.OvnACLLoggingMeter,
+		"",
+		false,
+		dbIDs.GetExternalIDs(),
+		nil,
+		types.DefaultACLTier)
+	replyACL.UUID = dbIDs.String() + "-UUID"
+	if logicalSwitch != nil {
+		logicalSwitch.ACLs = append(logicalSwitch.ACLs, replyACL.UUID)
+	}
+	return replyACL
+}
+
+func getAllowFromNodeExpectedACLWithAction(nodeName, mgmtIP string, logicalSwitch *nbdb.LogicalSwitch, controllerName string, action nbdb.ACLAction) *nbdb.ACL {
 	var ipFamily = "ip4"
 	if utilnet.IsIPv6(ovntest.MustParseIP(mgmtIP)) {
 		ipFamily = "ip6"
@@ -2625,7 +2659,7 @@ func getAllowFromNodeExpectedACL(nodeName, mgmtIP string, logicalSwitch *nbdb.Lo
 		nbdb.ACLDirectionToLport,
 		types.DefaultAllowPriority,
 		match,
-		nbdb.ACLActionAllowRelated,
+		action,
 		types.OvnACLLoggingMeter,
 		"",
 		false,
@@ -2758,6 +2792,147 @@ var _ = ginkgo.Describe("OVN AllowFromNode ACL low-level operations", func() {
 			var nbClient libovsdbclient.Client
 			nbClient, nbCleanup, err = libovsdbtest.NewNBTestHarness(initialNbdb, nil)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			fakeController := getFakeController(nbClient)
+			err = fakeController.addAllowACLFromNode(nodeName, ovntest.MustParseIP(mgmtIP))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			expectedData := []libovsdbtest.TestData{
+				logicalSwitch,
+				getAllowFromNodeExpectedACL(nodeName, mgmtIP, logicalSwitch, controllerName),
+			}
+			gomega.Expect(nbClient).Should(libovsdbtest.HaveData(expectedData...))
+		})
+
+		ginkgo.It(fmt.Sprintf("creating a stateless ACL when the stateless management-port ACL feature gate is enabled, %s mode", ipMode), func() {
+			initialNbdb := libovsdbtest.TestSetup{
+				NBData: []libovsdbtest.TestData{
+					logicalSwitch,
+				},
+			}
+
+			var err error
+			var nbClient libovsdbclient.Client
+			nbClient, nbCleanup, err = libovsdbtest.NewNBTestHarness(initialNbdb, nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			config.OVNKubernetesFeature.EnableStatelessMgmtPortACL = true
+			ginkgo.DeferCleanup(func() {
+				config.OVNKubernetesFeature.EnableStatelessMgmtPortACL = false
+			})
+
+			fakeController := getFakeController(nbClient)
+			err = fakeController.addAllowACLFromNode(nodeName, ovntest.MustParseIP(mgmtIP))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			expectedData := []libovsdbtest.TestData{
+				logicalSwitch,
+				getAllowFromNodeExpectedACLWithAction(nodeName, mgmtIP, logicalSwitch, controllerName,
+					nbdb.ACLActionAllowStateless),
+				getAllowToNodeExpectedACL(nodeName, mgmtIP, logicalSwitch, controllerName,
+					nbdb.ACLActionAllowStateless),
+			}
+			gomega.Expect(nbClient).Should(libovsdbtest.HaveData(expectedData...))
+		})
+
+		ginkgo.It(fmt.Sprintf("updating an existing stateful ACL to stateless when the feature gate is enabled, %s mode", ipMode), func() {
+			// upgrade path: a switch created before the gate was enabled carries
+			// an allow-related ACL; re-running addAllowACLFromNode must flip the
+			// action in place (action is a mutable ACL field).
+			initialNbdb := libovsdbtest.TestSetup{
+				NBData: []libovsdbtest.TestData{
+					logicalSwitch,
+					getAllowFromNodeExpectedACL(nodeName, mgmtIP, nil, controllerName),
+				},
+			}
+
+			var err error
+			var nbClient libovsdbclient.Client
+			nbClient, nbCleanup, err = libovsdbtest.NewNBTestHarness(initialNbdb, nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			config.OVNKubernetesFeature.EnableStatelessMgmtPortACL = true
+			ginkgo.DeferCleanup(func() {
+				config.OVNKubernetesFeature.EnableStatelessMgmtPortACL = false
+			})
+
+			fakeController := getFakeController(nbClient)
+			err = fakeController.addAllowACLFromNode(nodeName, ovntest.MustParseIP(mgmtIP))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			expectedData := []libovsdbtest.TestData{
+				logicalSwitch,
+				getAllowFromNodeExpectedACLWithAction(nodeName, mgmtIP, logicalSwitch, controllerName,
+					nbdb.ACLActionAllowStateless),
+				getAllowToNodeExpectedACL(nodeName, mgmtIP, logicalSwitch, controllerName,
+					nbdb.ACLActionAllowStateless),
+			}
+			gomega.Expect(nbClient).Should(libovsdbtest.HaveData(expectedData...))
+		})
+
+		ginkgo.It(fmt.Sprintf("updating existing stale tier-0 ACLs in place when the feature gate is enabled, %s mode", ipMode), func() {
+			// upgrade path: a switch provisioned before tiered ACLs existed
+			// carries tier-0 rows; re-running addAllowACLFromNode must update
+			// both the from-node ACL and the companion reply ACL in place
+			// (tier is a mutable ACL field).
+			staleAllowACL := getAllowFromNodeExpectedACL(nodeName, mgmtIP, logicalSwitch, controllerName)
+			staleAllowACL.Tier = types.PrimaryACLTier
+			staleReplyACL := getAllowToNodeExpectedACL(nodeName, mgmtIP, logicalSwitch, controllerName,
+				nbdb.ACLActionAllowStateless)
+			staleReplyACL.Tier = types.PrimaryACLTier
+			initialNbdb := libovsdbtest.TestSetup{
+				NBData: []libovsdbtest.TestData{
+					logicalSwitch,
+					staleAllowACL,
+					staleReplyACL,
+				},
+			}
+
+			var err error
+			var nbClient libovsdbclient.Client
+			nbClient, nbCleanup, err = libovsdbtest.NewNBTestHarness(initialNbdb, nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			config.OVNKubernetesFeature.EnableStatelessMgmtPortACL = true
+			ginkgo.DeferCleanup(func() {
+				config.OVNKubernetesFeature.EnableStatelessMgmtPortACL = false
+			})
+
+			fakeController := getFakeController(nbClient)
+			err = fakeController.addAllowACLFromNode(nodeName, ovntest.MustParseIP(mgmtIP))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			expectedData := []libovsdbtest.TestData{
+				logicalSwitch,
+				getAllowFromNodeExpectedACLWithAction(nodeName, mgmtIP, logicalSwitch, controllerName,
+					nbdb.ACLActionAllowStateless),
+				getAllowToNodeExpectedACL(nodeName, mgmtIP, logicalSwitch, controllerName,
+					nbdb.ACLActionAllowStateless),
+			}
+			gomega.Expect(nbClient).Should(libovsdbtest.HaveData(expectedData...))
+		})
+
+		ginkgo.It(fmt.Sprintf("removing the companion reply ACL and reverting to stateful when the feature gate is disabled, %s mode", ipMode), func() {
+			// rollback path: a switch provisioned while the gate was enabled
+			// carries a stateless from-node ACL and its companion; with the
+			// gate disabled, re-running addAllowACLFromNode must flip the
+			// action back to allow-related in place and remove the companion.
+			initialNbdb := libovsdbtest.TestSetup{
+				NBData: []libovsdbtest.TestData{
+					logicalSwitch,
+					getAllowFromNodeExpectedACLWithAction(nodeName, mgmtIP, logicalSwitch, controllerName,
+						nbdb.ACLActionAllowStateless),
+					getAllowToNodeExpectedACL(nodeName, mgmtIP, logicalSwitch, controllerName,
+						nbdb.ACLActionAllowStateless),
+				},
+			}
+
+			var err error
+			var nbClient libovsdbclient.Client
+			nbClient, nbCleanup, err = libovsdbtest.NewNBTestHarness(initialNbdb, nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			config.OVNKubernetesFeature.EnableStatelessMgmtPortACL = false
 
 			fakeController := getFakeController(nbClient)
 			err = fakeController.addAllowACLFromNode(nodeName, ovntest.MustParseIP(mgmtIP))

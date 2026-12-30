@@ -214,7 +214,7 @@ func getACLSampleFeature(acl *nbdb.ACL) SampleFeature {
 		return AdminNetworkPolicySample
 	case MulticastNamespaceOwnerType, MulticastClusterOwnerType:
 		return MulticastSample
-	case NetpolNodeOwnerType, NetworkPolicyOwnerType, NetpolNamespaceOwnerType:
+	case NetpolNodeOwnerType, NetpolNodeReplyOwnerType, NetworkPolicyOwnerType, NetpolNamespaceOwnerType:
 		return NetworkPolicySample
 	case EgressFirewallOwnerType:
 		return EgressFirewallSample

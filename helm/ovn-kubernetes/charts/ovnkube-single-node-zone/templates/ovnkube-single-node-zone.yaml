@@ -525,6 +525,8 @@ spec:
           value: {{ hasKey .Values.global "enableSvcTemplate" | ternary .Values.global.enableSvcTemplate true | quote }}
         - name: OVN_ENABLE_DNSNAMERESOLVER
           value: {{ hasKey .Values.global "enableDNSNameResolver" | ternary .Values.global.enableDNSNameResolver false | quote }}
+        - name: OVN_STATELESS_MGMT_PORT_ACL_ENABLE
+          value: {{ hasKey .Values.global "enableStatelessMgmtPortACL" | ternary .Values.global.enableStatelessMgmtPortACL false | quote }}
         - name: OVN_ALLOW_ICMP_NETPOL
           value: {{ hasKey .Values.global "allowICMPNetworkPolicy" | ternary .Values.global.allowICMPNetworkPolicy false | quote }}
         - name: OVN_OBSERV_ENABLE
