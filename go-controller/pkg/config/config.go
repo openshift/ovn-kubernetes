@@ -582,13 +582,22 @@ type OVNKubernetesFeatureConfig struct {
 	EnableEVPN                      bool `gcfg:"enable-evpn"`
 	EnableMultiNetworkPolicy        bool `gcfg:"enable-multi-networkpolicy"`
 	EnableStatelessNetPol           bool `gcfg:"enable-stateless-netpol"`
-	EnableMultiExternalGateway      bool `gcfg:"enable-multi-external-gateway"`
-	EnablePersistentIPs             bool `gcfg:"enable-persistent-ips"`
-	EnableDNSNameResolver           bool `gcfg:"enable-dns-name-resolver"`
-	EnableServiceTemplateSupport    bool `gcfg:"enable-svc-template-support"`
-	EnableObservability             bool `gcfg:"enable-observability"`
-	EnableNetworkQoS                bool `gcfg:"enable-network-qos"`
-	AllowICMPNetworkPolicy          bool `gcfg:"allow-icmp-network-policy"`
+	// Provision the per-node management-port ACLs stateless: the
+	// "allow-from-node" ACL (and the UDN isolation from-host ACL) with
+	// action "allow-stateless" instead of "allow-related", plus a companion
+	// reply-direction "allow-to-node" ACL so pod->node replies (kubelet
+	// probes, node access) stay permitted without conntrack. A stateful
+	// management-port ACL makes the whole node switch stateful, so OVN
+	// northd sends every IP packet through conntrack even when no network
+	// policies exist; the stateless verb removes that per-packet cost.
+	EnableStatelessMgmtPortACL   bool `gcfg:"enable-stateless-mgmt-port-acl"`
+	EnableMultiExternalGateway   bool `gcfg:"enable-multi-external-gateway"`
+	EnablePersistentIPs          bool `gcfg:"enable-persistent-ips"`
+	EnableDNSNameResolver        bool `gcfg:"enable-dns-name-resolver"`
+	EnableServiceTemplateSupport bool `gcfg:"enable-svc-template-support"`
+	EnableObservability          bool `gcfg:"enable-observability"`
+	EnableNetworkQoS             bool `gcfg:"enable-network-qos"`
+	AllowICMPNetworkPolicy       bool `gcfg:"allow-icmp-network-policy"`
 	// DisableKubevirtLiveMigration turns off KubeVirt live migration on all
 	// networks. A migration is recognized from pod annotations and labels, so
 	// anyone who can create pods in a namespace can claim to be the migration
@@ -1395,6 +1404,12 @@ var OVNK8sFeatureFlags = []cli.Flag{
 		Usage:       "Use stateless network policy feature with ovn-kubernetes.",
 		Destination: &cliConfig.OVNKubernetesFeature.EnableStatelessNetPol,
 		Value:       OVNKubernetesFeature.EnableStatelessNetPol,
+	},
+	&cli.BoolFlag{
+		Name:        "enable-stateless-mgmt-port-acl",
+		Usage:       "Provision the per-node management-port ACLs stateless (allow-stateless instead of allow-related, plus a companion reply allow) so node switches stay stateless without conntrack.",
+		Destination: &cliConfig.OVNKubernetesFeature.EnableStatelessMgmtPortACL,
+		Value:       OVNKubernetesFeature.EnableStatelessMgmtPortACL,
 	},
 	&cli.BoolFlag{
 		Name:        "allow-icmp-network-policy",

@@ -6,6 +6,7 @@ package ovn
 import (
 	"context"
 	"fmt"
+	"net"
 	"strings"
 
 	nettypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
@@ -135,6 +136,122 @@ var _ = Describe("UDN Isolation", func() {
 			}
 			Expect(found).To(BeTrue(), "expected ACL with name=%s dir=%s not found", def.newName, def.dir)
 		}
+	})
+
+	// buildExpectedUDNIsolationACLs mirrors the ACL set setupUDNACLs provisions
+	// on the secondary pods port group: stateful from-host ACL and no companion
+	// when stateless is false, allow-stateless from-host ACL plus the companion
+	// reply allow when stateless is true.
+	buildExpectedUDNIsolationACLs := func(fakeController *DefaultNetworkController, pgName string, mgmtIP string, stateless bool) []*nbdb.ACL {
+		build := func(name string, dir libovsdbutil.ACLDirection, priority int, match string,
+			action nbdb.ACLAction, applyDir libovsdbutil.ACLPipelineType) *nbdb.ACL {
+			dbIDs := fakeController.getUDNACLDbIDs(name, dir)
+			acl := libovsdbutil.BuildACL(dbIDs, priority, match, action, nil, applyDir, isolationTier)
+			acl.UUID = dbIDs.String() + "-UUID"
+			return acl
+		}
+		ingressAllowAction := nbdb.ACLActionAllowRelated
+		if stateless {
+			ingressAllowAction = nbdb.ACLActionAllowStateless
+		}
+		acls := []*nbdb.ACL{
+			build(denyPrimaryUDNACL, libovsdbutil.ACLEgress, types.PrimaryUDNDenyPriority,
+				libovsdbutil.GetACLMatch(pgName, "", libovsdbutil.ACLEgress), nbdb.ACLActionDrop, libovsdbutil.LportEgress),
+			build(allowHostARPACL, libovsdbutil.ACLEgress, types.PrimaryUDNAllowPriority,
+				libovsdbutil.GetACLMatch(pgName, fmt.Sprintf("(( arp && arp.tpa == %s ))", mgmtIP), libovsdbutil.ACLEgress),
+				nbdb.ACLActionAllow, libovsdbutil.LportEgress),
+			build(allowHostARPACL, libovsdbutil.ACLIngress, types.PrimaryUDNAllowPriority,
+				libovsdbutil.GetACLMatch(pgName, fmt.Sprintf("(( arp && arp.spa == %s ))", mgmtIP), libovsdbutil.ACLIngress),
+				nbdb.ACLActionAllow, libovsdbutil.LportIngress),
+			build(denyPrimaryUDNACL, libovsdbutil.ACLIngress, types.PrimaryUDNDenyPriority,
+				libovsdbutil.GetACLMatch(pgName, "", libovsdbutil.ACLIngress), nbdb.ACLActionDrop, libovsdbutil.LportIngress),
+			build(allowHostPrimaryUDNACL, libovsdbutil.ACLIngress, types.PrimaryUDNAllowPriority,
+				libovsdbutil.GetACLMatch(pgName, fmt.Sprintf("(ip4.src==%s)", mgmtIP), libovsdbutil.ACLIngress),
+				ingressAllowAction, libovsdbutil.LportIngress),
+		}
+		if stateless {
+			acls = append(acls, build(allowHostPrimaryUDNReply, libovsdbutil.ACLEgress, types.PrimaryUDNAllowPriority,
+				libovsdbutil.GetACLMatch(pgName, fmt.Sprintf("(ip4.dst==%s)", mgmtIP), libovsdbutil.ACLEgress),
+				nbdb.ACLActionAllowStateless, libovsdbutil.LportEgress))
+		}
+		return acls
+	}
+
+	It("provisions the from-host ACL stateless with a companion reply allow when the gate is enabled", func() {
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+		config.OVNKubernetesFeature.EnableStatelessMgmtPortACL = true
+		DeferCleanup(func() {
+			config.OVNKubernetesFeature.EnableStatelessMgmtPortACL = false
+		})
+		fakeController := getFakeController(types.DefaultNetworkControllerName)
+
+		pgIDs := fakeController.getSecondaryPodsPortGroupDbIDs()
+		pgName := libovsdbutil.GetPortGroupName(pgIDs)
+		// the port group must pre-exist: setupUDNACLs does not create it itself
+		pg := libovsdbutil.BuildPortGroup(pgIDs, nil, nil)
+
+		nbClient, nbCleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{
+			NBData: []libovsdbtest.TestData{pg},
+		}, nil)
+		Expect(err).NotTo(HaveOccurred())
+		defer nbCleanup.Cleanup()
+		fakeController.nbClient = nbClient
+
+		mgmtIP := "192.168.10.10"
+		Expect(fakeController.setupUDNACLs([]net.IP{net.ParseIP(mgmtIP)})).To(Succeed())
+
+		expectedACLs := buildExpectedUDNIsolationACLs(fakeController, pgName, mgmtIP, true)
+		for _, acl := range expectedACLs {
+			pg.ACLs = append(pg.ACLs, acl.UUID)
+		}
+		pg.UUID = pgIDs.String() + "-UUID"
+		expectedData := []libovsdbtest.TestData{pg}
+		for _, acl := range expectedACLs {
+			expectedData = append(expectedData, acl)
+		}
+		Expect(nbClient).To(libovsdbtest.HaveData(expectedData...))
+	})
+
+	It("keeps the from-host ACL stateful and removes the companion reply allow when the gate is disabled", func() {
+		// rollback path: while the gate was enabled, the port group carried an
+		// allow-stateless from-host ACL and its companion reply allow; with the
+		// gate disabled, re-running setupUDNACLs must revert the action in place
+		// and remove the companion from the port group (deleting the row).
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+		config.OVNKubernetesFeature.EnableStatelessMgmtPortACL = false
+		fakeController := getFakeController(types.DefaultNetworkControllerName)
+
+		pgIDs := fakeController.getSecondaryPodsPortGroupDbIDs()
+		pgName := libovsdbutil.GetPortGroupName(pgIDs)
+
+		mgmtIP := "192.168.10.10"
+		seedACLs := buildExpectedUDNIsolationACLs(fakeController, pgName, mgmtIP, true)
+		pg := libovsdbutil.BuildPortGroup(pgIDs, nil, seedACLs)
+		pg.UUID = pgIDs.String() + "-UUID"
+
+		nbData := []libovsdbtest.TestData{pg}
+		for _, acl := range seedACLs {
+			nbData = append(nbData, acl)
+		}
+		nbClient, nbCleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{
+			NBData: nbData,
+		}, nil)
+		Expect(err).NotTo(HaveOccurred())
+		defer nbCleanup.Cleanup()
+		fakeController.nbClient = nbClient
+
+		Expect(fakeController.setupUDNACLs([]net.IP{net.ParseIP(mgmtIP)})).To(Succeed())
+
+		expectedACLs := buildExpectedUDNIsolationACLs(fakeController, pgName, mgmtIP, false)
+		expectedPg := libovsdbutil.BuildPortGroup(pgIDs, nil, expectedACLs)
+		expectedPg.UUID = pg.UUID
+		expectedData := []libovsdbtest.TestData{expectedPg}
+		for _, acl := range expectedACLs {
+			expectedData = append(expectedData, acl)
+		}
+		Expect(nbClient).To(libovsdbtest.HaveData(expectedData...))
 	})
 
 	Describe("ConfigureAdvertisedNetworkIsolation", func() {

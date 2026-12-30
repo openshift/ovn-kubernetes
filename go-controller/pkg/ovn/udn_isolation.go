@@ -31,9 +31,10 @@ import (
 const (
 	// UDN ACL names, should be unique across all controllers
 	// Default network-only ACLs:
-	allowHostARPACL        = "AllowHostARPPrimaryUDN"
-	allowHostPrimaryUDNACL = "AllowHostPrimaryUDN"
-	denyPrimaryUDNACL      = "DenyPrimaryUDN"
+	allowHostARPACL          = "AllowHostARPPrimaryUDN"
+	allowHostPrimaryUDNACL   = "AllowHostPrimaryUDN"
+	allowHostPrimaryUDNReply = "AllowHostPrimaryUDNReply"
+	denyPrimaryUDNACL        = "DenyPrimaryUDN"
 	// OpenPortACLPrefix is used to build per-pod ACLs, pod name should be added to the prefix to build a unique name
 	OpenPortACLPrefix = "OpenPort-"
 	// the same tier is used for all UDN isolation ACLs
@@ -77,7 +78,10 @@ func (oc *DefaultNetworkController) setupUDNACLs(mgmtPortIPs []net.IP) error {
 	}
 	// Now add ACLs to limit non-primary pods traffic to only allow kubelet probes
 	// - egress+ingress -> allow ARP to/from mgmtPort
-	// - ingress -> allow-related all from mgmtPort
+	// - ingress -> allow-related all from mgmtPort (allow-stateless when the
+	//   stateless management-port ACL gate is enabled, plus an explicit egress
+	//   reply allow below, since the tier-0 egress deny would drop replies that
+	//   no longer ride conntrack-permitted traffic)
 	// - egress+ingress -> deny everything else
 	pgName := libovsdbutil.GetPortGroupName(pgIDs)
 	egressDenyIDs := oc.getUDNACLDbIDs(denyPrimaryUDNACL, libovsdbutil.ACLEgress)
@@ -107,6 +111,25 @@ func (oc *DefaultNetworkController) setupUDNACLs(mgmtPortIPs []net.IP) error {
 		return match
 	}
 
+	// getIPMatch builds the management-port IP match for the given direction:
+	// "src" for traffic from the node, "dst" for replies to it.
+	getIPMatch := func(direction string) string {
+		match := "("
+		for i, mgmtPortIP := range mgmtPortIPs {
+			ipFamily := "ip4"
+			if utilnet.IsIPv6(mgmtPortIP) {
+				ipFamily = "ip6"
+			}
+			ipMatch := fmt.Sprintf("%s.%s==%s", ipFamily, direction, mgmtPortIP.String())
+			if i > 0 {
+				match += " || "
+			}
+			match += ipMatch
+		}
+		match += ")"
+		return match
+	}
+
 	egressARPIDs := oc.getUDNACLDbIDs(allowHostARPACL, libovsdbutil.ACLEgress)
 	match = libovsdbutil.GetACLMatch(pgName, getARPMatch(libovsdbutil.ACLEgress), libovsdbutil.ACLEgress)
 	egressARPACL := libovsdbutil.BuildACL(egressARPIDs, types.PrimaryUDNAllowPriority, match, nbdb.ACLActionAllow,
@@ -123,35 +146,67 @@ func (oc *DefaultNetworkController) setupUDNACLs(mgmtPortIPs []net.IP) error {
 		nil, libovsdbutil.LportIngress, isolationTier)
 
 	ingressAllowIDs := oc.getUDNACLDbIDs(allowHostPrimaryUDNACL, libovsdbutil.ACLIngress)
-	match = "("
-	for i, mgmtPortIP := range mgmtPortIPs {
-		ipFamily := "ip4"
-		if utilnet.IsIPv6(mgmtPortIP) {
-			ipFamily = "ip6"
-		}
-		ipMatch := fmt.Sprintf("%s.src==%s", ipFamily, mgmtPortIP.String())
-		if i > 0 {
-			match += " || "
-		}
-		match += ipMatch
+	match = libovsdbutil.GetACLMatch(pgName, getIPMatch("src"), libovsdbutil.ACLIngress)
+	// Follow the verb selection of the node-switch management-port ACL
+	// (addAllowACLFromNode): stateful allow-related by default, stateless
+	// when the feature gate is enabled, so primary UDN pods do not keep the
+	// node switch stateful.
+	ingressAllowAction := nbdb.ACLActionAllowRelated
+	if config.OVNKubernetesFeature.EnableStatelessMgmtPortACL {
+		ingressAllowAction = nbdb.ACLActionAllowStateless
 	}
-	match += ")"
-	match = libovsdbutil.GetACLMatch(pgName, match, libovsdbutil.ACLIngress)
-	ingressAllowACL := libovsdbutil.BuildACL(ingressAllowIDs, types.PrimaryUDNAllowPriority, match, nbdb.ACLActionAllowRelated,
+	ingressAllowACL := libovsdbutil.BuildACL(ingressAllowIDs, types.PrimaryUDNAllowPriority, match, ingressAllowAction,
 		nil, libovsdbutil.LportIngress, isolationTier)
 
-	ops, err := libovsdbops.CreateOrUpdateACLsOps(oc.nbClient, nil, oc.GetSamplingConfig(), egressDenyACL, egressARPACL, ingressARPACL, ingressDenyACL, ingressAllowACL)
+	udnACLs := []*nbdb.ACL{egressDenyACL, egressARPACL, ingressARPACL, ingressDenyACL, ingressAllowACL}
+	if config.OVNKubernetesFeature.EnableStatelessMgmtPortACL {
+		// Companion reply allow: without conntrack-permitted traffic, the
+		// reply to a node->pod flow (kubelet probe, node access) would hit
+		// the tier-0 egress deny above before the node switch's tier-2
+		// companion could allow it.
+		egressAllowIDs := oc.getUDNACLDbIDs(allowHostPrimaryUDNReply, libovsdbutil.ACLEgress)
+		match = libovsdbutil.GetACLMatch(pgName, getIPMatch("dst"), libovsdbutil.ACLEgress)
+		egressAllowACL := libovsdbutil.BuildACL(egressAllowIDs, types.PrimaryUDNAllowPriority, match,
+			nbdb.ACLActionAllowStateless, nil, libovsdbutil.LportEgress, isolationTier)
+		udnACLs = append(udnACLs, egressAllowACL)
+	} else if err := oc.deleteUDNReplyACL(pgName); err != nil {
+		// the gate is off: remove any companion reply ACL provisioned while
+		// it was on (rollback path); idempotent no-op otherwise.
+		return err
+	}
+
+	ops, err := libovsdbops.CreateOrUpdateACLsOps(oc.nbClient, nil, oc.GetSamplingConfig(), udnACLs...)
 	if err != nil {
 		return fmt.Errorf("failed to create or update UDN ACLs: %v", err)
 	}
 
-	ops, err = libovsdbops.AddACLsToPortGroupOps(oc.nbClient, ops, pgName, egressDenyACL, egressARPACL, ingressARPACL, ingressDenyACL, ingressAllowACL)
+	ops, err = libovsdbops.AddACLsToPortGroupOps(oc.nbClient, ops, pgName, udnACLs...)
 	if err != nil {
 		return fmt.Errorf("failed to add UDN ACLs to portGroup %s: %v", pgName, err)
 	}
 
 	_, err = libovsdbops.TransactAndCheck(oc.nbClient, ops)
 	return err
+}
+
+// deleteUDNReplyACL removes the companion reply-direction ACL provisioned on the
+// secondary pods port group while EnableStatelessMgmtPortACL was enabled.
+// Removing the ACL from the port group deletes the row, as it holds the only
+// reference.
+func (oc *DefaultNetworkController) deleteUDNReplyACL(pgName string) error {
+	p := libovsdbops.GetPredicate[*nbdb.ACL](
+		oc.getUDNACLDbIDs(allowHostPrimaryUDNReply, libovsdbutil.ACLEgress), nil)
+	staleACLs, err := libovsdbops.FindACLsWithPredicate(oc.nbClient, p)
+	if err != nil {
+		return fmt.Errorf("failed to find the UDN companion reply ACL: %v", err)
+	}
+	if len(staleACLs) == 0 {
+		return nil
+	}
+	if err := libovsdbops.DeleteACLsFromPortGroups(oc.nbClient, []string{pgName}, staleACLs...); err != nil {
+		return fmt.Errorf("failed to remove the UDN companion reply ACL %v from port group %s: %v", staleACLs, pgName, err)
+	}
+	return nil
 }
 
 func (oc *DefaultNetworkController) getSecondaryPodsPortGroupDbIDs() *libovsdbops.DbObjectIDs {

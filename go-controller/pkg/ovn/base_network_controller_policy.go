@@ -284,6 +284,14 @@ func getAllowFromNodeACLDbIDs(nodeName, mgmtPortIP, controller string) *libovsdb
 		})
 }
 
+func getAllowToNodeACLDbIDs(nodeName, mgmtPortIP, controller string) *libovsdbops.DbObjectIDs {
+	return libovsdbops.NewDbObjectIDs(libovsdbops.ACLNetpolNodeReply, controller,
+		map[libovsdbops.ExternalIDKey]string{
+			libovsdbops.ObjectNameKey: nodeName,
+			libovsdbops.IpKey:         mgmtPortIP,
+		})
+}
+
 // There is no delete function for this ACL type, because the ACL is applied on a node switch.
 // When the node is deleted, switch will be deleted by the node sync, and the dependent ACLs will be
 // garbage-collected.
@@ -294,17 +302,46 @@ func (bnc *BaseNetworkController) addAllowACLFromNode(switchName string, mgmtPor
 	}
 	match := fmt.Sprintf("%s.src==%s", ipFamily, mgmtPortIP.String())
 	dbIDs := getAllowFromNodeACLDbIDs(switchName, mgmtPortIP.String(), bnc.controllerName)
+	// Follow the verb-selection pattern of the netpol gress ACLs
+	// (gress_policy.go): stateful allow-related by default, stateless when
+	// the feature gate is enabled. A stateful management-port ACL makes the
+	// whole node switch stateful, so OVN northd routes every IP packet
+	// through conntrack (per-port zones + recirculation) even when no
+	// network policies exist.
+	action := nbdb.ACLActionAllowRelated
+	if config.OVNKubernetesFeature.EnableStatelessMgmtPortACL {
+		action = nbdb.ACLActionAllowStateless
+	}
 	nodeACL := libovsdbutil.BuildACLWithDefaultTier(dbIDs, types.DefaultAllowPriority, match,
-		nbdb.ACLActionAllowRelated, nil, libovsdbutil.LportIngress)
+		action, nil, libovsdbutil.LportIngress)
 
-	ops, err := libovsdbops.CreateOrUpdateACLsOps(bnc.nbClient, nil, bnc.GetSamplingConfig(), nodeACL)
-	if err != nil {
-		return fmt.Errorf("failed to create or update ACL %v: %v", nodeACL, err)
+	acls := []*nbdb.ACL{nodeACL}
+	if config.OVNKubernetesFeature.EnableStatelessMgmtPortACL {
+		// allow-stateless permits the node->pod direction without creating
+		// a conntrack entry, so the pod->node reply no longer matches the
+		// conntrack-permitted traffic that allow-related relied on
+		// (kubelet health probes, node access). Provision a companion
+		// reply-direction ACL (from-lport, ip.dst == management port IP)
+		// so the replies are allowed explicitly, still without conntrack.
+		replyMatch := fmt.Sprintf("%s.dst==%s", ipFamily, mgmtPortIP.String())
+		replyDbIDs := getAllowToNodeACLDbIDs(switchName, mgmtPortIP.String(), bnc.controllerName)
+		replyACL := libovsdbutil.BuildACLWithDefaultTier(replyDbIDs, types.DefaultAllowPriority,
+			replyMatch, nbdb.ACLActionAllowStateless, nil, libovsdbutil.LportEgress)
+		acls = append(acls, replyACL)
+	} else if err := bnc.deleteAllowToNodeACL(switchName, mgmtPortIP); err != nil {
+		// the gate is off: remove any companion reply ACL provisioned while
+		// it was on (rollback path); idempotent no-op otherwise.
+		return err
 	}
 
-	ops, err = libovsdbops.AddACLsToLogicalSwitchOps(bnc.nbClient, ops, switchName, nodeACL)
+	ops, err := libovsdbops.CreateOrUpdateACLsOps(bnc.nbClient, nil, bnc.GetSamplingConfig(), acls...)
 	if err != nil {
-		return fmt.Errorf("failed to add ACL %v to switch %s: %v", nodeACL, switchName, err)
+		return fmt.Errorf("failed to create or update ACL %v: %v", acls, err)
+	}
+
+	ops, err = libovsdbops.AddACLsToLogicalSwitchOps(bnc.nbClient, ops, switchName, acls...)
+	if err != nil {
+		return fmt.Errorf("failed to add ACLs %v to switch %s: %v", acls, switchName, err)
 	}
 
 	_, err = libovsdbops.TransactAndCheck(bnc.nbClient, ops)
@@ -312,6 +349,29 @@ func (bnc *BaseNetworkController) addAllowACLFromNode(switchName string, mgmtPor
 		return err
 	}
 
+	return nil
+}
+
+// deleteAllowToNodeACL removes the companion reply-direction ACL provisioned on
+// the node switch while EnableStatelessMgmtPortACL was enabled. Removing the ACL
+// from the switch deletes the row, as it holds the only reference.
+func (bnc *BaseNetworkController) deleteAllowToNodeACL(switchName string, mgmtPortIP net.IP) error {
+	p := libovsdbops.GetPredicate[*nbdb.ACL](
+		getAllowToNodeACLDbIDs(switchName, mgmtPortIP.String(), bnc.controllerName), nil)
+	staleACLs, err := libovsdbops.FindACLsWithPredicate(bnc.nbClient, p)
+	if err != nil {
+		return fmt.Errorf("failed to find the companion reply ACL for node %s: %v", switchName, err)
+	}
+	if len(staleACLs) == 0 {
+		return nil
+	}
+	// the companion ACL is only ever attached to this node's switch
+	swPredicate := func(sw *nbdb.LogicalSwitch) bool {
+		return sw.Name == switchName
+	}
+	if err := libovsdbops.RemoveACLsFromLogicalSwitchesWithPredicate(bnc.nbClient, swPredicate, staleACLs...); err != nil {
+		return fmt.Errorf("failed to remove the companion reply ACL %v from switch %s: %v", staleACLs, switchName, err)
+	}
 	return nil
 }
 
