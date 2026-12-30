@@ -3,6 +3,10 @@
 
 package kubevirt
 
+import (
+	"sigs.k8s.io/yaml"
+)
+
 type CloudInitNetworkData struct {
 	Version   int                          `json:"version,omitempty"`
 	Ethernets map[string]CloudInitEthernet `json:"ethernets,omitempty"`
@@ -10,9 +14,11 @@ type CloudInitNetworkData struct {
 }
 
 type CloudInitEthernet struct {
-	DHCP4     *bool    `json:"dhcp4,omitempty"`
-	DHCP6     *bool    `json:"dhcp6,omitempty"`
-	Addresses []string `json:"addresses,omitempty"`
+	DHCP4      *bool    `json:"dhcp4,omitempty"`
+	DHCP6      *bool    `json:"dhcp6,omitempty"`
+	Addresses  []string `json:"addresses,omitempty"`
+	SetName    *string  `json:"set-name,omitempty"`
+	MACAddress *string  `json:"macaddress,omitempty"`
 }
 
 type CloudInitBridge struct {
@@ -24,12 +30,32 @@ type CloudInitBridge struct {
 	Parameters map[string]any `json:"parameters,omitempty"`
 }
 
+func UplinkStaticIPsNetworkData(name, mac string, ips []string) (string, error) {
+	n := CloudInitNetworkData{
+		Version: 2,
+		Ethernets: map[string]CloudInitEthernet{
+			"id0": {
+				DHCP4:      new(false),
+				DHCP6:      new(false),
+				Addresses:  ips,
+				MACAddress: &mac,
+				SetName:    &name,
+			},
+		},
+	}
+	nd, err := yaml.Marshal(n)
+	if err != nil {
+		return "", err
+	}
+	return string(nd), nil
+}
+
 // UplinkLinuxBridgeNetworkData returns cloud-init network-data for creating linux-bridge
 // on top the given interface, with given MAC address and IP addresses.
 // This configuration is handy for testing OVN port security; MAC spoofed traffic,
 // simulating nested virtualization or NFV.
-func UplinkLinuxBridgeNetworkData(targetIface, bridgeIface, mac string, ips []string) CloudInitNetworkData {
-	return CloudInitNetworkData{
+func UplinkLinuxBridgeNetworkData(targetIface, bridgeIface, mac string, ips []string) (string, error) {
+	n := CloudInitNetworkData{
 		Version: 2,
 		Ethernets: map[string]CloudInitEthernet{
 			targetIface: {
@@ -51,4 +77,9 @@ func UplinkLinuxBridgeNetworkData(targetIface, bridgeIface, mac string, ips []st
 			},
 		},
 	}
+	nd, err := yaml.Marshal(n)
+	if err != nil {
+		return "", err
+	}
+	return string(nd), nil
 }
