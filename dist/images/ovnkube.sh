@@ -265,6 +265,8 @@ ovn_ipfix_cache_max_flows=${OVN_IPFIX_CACHE_MAX_FLOWS:-} \
 ovn_ipfix_cache_active_timeout=${OVN_IPFIX_CACHE_ACTIVE_TIMEOUT:-} \
 #OVN_STATELESS_NETPOL_ENABLE - enable stateless network policy for ovn-kubernetes
 ovn_stateless_netpol_enable=${OVN_STATELESS_NETPOL_ENABLE:-false}
+#OVN_STATELESS_MGMT_PORT_ACL_ENABLE - provision the management-port ACLs stateless (with companion reply ACL)
+ovn_stateless_mgmt_port_acl_enable=${OVN_STATELESS_MGMT_PORT_ACL_ENABLE:-false}
 #OVN_ENABLE_MULTI_EXTERNAL_GATEWAY - enable multi external gateway
 ovn_enable_multi_external_gateway=${OVN_ENABLE_MULTI_EXTERNAL_GATEWAY:-false}
 #OVN_ENABLE_OVNKUBE_IDENTITY - enable per node cert
@@ -1760,6 +1762,12 @@ ovnkube-controller-with-node() {
           ovn_stateless_netpol_enable_flag="--enable-stateless-netpol"
   fi
 
+  ovn_stateless_mgmt_port_acl_flag=
+  if [[ ${ovn_stateless_mgmt_port_acl_enable} == "true" ]]; then
+          ovn_stateless_mgmt_port_acl_flag="--enable-stateless-mgmt-port-acl"
+  fi
+  echo "ovn_stateless_mgmt_port_acl_flag=${ovn_stateless_mgmt_port_acl_flag}"
+
   dynamic_udn_allocation_flag=
   if [[ ${ovn_enable_dynamic_udn_allocation} == "true" ]]; then
     dynamic_udn_allocation_flag="--enable-dynamic-udn-allocation"
@@ -1808,6 +1816,7 @@ ovnkube-controller-with-node() {
     ${disable_forwarding_flag} \
     ${disable_pkt_mtu_check_flag} \
     ${disable_snat_multiple_gws_flag} \
+    ${ovn_stateless_mgmt_port_acl_flag} \
     ${egressfirewall_enabled_flag} \
     ${egress_interface} \
     ${egressip_enabled_flag} \
@@ -2538,11 +2547,17 @@ ovn-node() {
   fi
 
   echo "=============== ovn-node   --init-node"
+  ovn_stateless_mgmt_port_acl_flag=
+  if [[ ${ovn_stateless_mgmt_port_acl_enable} == "true" ]]; then
+          ovn_stateless_mgmt_port_acl_flag="--enable-stateless-mgmt-port-acl"
+  fi
+  echo "ovn_stateless_mgmt_port_acl_flag=${ovn_stateless_mgmt_port_acl_flag}"
   /usr/bin/ovnkube --init-node ${K8S_NODE} \
         ${anp_enabled_flag} \
         ${disable_forwarding_flag} \
         ${disable_pkt_mtu_check_flag} \
         ${disable_snat_multiple_gws_flag} \
+        ${ovn_stateless_mgmt_port_acl_flag} \
         ${egress_interface} \
         ${egressip_enabled_flag} \
         ${egressip_healthcheck_port_flag} \

@@ -590,6 +590,13 @@ type OVNKubernetesFeatureConfig struct {
 	// management-port ACL makes the whole node switch stateful, so OVN
 	// northd sends every IP packet through conntrack even when no network
 	// policies exist; the stateless verb removes that per-packet cost.
+	//
+	// Scope: only the management-port ACLs (and the UDN isolation from-host
+	// pair) change verb. Hairpin allow ACLs and NetworkPolicy ACLs remain
+	// allow-related by design: hairpin return traffic is NAT'd through the
+	// masquerade IP and requires conntrack, and statefulness is part of
+	// NetworkPolicy semantics. Switches carrying such ACLs stay stateful
+	// while the gate is on; see docs/features/stateless-mgmt-port-acl.md.
 	EnableStatelessMgmtPortACL   bool `gcfg:"enable-stateless-mgmt-port-acl"`
 	EnableMultiExternalGateway   bool `gcfg:"enable-multi-external-gateway"`
 	EnablePersistentIPs          bool `gcfg:"enable-persistent-ips"`

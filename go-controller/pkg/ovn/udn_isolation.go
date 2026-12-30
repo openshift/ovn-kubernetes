@@ -159,6 +159,11 @@ func (oc *DefaultNetworkController) setupUDNACLs(mgmtPortIPs []net.IP) error {
 		nil, libovsdbutil.LportIngress, isolationTier)
 
 	udnACLs := []*nbdb.ACL{egressDenyACL, egressARPACL, ingressARPACL, ingressDenyACL, ingressAllowACL}
+	// Any companion reply ACL left over from a previous run with the gate
+	// enabled; removed from the port group in the same transaction as the
+	// UDN ACL update below, so a failure leaves the existing stateless pair
+	// intact. Empty (and skipped) when none exists.
+	var staleReplyACLs []*nbdb.ACL
 	if config.OVNKubernetesFeature.EnableStatelessMgmtPortACL {
 		// Companion reply allow: without conntrack-permitted traffic, the
 		// reply to a node->pod flow (kubelet probe, node access) would hit
@@ -169,10 +174,16 @@ func (oc *DefaultNetworkController) setupUDNACLs(mgmtPortIPs []net.IP) error {
 		egressAllowACL := libovsdbutil.BuildACL(egressAllowIDs, types.PrimaryUDNAllowPriority, match,
 			nbdb.ACLActionAllowStateless, nil, libovsdbutil.LportEgress, isolationTier)
 		udnACLs = append(udnACLs, egressAllowACL)
-	} else if err := oc.deleteUDNReplyACL(pgName); err != nil {
-		// the gate is off: remove any companion reply ACL provisioned while
-		// it was on (rollback path); idempotent no-op otherwise.
-		return err
+	} else {
+		// the gate is off: find any companion reply ACL provisioned while it
+		// was on (rollback path); idempotent no-op otherwise.
+		p := libovsdbops.GetPredicate[*nbdb.ACL](
+			oc.getUDNACLDbIDs(allowHostPrimaryUDNReply, libovsdbutil.ACLEgress), nil)
+		var err error
+		staleReplyACLs, err = libovsdbops.FindACLsWithPredicate(oc.nbClient, p)
+		if err != nil {
+			return fmt.Errorf("failed to find the UDN companion reply ACL: %v", err)
+		}
 	}
 
 	ops, err := libovsdbops.CreateOrUpdateACLsOps(oc.nbClient, nil, oc.GetSamplingConfig(), udnACLs...)
@@ -185,28 +196,15 @@ func (oc *DefaultNetworkController) setupUDNACLs(mgmtPortIPs []net.IP) error {
 		return fmt.Errorf("failed to add UDN ACLs to portGroup %s: %v", pgName, err)
 	}
 
+	if len(staleReplyACLs) > 0 {
+		ops, err = libovsdbops.DeleteACLsFromPortGroupOps(oc.nbClient, ops, pgName, staleReplyACLs...)
+		if err != nil {
+			return fmt.Errorf("failed to remove the UDN companion reply ACL %v from portGroup %s: %v", staleReplyACLs, pgName, err)
+		}
+	}
+
 	_, err = libovsdbops.TransactAndCheck(oc.nbClient, ops)
 	return err
-}
-
-// deleteUDNReplyACL removes the companion reply-direction ACL provisioned on the
-// secondary pods port group while EnableStatelessMgmtPortACL was enabled.
-// Removing the ACL from the port group deletes the row, as it holds the only
-// reference.
-func (oc *DefaultNetworkController) deleteUDNReplyACL(pgName string) error {
-	p := libovsdbops.GetPredicate[*nbdb.ACL](
-		oc.getUDNACLDbIDs(allowHostPrimaryUDNReply, libovsdbutil.ACLEgress), nil)
-	staleACLs, err := libovsdbops.FindACLsWithPredicate(oc.nbClient, p)
-	if err != nil {
-		return fmt.Errorf("failed to find the UDN companion reply ACL: %v", err)
-	}
-	if len(staleACLs) == 0 {
-		return nil
-	}
-	if err := libovsdbops.DeleteACLsFromPortGroups(oc.nbClient, []string{pgName}, staleACLs...); err != nil {
-		return fmt.Errorf("failed to remove the UDN companion reply ACL %v from port group %s: %v", staleACLs, pgName, err)
-	}
-	return nil
 }
 
 func (oc *DefaultNetworkController) getSecondaryPodsPortGroupDbIDs() *libovsdbops.DbObjectIDs {
