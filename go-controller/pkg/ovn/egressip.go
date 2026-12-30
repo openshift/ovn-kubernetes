@@ -926,9 +926,12 @@ func (e *EgressIPController) addPodEgressIPAssignmentsWithLock(ni util.NetInfo, 
 // requires holding the podAssignmentMutex lock
 func (e *EgressIPController) addPodEgressIPAssignments(ni util.NetInfo, name string, statusAssignments []egressipv1.EgressIPStatusItem, mark util.EgressIPMark, pod *corev1.Pod) error {
 	podKey := getPodKey(pod)
-	// Ignore completed pods, host networked pods, pods not scheduled
+	// Ignore completed pods, host networked pods, pods not scheduled. During
+	// fast pod churn this is a normal, transient state that can be hit many
+	// times a second, so log it at a high verbosity instead of Info to avoid
+	// flooding the controller log.
 	if !util.PodNeedsSNAT(pod) {
-		klog.Infof("Pod %s is not in desired state, skipping egress ip assignment", podKey)
+		klog.V(5).Infof("Pod %s is not in desired state, skipping egress ip assignment", podKey)
 		return nil
 	}
 	// If statusAssignments is empty just return, not doing this will delete the
@@ -944,10 +947,25 @@ func (e *EgressIPController) addPodEgressIPAssignments(ni util.NetInfo, name str
 	}
 	podIPNets, err := e.getPodIPs(ni, pod, nadKey)
 	if err != nil {
+		// A scheduled pod whose logical port has not been set up yet does not
+		// have its IPs annotated. During fast pod churn ovnkube-controller can
+		// observe the pod before its IPs are known; this is expected and
+		// temporary. Defer quietly instead of erroring: EgressIPPodType updates
+		// always re-run this handler, so the pod is reprocessed once its IP
+		// annotation is added, without spamming the log or forcing a
+		// rate-limited retry.
+		if errors.Is(err, util.ErrNoPodIPFound) {
+			klog.V(5).Infof("Pod %s has no IPs assigned yet, deferring egress ip assignment until its IP is available", podKey)
+			return nil
+		}
 		return fmt.Errorf("failed to get pod %s/%s IPs: %v", pod.Namespace, pod.Name, err)
 	}
 	if len(podIPNets) == 0 {
-		return fmt.Errorf("failed to get pod ips for pod %s on network %s with NAD key %s", podKey, ni.GetNetworkName(), nadKey)
+		// Same transient situation as above for a local pod whose logical port
+		// is not in the cache yet (or is being torn down): wait for the next
+		// pod update rather than erroring.
+		klog.V(5).Infof("Pod %s has no IPs assigned yet, deferring egress ip assignment until its IP is available", podKey)
+		return nil
 	}
 	podIPs := make([]net.IP, 0, len(podIPNets))
 	for _, ipNet := range podIPNets {
@@ -4041,7 +4059,9 @@ func (e *EgressIPController) getPodIPs(ni util.NetInfo, pod *corev1.Pod, nadKey 
 		if ni.IsDefault() {
 			podIPNets, err := util.GetPodCIDRsWithFullMask(pod, ni, nil)
 			if err != nil {
-				return nil, fmt.Errorf("failed to get pod %s/%s IP: %v", pod.Namespace, pod.Name, err)
+				// Preserve the error chain (%w) so callers can detect the
+				// transient util.ErrNoPodIPFound condition with errors.Is.
+				return nil, fmt.Errorf("failed to get pod %s/%s IP: %w", pod.Namespace, pod.Name, err)
 			}
 			if len(podIPNets) == 0 {
 				return nil, fmt.Errorf("failed to get pod %s/%s IPs", pod.Namespace, pod.Name)

@@ -6,6 +6,7 @@ package ovn
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -124,6 +125,48 @@ var _ = ginkgo.Describe("EgressIP node locality", func() {
 		isLocal, loaded = controller.getNodeLocality("node1")
 		gomega.Expect(isLocal).To(gomega.BeFalse())
 		gomega.Expect(loaded).To(gomega.BeFalse())
+	})
+})
+
+var _ = ginkgo.Describe("EgressIP pod assignment for pods without IPs", func() {
+	const (
+		localNode  = "node1"
+		remoteNode = "node2"
+	)
+
+	// newScheduledPodWithoutIPs returns a pod that is scheduled on remoteNode
+	// but has no IPs anywhere (no OVN annotation and no status IPs). This mirrors
+	// the brief window during fast pod churn where ovnkube-controller observes a
+	// pod before its logical port has been set up and its IPs annotated.
+	newScheduledPodWithoutIPs := func() *corev1.Pod {
+		pod := ovntest.NewPod(eipNamespace, podName, remoteNode, "")
+		pod.Status.PodIP = ""
+		pod.Status.PodIPs = nil
+		return pod
+	}
+
+	ginkgo.It("getPodIPs preserves ErrNoPodIPFound so the transient no-IP case is detectable", func() {
+		controller := &EgressIPController{nodeName: localNode}
+		pod := newScheduledPodWithoutIPs()
+
+		_, err := controller.getPodIPs(&util.DefaultNetInfo{}, pod, types.DefaultNetworkName)
+		gomega.Expect(err).To(gomega.HaveOccurred())
+		// The sentinel must survive error wrapping (%w) so addPodEgressIPAssignments
+		// can tell this transient condition apart from a real failure.
+		gomega.Expect(errors.Is(err, util.ErrNoPodIPFound)).To(gomega.BeTrue())
+	})
+
+	ginkgo.It("addPodEgressIPAssignments defers quietly without error when a scheduled pod has no IPs yet", func() {
+		controller := &EgressIPController{nodeName: localNode}
+		pod := newScheduledPodWithoutIPs()
+		statusItems := []egressipv1.EgressIPStatusItem{{Node: localNode, EgressIP: "10.10.10.10"}}
+
+		// A pod with no IPs yet must not produce an error (which the retry
+		// framework would log at Error level and requeue). The assignment is
+		// deferred until the pod update that adds its IP annotation re-runs the
+		// handler.
+		err := controller.addPodEgressIPAssignments(&util.DefaultNetInfo{}, egressIPName, statusItems, util.EgressIPMark{}, pod)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	})
 })
 
