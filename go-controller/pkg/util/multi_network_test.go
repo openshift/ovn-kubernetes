@@ -6,6 +6,7 @@ package util
 import (
 	"fmt"
 	"net"
+	"slices"
 	"testing"
 
 	cnitypes "github.com/containernetworking/cni/pkg/types"
@@ -1988,6 +1989,20 @@ func TestSubnetOverlapCheck(t *testing.T) {
 			`,
 		},
 		{
+			desc: "excluded subnets matching the trailing join subnets should not panic",
+			inputNetAttachDefConfigSpec: `
+                {
+                    "name": "tenantred",
+                    "type": "ovn-k8s-cni-overlay",
+                    "topology": "layer2",
+                    "subnets": "10.200.0.0/16,fd00:200::/48",
+                    "excludeSubnets": "10.200.1.0/24,fd00:200:0:1::/64",
+                    "joinSubnet": "10.200.1.0/24,fd00:200:0:1::/64",
+                    "netAttachDefName": "ns1/nad1"
+                }
+			`,
+		},
+		{
 			desc: "return error when the network is not ovnk",
 			inputNetAttachDefConfigSpec: `
                 {
@@ -2133,6 +2148,158 @@ func TestValidateNetConfUplinkGatewayMode(t *testing.T) {
 	}
 }
 
+func TestValidateNetConfMACSecurityMode(t *testing.T) {
+	config.IPv4Mode = true
+	tests := []struct {
+		name               string
+		topology           string
+		role               string
+		subnets            string
+		allowPersistentIPs bool
+		macSecurityMode    string
+		expectedError      string
+	}{
+		// MAC spoof protection is enabled by default; when empty or unset, it should preserve the current behavior
+		{
+			name:            "empty is accepted. Preserve current behaviour - enable MAC spoof protection",
+			topology:        ovntypes.Layer2Topology,
+			role:            ovntypes.NetworkRoleSecondary,
+			macSecurityMode: "",
+		},
+		{
+			name:            "Enabled is accepted, undefined role",
+			topology:        ovntypes.Layer2Topology,
+			macSecurityMode: ovntypes.MACSecurityModeEnabled,
+		},
+		{
+			name:            "Enabled is accepted, primary network",
+			topology:        ovntypes.Layer2Topology,
+			role:            ovntypes.NetworkRolePrimary,
+			macSecurityMode: ovntypes.MACSecurityModeEnabled,
+			subnets:         "192.168.1.0/16",
+		},
+		{
+			name:            "Enabled is accepted, primary network",
+			topology:        ovntypes.Layer3Topology,
+			role:            ovntypes.NetworkRolePrimary,
+			macSecurityMode: ovntypes.MACSecurityModeEnabled,
+		},
+		{
+			name:            "Enabled is accepted, secondary network, L2",
+			topology:        ovntypes.Layer2Topology,
+			role:            ovntypes.NetworkRoleSecondary,
+			macSecurityMode: ovntypes.MACSecurityModeEnabled,
+		},
+		{
+			name:            "Enabled is accepted, secondary network, localnet",
+			topology:        ovntypes.LocalnetTopology,
+			role:            ovntypes.NetworkRoleSecondary,
+			macSecurityMode: ovntypes.MACSecurityModeEnabled,
+		},
+		{
+			name:            "Enabled is accepted, secondary network, L3",
+			topology:        ovntypes.Layer3Topology,
+			role:            ovntypes.NetworkRoleSecondary,
+			macSecurityMode: ovntypes.MACSecurityModeEnabled,
+		},
+		//  MAC spoof protection disabled support secondary layer2 or localnet, ipamless, networks
+		{
+			name:            "Disabled on layer2 secondary network is accepted",
+			topology:        ovntypes.Layer2Topology,
+			role:            ovntypes.NetworkRoleSecondary,
+			macSecurityMode: ovntypes.MACSecurityModeDisabled,
+		},
+		{
+			name:            "Disabled on localnet secondary network is accepted",
+			topology:        ovntypes.LocalnetTopology,
+			role:            ovntypes.NetworkRoleSecondary,
+			macSecurityMode: ovntypes.MACSecurityModeDisabled,
+		},
+		{
+			name:            "invalid value is rejected",
+			topology:        ovntypes.Layer2Topology,
+			role:            ovntypes.NetworkRoleSecondary,
+			macSecurityMode: "maybe",
+			expectedError:   "invalid MAC security mode: invalid value, must be one of: [enabled disabled]",
+		},
+		{
+			name:            "Disabled on primary network is rejected",
+			topology:        ovntypes.Layer2Topology,
+			role:            ovntypes.NetworkRolePrimary,
+			macSecurityMode: ovntypes.MACSecurityModeDisabled,
+			expectedError:   "invalid MAC security mode: only supported on secondary networks",
+		},
+		{
+			name:            "Disabled on layer3 topology is rejected",
+			topology:        ovntypes.Layer3Topology,
+			role:            ovntypes.NetworkRoleSecondary,
+			macSecurityMode: ovntypes.MACSecurityModeDisabled,
+			expectedError:   "invalid MAC security mode: unsupported topology, must be one of [layer2 localnet]",
+		},
+		{
+			name:            "Disabled when IPAM is enabled, subnets are set, is rejected",
+			topology:        ovntypes.Layer2Topology,
+			role:            ovntypes.NetworkRoleSecondary,
+			subnets:         "192.168.1.0/24",
+			macSecurityMode: ovntypes.MACSecurityModeDisabled,
+			expectedError:   "invalid MAC security mode: cannot be used when IPAM is enabled (subnets are specified)",
+		},
+		{
+			name:               "Disabled when IPAM features are set, allowPersistentIPs is set, is rejected",
+			topology:           ovntypes.Layer2Topology,
+			role:               ovntypes.NetworkRoleSecondary,
+			allowPersistentIPs: true,
+			macSecurityMode:    ovntypes.MACSecurityModeDisabled,
+			expectedError:      "allowPersistentIPs requires OVN-Kubernetes-managed IPAM (the subnets attribute must be set)",
+		},
+		{
+			name:               "Disabled when IPAM features are set, subnets & allowPersistentIPs are set, is rejected",
+			topology:           ovntypes.Layer2Topology,
+			role:               ovntypes.NetworkRoleSecondary,
+			subnets:            "192.168.1.0/24",
+			allowPersistentIPs: true,
+			macSecurityMode:    ovntypes.MACSecurityModeDisabled,
+			expectedError:      "invalid MAC security mode: cannot be used when IPAM is enabled (subnets are specified)",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			nadName := "myns/mynetwork"
+			netconf := &ovncnitypes.NetConf{
+				NetConf: cnitypes.NetConf{
+					Name: "mynetwork",
+				},
+				NADName:            nadName,
+				Topology:           test.topology,
+				Role:               test.role,
+				Subnets:            test.subnets,
+				AllowPersistentIPs: test.allowPersistentIPs,
+				MACSecurityMode:    test.macSecurityMode,
+			}
+
+			err := ValidateNetConf(nadName, netconf)
+			if test.expectedError != "" {
+				g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(test.expectedError)))
+			} else {
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+			}
+		})
+	}
+}
+
+func TestDefaultNetInfoMACSecurityMode(t *testing.T) {
+	g := gomega.NewWithT(t)
+	g.Expect((&DefaultNetInfo{}).MACSecurityMode()).To(gomega.Equal(ovntypes.MACSecurityModeEnabled),
+		"default network should always report MAC security as enabled")
+}
+
+func TestUDNNetInfoMACSecurityMode(t *testing.T) {
+	g := gomega.NewWithT(t)
+	g.Expect((&userDefinedNetInfo{}).MACSecurityMode()).To(gomega.Equal(ovntypes.MACSecurityModeEnabled),
+		"when mac-security-mode unset, udn network should report its enabled")
+}
+
 func TestNewNetInfo(t *testing.T) {
 	type testConfig struct {
 		desc          string
@@ -2253,6 +2420,60 @@ func TestAreNetworksCompatible(t *testing.T) {
 			expectedResult:         true,
 			expectationDescription: "unchanged ipam.type must not force a recreate",
 		},
+		{
+			desc:           "macSecurityMode, unchanged is compatible (enabled)",
+			aNetwork:       &userDefinedNetInfo{macSecurityMode: "enabled"},
+			anotherNetwork: &userDefinedNetInfo{macSecurityMode: "enabled"},
+			expectedResult: true,
+		},
+		{
+			desc:           "macSecurityMode, unchanged is compatible (implicitly enabled)",
+			aNetwork:       &userDefinedNetInfo{macSecurityMode: ""},
+			anotherNetwork: &userDefinedNetInfo{macSecurityMode: ""},
+			expectedResult: true,
+		},
+		{
+			desc:           "macSecurityMode, unchanged is compatible (disabled)",
+			aNetwork:       &userDefinedNetInfo{macSecurityMode: "disabled"},
+			anotherNetwork: &userDefinedNetInfo{macSecurityMode: "disabled"},
+			expectedResult: true,
+		},
+		{
+			desc:           "macSecurityMode, unchanged is compatible (implicit to explicit enabled)",
+			aNetwork:       &userDefinedNetInfo{macSecurityMode: ""},
+			anotherNetwork: &userDefinedNetInfo{macSecurityMode: "enabled"},
+			expectedResult: true,
+		},
+		{
+			desc:           "macSecurityMode, unchanged is compatible (explicit to implicit enabled)",
+			aNetwork:       &userDefinedNetInfo{macSecurityMode: "enabled"},
+			anotherNetwork: &userDefinedNetInfo{macSecurityMode: ""},
+			expectedResult: true,
+		},
+		{
+			desc:           "macSecurityMode change is not compatible (enabled -> disabled)",
+			aNetwork:       &userDefinedNetInfo{macSecurityMode: "enabled"},
+			anotherNetwork: &userDefinedNetInfo{macSecurityMode: "disabled"},
+			expectedResult: false,
+		},
+		{
+			desc:           "macSecurityMode change is not compatible (implicit enabled -> disabled)",
+			aNetwork:       &userDefinedNetInfo{macSecurityMode: ""},
+			anotherNetwork: &userDefinedNetInfo{macSecurityMode: "disabled"},
+			expectedResult: false,
+		},
+		{
+			desc:           "macSecurityMode change is not compatible (disabled -> implicit enabled)",
+			aNetwork:       &userDefinedNetInfo{macSecurityMode: "disabled"},
+			anotherNetwork: &userDefinedNetInfo{macSecurityMode: ""},
+			expectedResult: false,
+		},
+		{
+			desc:           "macSecurityMode change is not compatible (disabled -> enabled)",
+			aNetwork:       &userDefinedNetInfo{macSecurityMode: "disabled"},
+			anotherNetwork: &userDefinedNetInfo{macSecurityMode: "enabled"},
+			expectedResult: false,
+		},
 	}
 
 	for _, test := range tests {
@@ -2263,6 +2484,56 @@ func TestAreNetworksCompatible(t *testing.T) {
 				test.expectationDescription,
 			)
 		})
+	}
+}
+
+func TestNetworkSubnetReconciliation(t *testing.T) {
+	const (
+		podSubnetV4 = "10.128.0.0/16"
+		podSubnetV6 = "fd00:10::/48"
+		otherSubnet = "10.129.0.0/16"
+	)
+	v4 := config.CIDRNetworkEntry{CIDR: ovntest.MustParseIPNet(podSubnetV4), HostSubnetLength: 24}
+	v6 := config.CIDRNetworkEntry{CIDR: ovntest.MustParseIPNet(podSubnetV6), HostSubnetLength: 64}
+	other := config.CIDRNetworkEntry{CIDR: ovntest.MustParseIPNet(otherSubnet), HostSubnetLength: 24}
+	differentHostLength := config.CIDRNetworkEntry{CIDR: v4.CIDR, HostSubnetLength: 25}
+	v4Mapped := config.CIDRNetworkEntry{
+		CIDR: &net.IPNet{IP: v4.CIDR.IP.To16(), Mask: v4.CIDR.Mask}, HostSubnetLength: 24,
+	}
+	tests := []struct {
+		name        string
+		left, right []config.CIDRNetworkEntry
+		equal       bool
+	}{
+		{name: "nil", equal: true},
+		{name: "empty", left: []config.CIDRNetworkEntry{}, right: []config.CIDRNetworkEntry{}, equal: true},
+		{name: "nil versus empty", right: []config.CIDRNetworkEntry{}},
+		{name: "same subnet", left: []config.CIDRNetworkEntry{v4}, right: []config.CIDRNetworkEntry{v4}, equal: true},
+		{name: "IPv4 representation", left: []config.CIDRNetworkEntry{v4}, right: []config.CIDRNetworkEntry{v4Mapped}, equal: true},
+		{name: "different subnet", left: []config.CIDRNetworkEntry{v4}, right: []config.CIDRNetworkEntry{other}},
+		{name: "different host prefix", left: []config.CIDRNetworkEntry{v4}, right: []config.CIDRNetworkEntry{differentHostLength}},
+		{name: "added subnet", left: []config.CIDRNetworkEntry{v4}, right: []config.CIDRNetworkEntry{v4, v6}},
+		{name: "reordered subnets", left: []config.CIDRNetworkEntry{v4, v6}, right: []config.CIDRNetworkEntry{v6, v4}, equal: true},
+	}
+	for _, topology := range []string{ovntypes.Layer2Topology, ovntypes.Layer3Topology, ovntypes.LocalnetTopology} {
+		for _, tt := range tests {
+			t.Run(topology+"/"+tt.name, func(t *testing.T) {
+				g := gomega.NewWithT(t)
+				left := &userDefinedNetInfo{topology: topology, mutableNetInfo: mutableNetInfo{subnets: tt.left}}
+				right := &userDefinedNetInfo{topology: topology, mutableNetInfo: mutableNetInfo{subnets: tt.right}}
+				leftBefore, rightBefore := slices.Clone(tt.left), slices.Clone(tt.right)
+				// Layer3 permits subnet changes (additions only, enforced by the
+				// CRD), and Subnets() normalizes an empty slice to nil, so a nil
+				// and an empty subnet list also compare compatible.
+				compatible := tt.equal || topology == ovntypes.Layer3Topology || len(tt.left) == 0 && len(tt.right) == 0
+				g.Expect(AreNetworksCompatible(left, right)).To(gomega.Equal(compatible),
+					"subnet compatibility must preserve the topology's update rules")
+				g.Expect(DoesNetworkNeedReconciliation(left, right)).To(gomega.Equal(!tt.equal),
+					"only changes in subnet values or duplicate counts should require reconciliation")
+				g.Expect(left.subnets).To(gomega.Equal(leftBefore), "comparison must not reorder the current network's subnets")
+				g.Expect(right.subnets).To(gomega.Equal(rightBefore), "comparison must not reorder the desired network's subnets")
+			})
+		}
 	}
 }
 

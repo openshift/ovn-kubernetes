@@ -6,6 +6,9 @@ package types
 import "time"
 
 const (
+	// ManagedBGPConfigurationName identifies the shared full-mesh BGP template.
+	ManagedBGPConfigurationName = "ovnk-managed-bgp"
+
 	// Default network name
 	DefaultNetworkName           = "default"
 	DefaultNetworkControllerName = "default-network-controller"
@@ -135,7 +138,6 @@ const (
 	MGMTPortPolicyPriority                = "1005"
 	NodeSubnetPolicyPriority              = "1004"
 	InterNodePolicyPriority               = "1003"
-	UDNHostCIDRPolicyPriority             = "99"
 	HybridOverlaySubnetPriority           = 1002
 	HybridOverlayReroutePriority          = 501
 	DefaultNoRereoutePriority             = 102
@@ -231,6 +233,17 @@ const (
 	OvnK8sTopoAnno            = OvnK8sPrefix + "/" + "topology-version"
 	OvnK8sSmallMTUTaintKey    = OvnK8sPrefix + "/" + "mtu-too-small"
 	OvnRouteAdvertisementsKey = OvnK8sPrefix + "/route-advertisements"
+	// OvnRouteAdvertisementsValidatedKey annotates a FRRConfiguration
+	// generated from input validated by the RouteAdvertisements controller
+	OvnRouteAdvertisementsValidatedKey = OvnK8sPrefix + "/route-advertisements-validated"
+
+	// OvnRouteAdvertisementsIntentKey annotates a NAD with what each applied
+	// RouteAdvertisements that advertises its pod network asks for: the target
+	// VRF and whether EgressIPs are advertised too. Nodes read this instead
+	// of the RouteAdvertisements itself.
+	OvnRouteAdvertisementsIntentKey = OvnK8sPrefix + "/route-advertisements-intent"
+	// OvnRouteAdvertisementsNodeKey labels generated configurations for node-scoped watches.
+	OvnRouteAdvertisementsNodeKey = OvnK8sPrefix + "/route-advertisements-node"
 
 	// name of the configmap used to synchronize status (e.g. watch for topology changes)
 	OvnK8sStatusCMName         = "control-plane-status"
@@ -331,6 +344,10 @@ const (
 	NetworkTransportNoOverlay = "no-overlay"
 	NetworkTransportEVPN      = "evpn"
 
+	// MAC security modes controls MAC spoof protection enforcement on a logical switch
+	MACSecurityModeEnabled  = "enabled"
+	MACSecurityModeDisabled = "disabled"
+
 	// NoOverlaySNATEnabled enables SNAT for outbound traffic
 	NoOverlaySNATEnabled = "enabled"
 	// NoOverlaySNATDisabled disables SNAT for outbound traffic
@@ -348,6 +365,13 @@ const (
 	// MaxLogicalPortTunnelKey is maximum tunnel key that can be requested for a
 	// Logical Switch or Router Port
 	MaxLogicalPortTunnelKey = 32767
+
+	// MinNodeID is 2 because ID 1 maps to the cluster router's join-switch IP.
+	MinNodeID = 2
+
+	// MaxNodeIDs is the highest node ID that can be allocated. Limited to the
+	// maximum number of nodes supported by k8s.
+	MaxNodeIDs = 5000
 
 	// InformerSyncTimeout is used when waiting for the initial informer cache sync
 	// (i.e. all existing objects should be listed by the informer).

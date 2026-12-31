@@ -31,6 +31,11 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/vswitchd"
 )
 
+// bridgeMappingsMutex protects the read-modify-write of the shared
+// ovn-bridge-mappings external ID. UDN gateways reconcile independently, so
+// different networks may add mappings concurrently.
+var bridgeMappingsMutex sync.Mutex
+
 // BridgeUDNConfiguration holds the patchport and ctMark
 // information for a given network
 type BridgeUDNConfiguration struct {
@@ -814,10 +819,17 @@ func getIntfName(ovsClient libovsdbclient.Client, gatewayIntf string) (string, e
 // bridgedGatewayNodeSetup enables forwarding on bridge interface, sets up the physical network name mappings for the bridge,
 // and returns an ifaceID created from the bridge name and the node name
 func bridgedGatewayNodeSetup(ovsClient libovsdbclient.Client, nodeName, bridgeName, physicalNetworkName string) (string, error) {
+	// the bridge mapping format is "physnet1:br1,physnet2:br2", so commas and colons are not allowed in the physical network name
+	if strings.ContainsAny(physicalNetworkName, ",:") {
+		return "", fmt.Errorf("invalid physical network name %q: cannot contain ',' or ':'", physicalNetworkName)
+	}
 	err := util.SetForwardingModeForInterface(bridgeName)
 	if err != nil {
 		return "", err
 	}
+
+	bridgeMappingsMutex.Lock()
+	defer bridgeMappingsMutex.Unlock()
 
 	// ovn-bridge-mappings maps a physical network name to a local ovs bridge
 	// that provides connectivity to that network. It is in the form of physnet1:br1,physnet2:br2.

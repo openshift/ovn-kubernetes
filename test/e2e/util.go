@@ -6,6 +6,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math/rand"
@@ -837,7 +838,7 @@ func ExecCommandInContainerWithFullOutput(f *framework.Framework, namespace, pod
 		CaptureStderr:      true,
 		PreserveWhitespace: false,
 	}
-	return e2epod.ExecWithOptions(f, options)
+	return e2epod.Exec(f.TContext(context.TODO()), options)
 }
 
 func assertACLLogs(targetNodeName string, policyNameRegex string, expectedACLVerdict string, expectedACLSeverity string) (bool, error) {
@@ -882,27 +883,39 @@ func getExternalContainerInterfaceIPsOnNetwork(containerName, networkName string
 // getExternalContainerInterfaceIPs returns IPv4 and IPv6 addresses configured
 // on the given interface inside the given external container. This is useful
 // for manually-configured interfaces like VLAN interfaces.
+// ipAddrInfo and ipAddrJSON replicate the relevant fields of the JSON output
+// of "ip -j addr show": one ipAddrJSON per link, one ipAddrInfo per address.
+type ipAddrInfo struct {
+	Family    string `json:"family"`
+	Local     string `json:"local"`
+	PrefixLen int    `json:"prefixlen"`
+	Scope     string `json:"scope"`
+}
+
+type ipAddrJSON struct {
+	AddrInfo []ipAddrInfo `json:"addr_info"`
+}
+
+// parseIPAddrJSON decodes the output of "ip -j addr show".
+func parseIPAddrJSON(out string) ([]ipAddrJSON, error) {
+	var parsed []ipAddrJSON
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		return nil, fmt.Errorf("failed to parse ip -j addr output: %w", err)
+	}
+	return parsed, nil
+}
+
 func getExternalContainerInterfaceIPs(containerName, ifaceName string) ([]string, []string, error) {
 	container := infraapi.ExternalContainer{Name: containerName}
-
-	// Replicates the relevant fields from the json output by "ip -j addr show"
-	type addrInfo struct {
-		Family string `json:"family"`
-		Local  string `json:"local"`
-		Scope  string `json:"scope"`
-	}
-	type ipAddrJSON struct {
-		AddrInfo []addrInfo `json:"addr_info"`
-	}
 
 	out, err := infraprovider.Get().ExecExternalContainerCommand(
 		container, []string{"ip", "-j", "addr", "show", "dev", ifaceName})
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to exec on container %q: %w", containerName, err)
 	}
-	var parsed []ipAddrJSON
-	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
-		return nil, nil, fmt.Errorf("failed to parse ip -j output: %w", err)
+	parsed, err := parseIPAddrJSON(out)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	var v4, v6 []string
@@ -1074,9 +1087,12 @@ func wrappedTestFramework(basename string) *framework.Framework {
 		nodes, err := f.ClientSet.CoreV1().Nodes().List(context.TODO(), metav1.ListOptions{})
 		framework.ExpectNoError(err)
 		for _, node := range nodes.Items {
-			// ensure e2e-dbs directory with test case exists
 			_, err = infraprovider.Get().ExecK8NodeCommand(node.Name, []string{"mkdir", "-p", logDir})
-			framework.ExpectNoError(err)
+			if errors.Is(err, infraapi.NotFound) {
+				framework.Logf("Skipping database collection for node %s: no backing container", node.Name)
+				continue
+			}
+			framework.ExpectNoError(err, "create database dump directory on node %s", node.Name)
 
 			// Loop through potential OVSDB db locations
 			for _, ovsdbLocation := range ovsdbLocations {
@@ -1353,6 +1369,15 @@ func isICMPNetworkPolicyBypassEnabled() bool {
 	ovnKubeNamespace := deploymentconfig.Get().OVNKubernetesNamespace()
 	val := getTemplateContainerEnv(ovnKubeNamespace, "daemonset/ovnkube-node", getNodeContainerName(), "OVN_ALLOW_ICMP_NETPOL")
 	return val == "true"
+}
+
+// isUnprivilegedMode reports whether ovnkube-node runs without privileged: true.
+// Kubelet probes to primary UDN pods are not supported in that mode, see
+// UDNKubeletProbesNotSupported.
+func isUnprivilegedMode() bool {
+	ovnKubeNamespace := deploymentconfig.Get().OVNKubernetesNamespace()
+	val := getTemplateContainerEnv(ovnKubeNamespace, "daemonset/ovnkube-node", getNodeContainerName(), "OVN_UNPRIVILEGED_MODE")
+	return val == "yes"
 }
 
 func isLocalGWModeEnabled() bool {
@@ -1647,8 +1672,8 @@ func waitForPodNotFoundInNamespace(ctx context.Context, c kubernetes.Interface, 
 	return nil
 }
 
-func isDefaultNetworkAdvertised() bool {
-	podNetworkValue, err := e2ekubectl.RunKubectl("default", "get", "ra", "default", "--template={{index .spec.advertisements 0}}")
+func isDefaultNetworkAdvertised(routeAdvertisementName string) bool {
+	podNetworkValue, err := e2ekubectl.RunKubectl("default", "get", "ra", routeAdvertisementName, "--template={{index .spec.advertisements 0}}")
 	if err != nil {
 		return false
 	}

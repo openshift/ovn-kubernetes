@@ -4,6 +4,7 @@
 package ovn
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -19,7 +20,6 @@ import (
 	hotypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/hybrid-overlay/pkg/types"
 	houtil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/hybrid-overlay/pkg/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
-	nodecontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controllers/node"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/generator/udn"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kube"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
@@ -307,7 +307,7 @@ func (oc *DefaultNetworkController) syncNodesPeriodic() {
 // watchNodes() will be called for all existing nodes at startup anyway.
 // Note that this list will include the 'join' cluster switch, which we
 // do not want to delete.
-func (oc *DefaultNetworkController) syncNodes(kNodes []interface{}) error {
+func (oc *DefaultNetworkController) syncNodes(_ context.Context, kNodes []interface{}) error {
 	foundNodes := sets.New[string]()
 	var localNode *corev1.Node
 	remoteZoneNodes := make([]*corev1.Node, 0, len(kNodes))
@@ -528,7 +528,7 @@ func nodeNeedsSync(syncs *nodeSyncs) bool {
 		syncs.syncReroute
 }
 
-func (oc *DefaultNetworkController) addUpdateLocalNodeEvent(node *corev1.Node, nSyncs *nodeSyncs) error {
+func (oc *DefaultNetworkController) addUpdateLocalNodeEvent(_ context.Context, node *corev1.Node, nSyncs *nodeSyncs) error {
 	var hostSubnets []*net.IPNet
 	var errs []error
 	var err error
@@ -860,7 +860,6 @@ func (oc *DefaultNetworkController) newGatewayManager(nodeName string) *GatewayM
 		oc.nbClient,
 		oc.GetNetInfo(),
 		oc.watchFactory,
-		nodecontroller.NewNodeAnnotationCache(),
 		oc.addressSetManager,
 		oc.gatewayOptions()...,
 	)

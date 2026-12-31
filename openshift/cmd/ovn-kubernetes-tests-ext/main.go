@@ -46,9 +46,11 @@ var ocpInfra *ocpinfraprovider.OpenshiftInfraProvider
 
 const (
 	// Feature labels used for test categorization and filtering
-	featureLabelEVPN                = "Feature:EVPN"
-	featureLabelNetworkSegmentation = "Feature:NetworkSegmentation"
-	featureLabelEgressIP            = "Feature:EgressIP"
+	featureLabelEVPN                  = "Feature:EVPN"
+	featureLabelNetworkSegmentation   = "Feature:NetworkSegmentation"
+	featureLabelVirtualMachineSupport = "Feature:VirtualMachineSupport"
+	featureLabelEgressIP              = "Feature:EgressIP"
+	featureLabelMACSecurity           = "Feature:MACSecurity"
 	// Test constants used for test categorization and filtering
 	EIPSecondaryNetworkTestPrefix = "secondary-host-eip"
 	// nofloodMACBindingDescribe is the Describe text of the upstream no-flood
@@ -122,6 +124,10 @@ func shouldIncludeTest(spec *extensiontests.ExtensionTestSpec) bool {
 	// run what we want through the definition of the appropriate test
 	// suites
 
+	if spec.Labels.Has(featureLabelMACSecurity) && !ocpInfra.MACSecuritySupported() {
+		return false
+	}
+
 	return true
 }
 
@@ -129,10 +135,6 @@ func main() {
 	// Create our registry of openshift-tests extensions
 	extensionRegistry := extension.NewRegistry()
 	ovnTestsExtension := extension.NewExtension("openshift", "payload", "ovn-kubernetes")
-	// register OVN-Kubernetes e2e images to the openshift-tests extension
-	if err := registerTestImages(ovnTestsExtension); err != nil {
-		panic(err)
-	}
 	// add ovn-kubernetes test suites into openshift suites
 	// by default, we treat all tests as parallel and only expose tests as Serial if the appropriate label is added - "Serial"
 	// No Parents: these tests run only in ovn-kubernetes/conformance/*, not the product-wide openshift/conformance/*.
@@ -140,12 +142,17 @@ func main() {
 	ovnTestsExtension.AddSuite(extension.Suite{
 		Name:        "ovn-kubernetes/conformance/serial",
 		Parallelism: 1,
-		Qualifiers:  []string{"name.contains('[Suite:ovn-kubernetes/conformance/serial')"},
+		Qualifiers:  []string{"name.contains('[Suite:ovn-kubernetes/conformance/serial') && !name.contains('[Suite:ovn-kubernetes/conformance/serial/virtualization')"},
 	})
 
 	ovnTestsExtension.AddSuite(extension.Suite{
 		Name:       "ovn-kubernetes/conformance/parallel",
-		Qualifiers: []string{"name.contains('[Suite:ovn-kubernetes/conformance/parallel')"},
+		Qualifiers: []string{"name.contains('[Suite:ovn-kubernetes/conformance/parallel') && !name.contains('[Suite:ovn-kubernetes/conformance/parallel/virtualization')"},
+	})
+
+	ovnTestsExtension.AddSuite(extension.Suite{
+		Name:       "ovn-kubernetes/conformance/serial/virtualization",
+		Qualifiers: []string{"name.contains('[Suite:ovn-kubernetes/conformance/serial/virtualization')"},
 	})
 
 	// Initialize cluster infra if kubeconfig is available. When no kubeconfig is present
@@ -189,6 +196,9 @@ func main() {
 	deploymentconfig.Get().AddRequiredImage(deploymentconfigapi.Agnhost,
 		deploymentconfigapi.FedoraKubevirtContainerDisk,
 		deploymentconfigapi.Netshoot)
+	if err := registerTestImages(ovnTestsExtension); err != nil {
+		panic(err)
+	}
 
 	// Initialization for kube ginkgo test framework needs to run before all tests execute
 	specs.AddBeforeAll(func() {
@@ -221,9 +231,9 @@ func main() {
 			spec.Labels.Insert(label)
 		}
 
-		// Exclude Network Segmentation tests on SingleReplica topology (e.g., MicroShift, SNO)
+		// Exclude Network Segmentation and Kubevirt tests on SingleReplica topology (e.g., MicroShift, SNO)
 		// These tests require at least 2 nodes and will fail on single-node deployments
-		if spec.Labels.Has(featureLabelNetworkSegmentation) {
+		if spec.Labels.HasAny(featureLabelNetworkSegmentation, featureLabelVirtualMachineSupport) {
 			spec.Exclude(extensiontests.TopologyEquals("SingleReplica"))
 		}
 

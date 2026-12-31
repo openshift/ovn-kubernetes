@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"reflect"
 	"slices"
@@ -15,10 +16,7 @@ import (
 	"sync"
 
 	iputils "github.com/containernetworking/plugins/pkg/ip"
-	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	nettypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
-	"golang.org/x/exp/maps"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -59,6 +57,7 @@ type NetInfo interface {
 	Vlan() uint
 	AllowsPersistentIPs() bool
 	PhysicalNetworkName() string
+	MACSecurityMode() string
 	Transport() string
 	OutboundSNAT() string
 	EVPNVTEPName() string
@@ -292,13 +291,12 @@ func (l *mutableNetInfo) equals(r *mutableNetInfo) bool {
 	r.RLock()
 	defer r.RUnlock()
 
-	lessCIDR := func(a, b config.CIDRNetworkEntry) bool { return a.String() < b.String() }
 	return reflect.DeepEqual(l.id, r.id) &&
 		reflect.DeepEqual(l.tunnelKeys, r.tunnelKeys) &&
 		reflect.DeepEqual(l.nads, r.nads) &&
 		reflect.DeepEqual(l.podNetworkAdvertisements, r.podNetworkAdvertisements) &&
 		reflect.DeepEqual(l.eipAdvertisements, r.eipAdvertisements) &&
-		cmp.Equal(l.subnets, r.subnets, cmpopts.SortSlices(lessCIDR))
+		cidrNetworkEntriesEqual(l.subnets, r.subnets)
 }
 
 func (l *mutableNetInfo) copyFrom(r *mutableNetInfo) {
@@ -417,7 +415,7 @@ func (nInfo *mutableNetInfo) GetEgressIPAdvertisedOnNodeVRFs(node string) []stri
 func (nInfo *mutableNetInfo) GetEgressIPAdvertisedNodes() []string {
 	nInfo.RLock()
 	defer nInfo.RUnlock()
-	return maps.Keys(nInfo.eipAdvertisements)
+	return slices.Collect(maps.Keys(nInfo.eipAdvertisements))
 }
 
 // SetNADs replaces the NADs associated with the network
@@ -682,6 +680,11 @@ func (nInfo *DefaultNetInfo) PhysicalNetworkName() string {
 	return ""
 }
 
+// MACSecurityMode returns enabled, as MAC spoof protection is always enabled on the default network.
+func (nInfo *DefaultNetInfo) MACSecurityMode() string {
+	return types.MACSecurityModeEnabled
+}
+
 // Transport returns the transport protocol for east-west traffic
 func (nInfo *DefaultNetInfo) Transport() string {
 	return config.Default.Transport
@@ -769,6 +772,8 @@ type userDefinedNetInfo struct {
 	physicalNetworkName string
 	defaultGatewayIPs   []net.IP
 	managementIPs       []net.IP
+
+	macSecurityMode string
 
 	transport    string
 	evpn         *ovncnitypes.EVPNConfig
@@ -924,6 +929,14 @@ func (nInfo *userDefinedNetInfo) AllowsPersistentIPs() bool {
 // PhysicalNetworkName returns the user provided physical network name value
 func (nInfo *userDefinedNetInfo) PhysicalNetworkName() string {
 	return nInfo.physicalNetworkName
+}
+
+// MACSecurityMode returns MAC security mode to be set for the network LSPs
+func (nInfo *userDefinedNetInfo) MACSecurityMode() string {
+	if nInfo.macSecurityMode == "" {
+		return types.MACSecurityModeEnabled
+	}
+	return nInfo.macSecurityMode
 }
 
 // Transport returns the transport protocol for east-west traffic
@@ -1154,29 +1167,63 @@ func (nInfo *userDefinedNetInfo) canReconcile(other NetInfo) bool {
 		return false
 	}
 
-	lessCIDRNetworkEntry := func(a, b config.CIDRNetworkEntry) bool { return a.String() < b.String() }
-	if !cmp.Equal(nInfo.Subnets(), other.Subnets(), cmpopts.SortSlices(lessCIDRNetworkEntry)) {
-		// For Layer3 topology, adding subnets is considered compatible and reconcilable
-		// CRD validation ensures only subnet additions are allowed
-		if nInfo.topology != types.Layer3Topology {
-			return false
-		}
+	// omitted mode-security mode is equivalent to enabled (preserves current behavior)
+	if nInfo.MACSecurityMode() != other.MACSecurityMode() {
+		return false
 	}
 
-	lessIPNet := func(a, b net.IPNet) bool { return a.String() < b.String() }
-	if !cmp.Equal(nInfo.excludeSubnets, other.ExcludeSubnets(), cmpopts.SortSlices(lessIPNet)) {
+	// For Layer3 topology, adding subnets is considered compatible and reconcilable.
+	// CRD validation ensures only subnet additions are allowed.
+	if nInfo.topology != types.Layer3Topology && !cidrNetworkEntriesEqual(nInfo.Subnets(), other.Subnets()) {
 		return false
 	}
-	if !cmp.Equal(nInfo.reservedSubnets, other.ReservedSubnets(), cmpopts.SortSlices(lessIPNet)) {
+
+	if !IsIPNetsEqual(nInfo.excludeSubnets, other.ExcludeSubnets()) {
 		return false
 	}
-	if !cmp.Equal(nInfo.infrastructureSubnets, other.InfrastructureSubnets(), cmpopts.SortSlices(lessIPNet)) {
+	if !IsIPNetsEqual(nInfo.reservedSubnets, other.ReservedSubnets()) {
 		return false
 	}
-	if !cmp.Equal(nInfo.joinSubnets, other.JoinSubnets(), cmpopts.SortSlices(lessIPNet)) {
+	if !IsIPNetsEqual(nInfo.infrastructureSubnets, other.InfrastructureSubnets()) {
 		return false
 	}
-	return cmp.Equal(nInfo.transitSubnets, other.TransitSubnets(), cmpopts.SortSlices(lessIPNet))
+	if !IsIPNetsEqual(nInfo.joinSubnets, other.JoinSubnets()) {
+		return false
+	}
+	return IsIPNetsEqual(nInfo.transitSubnets, other.TransitSubnets())
+}
+
+// cidrNetworkEntriesEqual compares subnet entries without changing either input's
+// order. Nil and empty slices are distinct, and duplicate counts must match.
+//
+// When the in-order comparison fails, copies are sorted by CIDRNetworkEntry.String
+// and compared element-wise. Entries produced by net.ParseCIDR render identically
+// when they are equal, so equal entries always pair up. Malformed entries that both
+// render as "<nil>" could tie while comparing unequal, which can only make a
+// reordered pair report unequal.
+func cidrNetworkEntriesEqual(a, b []config.CIDRNetworkEntry) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	equal := func(a, b config.CIDRNetworkEntry) bool {
+		return a.HostSubnetLength == b.HostSubnetLength && isIPNetEqual(a.CIDR, b.CIDR)
+	}
+	// Most comparisons are unchanged configurations in the same order. Avoid
+	// allocating and sorting copies for that case.
+	if slices.EqualFunc(a, b, equal) {
+		return true
+	}
+	// A single entry cannot be reordered, so the in-order result above is final.
+	if len(a) < 2 {
+		return false
+	}
+	a, b = slices.Clone(a), slices.Clone(b)
+	compare := func(a, b config.CIDRNetworkEntry) int {
+		return strings.Compare(a.String(), b.String())
+	}
+	slices.SortStableFunc(a, compare)
+	slices.SortStableFunc(b, compare)
+	return slices.EqualFunc(a, b, equal)
 }
 
 func (nInfo *userDefinedNetInfo) copy() *userDefinedNetInfo {
@@ -1203,6 +1250,7 @@ func (nInfo *userDefinedNetInfo) copy() *userDefinedNetInfo {
 		outboundSNAT:          nInfo.outboundSNAT,
 		uplink:                nInfo.uplink,
 		ipamType:              nInfo.ipamType,
+		macSecurityMode:       nInfo.macSecurityMode,
 	}
 	// copy mutables
 	c.mutableNetInfo.copyFrom(&nInfo.mutableNetInfo)
@@ -1307,6 +1355,7 @@ func newLayer2NetConfInfo(netconf *ovncnitypes.NetConf) (MutableNetInfo, error) 
 		transport:             netconf.Transport,
 		evpn:                  netconf.EVPN,
 		uplink:                netconf.Uplink,
+		macSecurityMode:       netconf.MACSecurityMode,
 		mutableNetInfo: mutableNetInfo{
 			id:      types.InvalidID,
 			nads:    sets.Set[string]{},
@@ -1342,6 +1391,7 @@ func newLocalnetNetConfInfo(netconf *ovncnitypes.NetConf) (MutableNetInfo, error
 		physicalNetworkName: netconf.PhysicalNetworkName,
 		uplink:              netconf.Uplink,
 		ipamType:            netconf.IPAM.Type,
+		macSecurityMode:     netconf.MACSecurityMode,
 		mutableNetInfo: mutableNetInfo{
 			id:      types.InvalidID,
 			nads:    sets.Set[string]{},
@@ -1603,6 +1653,7 @@ func ParseNADInfo(nad *nettypes.NetworkAttachmentDefinition) (NetInfo, error) {
 	}
 	if nad.Annotations[types.OvnNetworkIDAnnotation] != "" {
 		annotated := nad.Annotations[types.OvnNetworkIDAnnotation]
+		// Only ovn-k8s cluster-manager writes network IDs, so malformed values are unexpected.
 		id, err = strconv.Atoi(annotated)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse annotated network ID: %w", err)
@@ -1610,8 +1661,9 @@ func ParseNADInfo(nad *nettypes.NetworkAttachmentDefinition) (NetInfo, error) {
 	}
 	n.SetNetworkID(id)
 
-	if nad.Annotations[types.OvnNetworkTunnelKeysAnnotation] != "" {
-		tunnelKeys, err := ParseTunnelKeysAnnotation(nad.Annotations[types.OvnNetworkTunnelKeysAnnotation])
+	if annotated := nad.Annotations[types.OvnNetworkTunnelKeysAnnotation]; annotated != "" {
+		// Only ovn-k8s cluster-manager writes tunnel keys, so malformed values are unexpected.
+		tunnelKeys, err := ParseTunnelKeysAnnotation(annotated)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse annotated tunnel keys: %w", err)
 		}
@@ -1669,6 +1721,10 @@ func ValidateNetConf(nadName string, netconf *ovncnitypes.NetConf) error {
 
 	if netconf.Role != "" && netconf.Role != types.NetworkRolePrimary && netconf.Role != types.NetworkRoleSecondary {
 		return fmt.Errorf("invalid network role value %s", netconf.Role)
+	}
+
+	if err := validateMacSecurity(netconf); err != nil {
+		return fmt.Errorf("invalid MAC security mode: %w", err)
 	}
 
 	if netconf.IPAM.Type != "" && netconf.IPAM.Type != types.IPAMTypeDHCP {
@@ -1747,6 +1803,39 @@ func ValidateNetConf(nadName string, netconf *ovncnitypes.NetConf) error {
 	return nil
 }
 
+func validateMacSecurity(netconf *ovncnitypes.NetConf) error {
+	if netconf.MACSecurityMode == "" {
+		return nil
+	}
+	validValues := []string{types.MACSecurityModeEnabled, types.MACSecurityModeDisabled}
+	if !slices.Contains(validValues, netconf.MACSecurityMode) {
+		return fmt.Errorf("invalid value, must be one of: %v", validValues)
+	}
+
+	// Enabled mode preserves current behavior, enforcing MAC spoof protection at the LSP level.
+	if netconf.MACSecurityMode == types.MACSecurityModeEnabled {
+		return nil
+	}
+
+	if netconf.MACSecurityMode == types.MACSecurityModeDisabled {
+		if netconf.Role == types.NetworkRolePrimary {
+			return fmt.Errorf("only supported on secondary networks")
+		}
+		supportedTopologies := []string{types.Layer2Topology, types.LocalnetTopology}
+		if !slices.Contains(supportedTopologies, netconf.Topology) {
+			return fmt.Errorf("unsupported topology, must be one of %v", supportedTopologies)
+		}
+		if netconf.Subnets != "" {
+			return fmt.Errorf("cannot be used when IPAM is enabled (subnets are specified)")
+		}
+		if netconf.AllowPersistentIPs {
+			return fmt.Errorf("cannot be used with allowPersistentIPs, which require IPAM to be enabled")
+		}
+	}
+
+	return nil
+}
+
 // SubnetOverlapCheck validates whether user-configured networks (e.g. POD and join subnet) mentioned in
 // a net-attach-def with topology "layer2" and "layer3" overlaps with internal and reserved networks
 // (e.g. ClusterSubnets, ServiceCIDRs, join subnet, etc.).
@@ -1795,11 +1884,9 @@ func SubnetOverlapCheck(netconf *ovncnitypes.NetConf) (*net.IPNet, *net.IPNet, e
 		allSubnets.Append(config.ConfigSubnetTransit, subnet)
 	}
 	if ni.ExcludeSubnets() != nil {
-		for i, configSubnet := range allSubnets.Subnets {
-			if IsContainedInAnyCIDR(configSubnet.Subnet, ni.ExcludeSubnets()...) {
-				allSubnets.Subnets = append(allSubnets.Subnets[:i], allSubnets.Subnets[i+1:]...)
-			}
-		}
+		allSubnets.Subnets = slices.DeleteFunc(allSubnets.Subnets, func(configSubnet config.ConfigSubnet) bool {
+			return IsContainedInAnyCIDR(configSubnet.Subnet, ni.ExcludeSubnets()...)
+		})
 	}
 	subnet1, subnet2, err := allSubnets.CheckForOverlaps()
 	if err != nil {

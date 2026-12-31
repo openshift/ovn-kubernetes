@@ -11,9 +11,11 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 	"golang.org/x/time/rate"
 
 	corev1 "k8s.io/api/core/v1"
@@ -25,9 +27,12 @@ import (
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
+	utilnet "k8s.io/utils/net"
 	"k8s.io/utils/ptr"
 
+	libovsdbcache "github.com/ovn-kubernetes/libovsdb/cache"
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
+	libovsdbmodel "github.com/ovn-kubernetes/libovsdb/model"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	controllerutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controller"
@@ -50,6 +55,16 @@ const (
 	dpuFieldManager      = "ovnkube-node-uplink-controller-dpu"
 	dpuHostFieldManager  = "ovnkube-node-uplink-controller-dpu-host"
 	ovsIntegrationBridge = "br-int"
+
+	// missingDefaultGatewayRepollInterval paces the rediscovery of an
+	// UplinkState whose host interface is missing a default gateway route
+	// for one of its address families (see repollMissingDefaultGateways).
+	missingDefaultGatewayRepollInterval = 30 * time.Second
+
+	// maxDefaultGateways matches the status.defaultGateways CRD bound: room
+	// for 128 next hops per family. Overflow fails discovery instead of
+	// publishing an arbitrary subset. See the Uplink feature documentation.
+	maxDefaultGateways = 256
 )
 
 type hostInterfaceState struct {
@@ -95,17 +110,6 @@ func newDiscoveryError(reason string, err error) error {
 	return &discoveryError{reason: reason, err: err}
 }
 
-// GatewayStateManager owns the node-local gateway cache and the gateway
-// condition published from it.
-type GatewayStateManager interface {
-	RepublishGatewayCondition(uplinkName string) error
-	// ConditionType is the UplinkState condition this manager publishes:
-	// GatewayReady, or HostGatewayReady on the DPU-host.
-	ConditionType() string
-	InvalidateGatewayState(uplinkName string)
-	DeleteGatewayState(uplinkName string)
-}
-
 // Controller publishes UplinkState discovery status for this node.
 type Controller struct {
 	nodeName string
@@ -115,9 +119,13 @@ type Controller struct {
 	uplinkStateLister uplinklisters.UplinkStateLister
 	nodeLister        corelisters.NodeLister
 
-	hostDiscoverer      hostInterfaceDiscoverer
-	bridgeResolver      ovsBridgeResolver
-	gatewayStateManager GatewayStateManager
+	hostDiscoverer hostInterfaceDiscoverer
+	bridgeResolver ovsBridgeResolver
+	// ovsClient is nil where the node has no OVS (DPU host).
+	ovsClient libovsdbclient.Client
+	// ovsEventsActive gates the OVSDB callback, which cannot be unregistered:
+	// events arriving after Stop must not touch the stopped controllers.
+	ovsEventsActive atomic.Bool
 
 	uplinkController      controllerutil.Controller
 	uplinkStateController controllerutil.Controller
@@ -135,19 +143,17 @@ func discoveryRateLimiter() workqueue.TypedRateLimiter[string] {
 	)
 }
 
-// NewController creates an ovnkube-node Uplink controller.
-func NewController(nodeName string, wf factory.NodeWatchFactory, ovnClient *util.OVNNodeClientset, ovsClient libovsdbclient.Client,
-	gatewayStateManager GatewayStateManager,
-) *Controller {
+// NewController creates the ovnkube-node Uplink discovery controller.
+func NewController(nodeName string, wf factory.NodeWatchFactory, ovnClient *util.OVNNodeClientset, ovsClient libovsdbclient.Client) *Controller {
 	c := &Controller{
-		nodeName:            nodeName,
-		uplinkClient:        ovnClient.UplinkClient,
-		uplinkLister:        wf.UplinkInformer().Lister(),
-		uplinkStateLister:   wf.UplinkStateInformer().Lister(),
-		nodeLister:          wf.NodeCoreInformer().Lister(),
-		hostDiscoverer:      netlinkHostInterfaceDiscoverer{},
-		bridgeResolver:      defaultOVSBridgeResolver{ovsClient: ovsClient},
-		gatewayStateManager: gatewayStateManager,
+		nodeName:          nodeName,
+		uplinkClient:      ovnClient.UplinkClient,
+		uplinkLister:      wf.UplinkInformer().Lister(),
+		uplinkStateLister: wf.UplinkStateInformer().Lister(),
+		nodeLister:        wf.NodeCoreInformer().Lister(),
+		hostDiscoverer:    netlinkHostInterfaceDiscoverer{},
+		bridgeResolver:    defaultOVSBridgeResolver{ovsClient: ovsClient},
+		ovsClient:         ovsClient,
 	}
 
 	uplinkCfg := &controllerutil.ControllerConfig[uplinkv1alpha1.Uplink]{
@@ -204,11 +210,45 @@ func (c *Controller) Start() error {
 	if err != nil {
 		return err
 	}
+	if c.ovsClient != nil {
+		c.ovsEventsActive.Store(true)
+		c.registerOVSBridgeEventHandler()
+	}
 	klog.Infof("OVN-Kubernetes node Uplink controller started")
 	return nil
 }
 
+// registerOVSBridgeEventHandler re-runs discovery when an OVS bridge is added
+// or deleted: discovery has no other notification of OVSDB changes, and an
+// admin may delete or recreate an Uplink bridge at any time.
+func (c *Controller) registerOVSBridgeEventHandler() {
+	c.ovsClient.Cache().AddEventHandler(&libovsdbcache.EventHandlerFuncs{
+		AddFunc: func(table string, row libovsdbmodel.Model) {
+			c.handleOVSBridgeEvent(table, row)
+		},
+		DeleteFunc: func(table string, row libovsdbmodel.Model) {
+			c.handleOVSBridgeEvent(table, row)
+		},
+	})
+}
+
+// handleOVSBridgeEvent re-runs discovery for every UplinkState of this node
+// (the informer is filtered on spec.nodeName). Bridge additions and deletions
+// are rare admin actions, and a reconnecting OVSDB client that repopulates
+// its cache reports surviving bridges as additions only, so a bridge deleted
+// meanwhile is found by rediscovering everything rather than by matching names.
+func (c *Controller) handleOVSBridgeEvent(table string, row libovsdbmodel.Model) {
+	if table != vswitchd.BridgeTable || !c.ovsEventsActive.Load() {
+		return
+	}
+	if _, ok := row.(*vswitchd.Bridge); !ok {
+		return
+	}
+	c.uplinkStateController.ReconcileAll()
+}
+
 func (c *Controller) Stop() {
+	c.ovsEventsActive.Store(false)
 	controllerutil.Stop(
 		c.uplinkController,
 		c.uplinkStateController,
@@ -216,13 +256,10 @@ func (c *Controller) Stop() {
 	)
 }
 
-func (c *Controller) reconcileUplink(key string) error {
+func (c *Controller) reconcileUplink(_ context.Context, key string) error {
 	uplink, err := c.uplinkLister.Get(key)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			if c.gatewayStateManager != nil {
-				c.gatewayStateManager.DeleteGatewayState(key)
-			}
 			return c.deleteUplinkState(uplinkutil.StateName(key, c.nodeName))
 		}
 		return fmt.Errorf("failed to get Uplink %s: %w", key, err)
@@ -235,9 +272,6 @@ func (c *Controller) reconcileUplink(key string) error {
 
 	nodeConfig, nodeConfigErr := selectedNodeConfigForNode(uplink, node)
 	if nodeConfigErr == nil && nodeConfig == nil {
-		if c.gatewayStateManager != nil {
-			c.gatewayStateManager.InvalidateGatewayState(uplink.Name)
-		}
 		return c.deleteUplinkState(uplinkutil.StateName(uplink.Name, c.nodeName))
 	}
 
@@ -265,7 +299,7 @@ func (c *Controller) reconcileUplink(key string) error {
 	return nil
 }
 
-func (c *Controller) reconcileNode(key string) error {
+func (c *Controller) reconcileNode(_ context.Context, key string) error {
 	// Delete events bypass nodeNeedsUpdate, so filter remote node deletes here.
 	if key != c.nodeName {
 		return nil
@@ -274,7 +308,7 @@ func (c *Controller) reconcileNode(key string) error {
 	return nil
 }
 
-func (c *Controller) reconcileUplinkState(key string) error {
+func (c *Controller) reconcileUplinkState(_ context.Context, key string) error {
 	state, err := c.uplinkStateLister.Get(key)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
@@ -287,9 +321,6 @@ func (c *Controller) reconcileUplinkState(key string) error {
 	uplink, err := c.uplinkLister.Get(uplinkName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			if c.gatewayStateManager != nil {
-				c.gatewayStateManager.DeleteGatewayState(uplinkName)
-			}
 			return nil
 		}
 		return fmt.Errorf("failed to get Uplink %s: %w", uplinkName, err)
@@ -299,7 +330,6 @@ func (c *Controller) reconcileUplinkState(key string) error {
 	if err != nil {
 		return fmt.Errorf("failed to get local node %s: %w", c.nodeName, err)
 	}
-
 	nodeConfig, err := selectedNodeConfigForNode(uplink, node)
 	if err != nil {
 		return errors.Join(err, c.updateUplinkStateStatus(
@@ -313,25 +343,7 @@ func (c *Controller) reconcileUplinkState(key string) error {
 		))
 	}
 	if nodeConfig == nil {
-		if c.gatewayStateManager != nil {
-			c.gatewayStateManager.InvalidateGatewayState(uplinkName)
-		}
 		return c.deleteUplinkState(state.Name)
-	}
-
-	// An UplinkState recreated after an out-of-band deletion lost the gateway
-	// condition this node publishes, and nothing republishes it until a
-	// network event runs gateway reconciliation: restore it only after
-	// confirming this Uplink still selects the node. Intentional deselection
-	// starts a new gateway lifecycle and must not restore cached readiness.
-	// The gate checks the manager's own condition type: on a DPU-host that is
-	// HostGatewayReady, while GatewayReady on the same UplinkState belongs to
-	// the DPU and says nothing about the host-side condition.
-	if c.gatewayStateManager != nil &&
-		meta.FindStatusCondition(state.Status.Conditions, c.gatewayStateManager.ConditionType()) == nil {
-		if err := c.gatewayStateManager.RepublishGatewayCondition(uplinkName); err != nil {
-			return fmt.Errorf("failed to republish gateway condition for Uplink %s: %w", uplinkName, err)
-		}
 	}
 
 	hostInterfaceName := string(nodeConfig.HostInterfaceName)
@@ -368,6 +380,7 @@ func (c *Controller) reconcileUplinkState(key string) error {
 		// Host interface discovery succeeded, which is everything the
 		// DPU-host reports: publish HostDataReady=True. Bridge resolution,
 		// validation and the Resolved condition belong to the DPU side.
+		c.repollMissingDefaultGateways(state.Name, hostInterfaceName, hostState)
 		return c.updateUplinkStateStatus(
 			state,
 			hostInterfaceName,
@@ -475,6 +488,7 @@ func (c *Controller) reconcileUplinkState(key string) error {
 		))
 	}
 
+	c.repollMissingDefaultGateways(state.Name, hostInterfaceName, hostState)
 	return c.updateResolvedUplinkStateStatus(
 		state,
 		hostInterfaceName,
@@ -482,6 +496,57 @@ func (c *Controller) reconcileUplinkState(key string) error {
 		bridgeName,
 		"Uplink discovery succeeded",
 	)
+}
+
+// repollMissingDefaultGateways schedules a delayed rediscovery while an IP
+// family the host interface has an address for is missing its default
+// gateway: netlink route events do not currently enqueue Uplink discovery.
+// Quiet by design —
+// an uplink without a default gateway is valid, so this is not an error and
+// no condition degrades; the empty status.defaultGateways field is the
+// signal. Only the netlink-discovering side re-polls: the DPU reads host
+// data from the UplinkState and is reconciled by its status updates.
+func (c *Controller) repollMissingDefaultGateways(
+	stateName, hostInterfaceName string,
+	hostState *hostInterfaceState,
+) {
+	missing := missingDefaultGatewayFamilies(hostState)
+	if missing == "" {
+		return
+	}
+	klog.V(5).Infof("UplinkState %s: no %s default gateway route found for host interface %s, re-polling",
+		stateName, missing, hostInterfaceName)
+	c.uplinkStateController.ReconcileAfter(stateName, missingDefaultGatewayRepollInterval)
+}
+
+// missingDefaultGatewayFamilies names the IP families ("IPv4", "IPv6" or
+// "IPv4/IPv6") the host interface has an address but no default gateway for,
+// or "" if none.
+func missingDefaultGatewayFamilies(hostState *hostInterfaceState) string {
+	wantV4, wantV6 := false, false
+	for _, ipAddress := range hostState.ipAddresses {
+		if utilnet.IsIPv6CIDR(ipAddress) {
+			wantV6 = true
+		} else {
+			wantV4 = true
+		}
+	}
+	for _, gateway := range hostState.defaultGateways {
+		if utilnet.IsIPv6(gateway) {
+			wantV6 = false
+		} else {
+			wantV4 = false
+		}
+	}
+	switch {
+	case wantV4 && wantV6:
+		return "IPv4/IPv6"
+	case wantV4:
+		return "IPv4"
+	case wantV6:
+		return "IPv6"
+	}
+	return ""
 }
 
 // reconcileOwnerOfDeletedUplinkState reacts to an UplinkState deletion: the deletion
@@ -499,9 +564,6 @@ func (c *Controller) reconcileOwnerOfDeletedUplinkState(key string) error {
 	// The cluster-manager finalizer flow deletes the UplinkStates of a
 	// terminating Uplink before releasing it; don't recreate them.
 	if !uplink.DeletionTimestamp.IsZero() {
-		if c.gatewayStateManager != nil {
-			c.gatewayStateManager.DeleteGatewayState(uplink.Name)
-		}
 		return nil
 	}
 	klog.Infof("UplinkState %s was deleted, reconciling Uplink %s to recreate it", key, uplink.Name)
@@ -854,15 +916,14 @@ func desiredUplinkState(
 	nodeConfig *uplinkv1alpha1.UplinkNodeConfig,
 	nodeConfigErr error,
 ) *uplinkv1alpha1.UplinkState {
+	// Uplink finalization explicitly cleans up states. A nonblocking owner
+	// reference also permits node creation without uplinks/finalizers access.
+	owner := metav1.NewControllerRef(uplink, uplinkv1alpha1.SchemeGroupVersion.WithKind("Uplink"))
+	owner.BlockOwnerDeletion = ptr.To(false)
 	state := &uplinkv1alpha1.UplinkState{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: name,
-			OwnerReferences: []metav1.OwnerReference{
-				*metav1.NewControllerRef(
-					uplink,
-					uplinkv1alpha1.SchemeGroupVersion.WithKind("Uplink"),
-				),
-			},
+			Name:            name,
+			OwnerReferences: []metav1.OwnerReference{*owner},
 		},
 		Spec: uplinkv1alpha1.UplinkStateSpec{
 			UplinkName: uplink.Name,
@@ -1036,7 +1097,7 @@ func (d netlinkHostInterfaceDiscoverer) Discover(hostInterfaceName string) (*hos
 				hostInterfaceName, err),
 		)
 	}
-	routes, err := util.GetNetLinkOps().RouteList(link, netlink.FAMILY_ALL)
+	routes, err := hostInterfaceRoutes(link)
 	if err != nil {
 		return nil, newDiscoveryError(
 			uplinkv1alpha1.UplinkStateReasonGatewayInfoUnavailable,
@@ -1044,12 +1105,13 @@ func (d netlinkHostInterfaceDiscoverer) Discover(hostInterfaceName string) (*hos
 		)
 	}
 
-	defaultGateways := make([]net.IP, 0, len(routes))
-	for _, route := range routes {
-		if !isDefaultRoute(route) || route.Gw == nil {
-			continue
-		}
-		defaultGateways = append(defaultGateways, route.Gw)
+	defaultGateways := defaultGatewaysForLink(routes, link.Attrs().Index)
+	if len(defaultGateways) > maxDefaultGateways {
+		return nil, newDiscoveryError(
+			uplinkv1alpha1.UplinkStateReasonGatewayInfoUnavailable,
+			fmt.Errorf("host interface %s has %d distinct default gateway next hops, exceeding the UplinkState limit of %d",
+				hostInterfaceName, len(defaultGateways), maxDefaultGateways),
+		)
 	}
 	return &hostInterfaceState{
 		macAddress:      macAddress,
@@ -1082,6 +1144,93 @@ func discoverHostFunction(hostInterfaceName string) *uplinkv1alpha1.HostFunction
 	klog.V(5).Infof("No host function for host interface %s: not a VF (%v), not a PF (%v)",
 		hostInterfaceName, vfErr, pfErr)
 	return nil
+}
+
+// hostInterfaceRoutes lists the routes of the table that holds the host
+// interface's routes: the VRF's routing table when the interface is enslaved
+// to a VRF, since it keeps its routes there, the default route included, and
+// the main table otherwise. The dump filters by table only and leaves
+// matching the interface to the caller: a multipath route carries an output
+// interface and gateway per nexthop and none at the route level, so an OIF
+// filter drops it entirely.
+func hostInterfaceRoutes(link netlink.Link) ([]netlink.Route, error) {
+	table := unix.RT_TABLE_MAIN
+	if masterIndex := link.Attrs().MasterIndex; masterIndex != 0 {
+		master, err := util.GetNetLinkOps().LinkByIndex(masterIndex)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get master device of %s: %w",
+				link.Attrs().Name, err)
+		}
+		if vrf, ok := master.(*netlink.Vrf); ok {
+			table = int(vrf.Table)
+		}
+	}
+	return util.GetNetLinkOps().RouteListFiltered(
+		netlink.FAMILY_ALL,
+		&netlink.Route{Table: table},
+		netlink.RT_FILTER_TABLE,
+	)
+}
+
+// defaultGatewaysForLink returns the distinct gateways of the default routes
+// that leave through the link, per IP family: only the lowest-metric routes
+// count, and among their next hops only the ones with the highest weight.
+// UplinkState and the programmed routes carry no weights, so the lighter next
+// hops of an unequal-weight multipath route are dropped rather than promoted
+// to equal-cost paths.
+func defaultGatewaysForLink(routes []netlink.Route, linkIndex int) []net.IP {
+	type gatewayCandidates struct {
+		metric   int
+		nextHops []*netlink.NexthopInfo
+	}
+	defaults := make(map[bool]gatewayCandidates)
+	addNextHop := func(nextHop *netlink.NexthopInfo, metric int) {
+		if nextHop.LinkIndex != linkIndex || nextHop.Gw == nil {
+			return
+		}
+		isV6 := nextHop.Gw.To4() == nil
+		current, found := defaults[isV6]
+		if !found || metric < current.metric {
+			current = gatewayCandidates{metric: metric}
+		}
+		if metric == current.metric {
+			current.nextHops = append(current.nextHops, nextHop)
+			defaults[isV6] = current
+		}
+	}
+	for _, route := range routes {
+		if !isDefaultRoute(route) {
+			continue
+		}
+		if route.LinkIndex == linkIndex && route.Gw != nil {
+			addNextHop(&netlink.NexthopInfo{LinkIndex: route.LinkIndex, Gw: route.Gw}, route.Priority)
+			continue
+		}
+		// TODO: Resolve next-hop IDs (nhid) when routes omit gateway IPs.
+		for _, nexthop := range route.MultiPath {
+			addNextHop(nexthop, route.Priority)
+		}
+	}
+
+	gateways := make([]net.IP, 0, len(routes))
+	seen := make(map[string]bool)
+	for _, isV6 := range []bool{false, true} {
+		nextHops := defaults[isV6].nextHops
+		// netlink reports a next hop's weight minus one as Hops.
+		maxHops := 0
+		for _, nextHop := range nextHops {
+			maxHops = max(maxHops, nextHop.Hops)
+		}
+		for _, nextHop := range nextHops {
+			if nextHop.Hops != maxHops || seen[nextHop.Gw.String()] {
+				continue
+			}
+			seen[nextHop.Gw.String()] = true
+			gateways = append(gateways, nextHop.Gw)
+		}
+	}
+	sort.Slice(gateways, func(i, j int) bool { return gateways[i].String() < gateways[j].String() })
+	return gateways
 }
 
 func isDefaultRoute(route netlink.Route) bool {

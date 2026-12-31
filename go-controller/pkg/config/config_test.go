@@ -4,6 +4,8 @@
 package config
 
 import (
+	"bytes"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"github.com/onsi/gomega"
 	"github.com/urfave/cli/v2"
 
+	"k8s.io/klog/v2"
 	kexec "k8s.io/utils/exec"
 
 	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
@@ -193,6 +196,7 @@ enable-scale-metrics=true
 [tls]
 tls-min-version=VersionTLS12
 tls-cipher-suites=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+tls-curve-preferences=23,24
 
 [logging]
 loglevel=5
@@ -288,6 +292,38 @@ v6-transit-subnet=fd98::/64
 	return os.WriteFile(path, []byte(newData), 0o644)
 }
 
+var _ = Describe("Config redaction for logging", func() {
+	It("clears the bearer token and CA material and keeps every other field", func() {
+		cfg := config{
+			Default: DefaultConfig{MTU: 1234},
+			Kubernetes: KubernetesConfig{
+				APIServer:  "https://1.2.3.4:6443",
+				Token:      "secret-bearer-token",
+				TokenFile:  "/var/run/secrets/token",
+				CACert:     "/etc/ca.crt",
+				CACertData: "-----BEGIN CERTIFICATE-----",
+				CAData:     []byte("ca-bytes"),
+			},
+		}
+
+		redacted := redactConfig(cfg)
+		gomega.Expect(redacted.Kubernetes.Token).To(gomega.BeEmpty())
+		gomega.Expect(redacted.Kubernetes.CACertData).To(gomega.BeEmpty())
+		gomega.Expect(redacted.Kubernetes.CAData).To(gomega.BeEmpty())
+		gomega.Expect(fmt.Sprintf("%+v", redacted)).NotTo(gomega.ContainSubstring("secret-bearer-token"))
+
+		// putting the three redacted fields back must yield the original struct
+		redacted.Kubernetes.Token = cfg.Kubernetes.Token
+		redacted.Kubernetes.CACertData = cfg.Kubernetes.CACertData
+		redacted.Kubernetes.CAData = cfg.Kubernetes.CAData
+		gomega.Expect(redacted).To(gomega.Equal(cfg))
+
+		// the input is left untouched, including the shared CAData backing array
+		gomega.Expect(cfg.Kubernetes.Token).To(gomega.Equal("secret-bearer-token"))
+		gomega.Expect(cfg.Kubernetes.CAData).To(gomega.Equal([]byte("ca-bytes")))
+	})
+})
+
 var _ = Describe("Config Operations", func() {
 	var app *cli.App
 	var cfgFile *os.File
@@ -314,6 +350,36 @@ var _ = Describe("Config Operations", func() {
 
 	AfterEach(func() {
 		os.Remove(cfgFile.Name())
+	})
+
+	It("does not log the bearer token read from the config file", func() {
+		const token = "secret-bearer-token"
+		var logs bytes.Buffer
+		state := klog.CaptureState()
+		defer state.Restore()
+		klog.LogToStderr(false)
+		klog.SetOutput(&logs)
+
+		err := runInit(app, 2, cfgFile, "-k8s-token="+token)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(Kubernetes.Token).To(gomega.Equal(token))
+
+		klog.Flush()
+		// runInit sets loglevel 5, so both redacted log lines are emitted
+		gomega.Expect(logs.String()).To(gomega.ContainSubstring("Parsed config:"))
+		gomega.Expect(logs.String()).To(gomega.ContainSubstring("Kubernetes config:"))
+		gomega.Expect(logs.String()).NotTo(gomega.ContainSubstring(token))
+	})
+
+	It("rejects a CNI log file outside the allowed directory", func() {
+		err := runInit(app, 1, cfgFile, "-cnilogfile=/tmp/cni.log")
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("must be inside " + CNILogDir)))
+	})
+
+	It("accepts a CNI log file inside the allowed directory", func() {
+		err := runInit(app, 1, cfgFile, "-cnilogfile="+CNILogDir+"/cni.log")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(Logging.CNIFile).To(gomega.Equal(CNILogDir + "/cni.log"))
 	})
 
 	It("uses expected defaults", func() {
@@ -356,6 +422,7 @@ var _ = Describe("Config Operations", func() {
 			gomega.Expect(Metrics.NodeServerCert).To(gomega.Equal(""))
 			gomega.Expect(TLS.MinVersion).To(gomega.Equal(""))
 			gomega.Expect(TLS.ParseCipherSuites()).To(gomega.BeEmpty())
+			gomega.Expect(TLS.ParseCurvePreferences()).To(gomega.BeEmpty())
 			gomega.Expect(Default.ClusterSubnets).To(gomega.Equal([]CIDRNetworkEntry{
 				{ovntest.MustParseIPNet("10.128.0.0/14"), 23},
 			}))
@@ -581,11 +648,18 @@ routing-table-id-start=2002
 			gomega.Expect(Metrics.EnableConfigDuration).To(gomega.BeTrue())
 			gomega.Expect(Metrics.EnableScaleMetrics).To(gomega.BeTrue())
 
-			gomega.Expect(TLS.MinVersion).To(gomega.Equal("VersionTLS12"))
-			gomega.Expect(TLS.ParseCipherSuites()).To(gomega.Equal([]string{
-				"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
-				"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
-			}))
+			// Verify TLS.ApplyOptions produces the correct tls.Config
+			tlsConfig := &tls.Config{}
+			TLS.ApplyOptions(tlsConfig)
+			gomega.Expect(tlsConfig.MinVersion).To(gomega.Equal(uint16(tls.VersionTLS12)))
+			gomega.Expect(tlsConfig.CipherSuites).To(gomega.ConsistOf(
+				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			))
+			gomega.Expect(tlsConfig.CurvePreferences).To(gomega.ConsistOf(
+				tls.CurveP256,
+				tls.CurveP384,
+			))
 
 			gomega.Expect(EgressIPHealthCheckTLS.PrivKey).To(gomega.Equal("/path/to/nb-client-private.key"))
 			gomega.Expect(EgressIPHealthCheckTLS.Cert).To(gomega.Equal("/path/to/nb-client.crt"))
@@ -700,11 +774,18 @@ routing-table-id-start=2002
 			gomega.Expect(Metrics.EnableScaleMetrics).To(gomega.BeTrue())
 			gomega.Expect(Metrics.CollectionInterval).To(gomega.Equal(15))
 
-			gomega.Expect(TLS.MinVersion).To(gomega.Equal("VersionTLS13"))
-			gomega.Expect(TLS.ParseCipherSuites()).To(gomega.Equal([]string{
-				"TLS_AES_128_GCM_SHA256",
-				"TLS_AES_256_GCM_SHA384",
-			}))
+			// Verify TLS.ApplyOptions produces the correct tls.Config
+			tlsConfig := &tls.Config{}
+			TLS.ApplyOptions(tlsConfig)
+			gomega.Expect(tlsConfig.MinVersion).To(gomega.Equal(uint16(tls.VersionTLS13)))
+			gomega.Expect(tlsConfig.CipherSuites).To(gomega.ConsistOf(
+				tls.TLS_AES_128_GCM_SHA256,
+				tls.TLS_AES_256_GCM_SHA384,
+			))
+			gomega.Expect(tlsConfig.CurvePreferences).To(gomega.ConsistOf(
+				tls.CurveP521,
+				tls.X25519MLKEM768,
+			))
 
 			gomega.Expect(EgressIPHealthCheckTLS.PrivKey).To(gomega.Equal("/client/privkey"))
 			gomega.Expect(EgressIPHealthCheckTLS.Cert).To(gomega.Equal("/client/cert"))
@@ -797,6 +878,7 @@ routing-table-id-start=2002
 			"-metrics-collection-interval=15",
 			"-tls-min-version=VersionTLS13",
 			"-tls-cipher-suites=TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384",
+			"-tls-curve-preferences=25,4588",
 			"-egressip-reachability-total-timeout=5",
 			"-egressip-node-healthcheck-port=4321",
 			"-enable-multi-network=true",

@@ -24,10 +24,16 @@ var (
 	EVPN                  = New("EVPN")
 	ExternalGateway       = New("ExternalGateway")
 	DisablePacketMTUCheck = New("DisablePacketMTUCheck")
+	// DPU covers specs that need the dpu-simulator two-cluster layout together
+	// with the Uplink e2e environment (OVN_TEST_DPU_UPLINK_*), and that disrupt
+	// a host node (e.g. delete and re-register it). They run in the dpu-sim
+	// no-overlay lane after the Uplink specs, via WHAT="DPU".
+	DPU                   = New("DPU")
 	VirtualMachineSupport = New("VirtualMachineSupport")
 	Interconnect          = New("Interconnect")
 	Multicast             = New("Multicast")
 	MultiHoming           = New("MultiHoming")
+	PersistentIPs         = New("PersistentIPs")
 	NodeIPMACMigration    = New("NodeIPMACMigration")
 	NoOverlay             = New("NoOverlay")
 	OVSCPUPin             = New("OVSCPUPin")
@@ -41,6 +47,7 @@ var (
 	NetworkQos                    = New("NetworkQos")
 	NetworkConnect                = New("NetworkConnect")
 	Metrics                       = New("Metrics")
+	MACSecurity                   = New("MACSecurity")
 )
 
 func New(name string) ginkgo.Labels {

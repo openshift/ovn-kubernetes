@@ -7,6 +7,8 @@ import (
 	"os"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/util/version"
+
 	configv1 "github.com/openshift/api/config/v1"
 	apifeatures "github.com/openshift/api/features"
 	operv1 "github.com/openshift/api/operator/v1"
@@ -295,8 +297,18 @@ func TestCheckForEVPN(t *testing.T) {
 		{
 			name: "all prerequisites met",
 			o: &OpenshiftInfraProvider{
+				clusterVersion:          version.MajorMinor(4, 21),
 				operNetwork:             fullNetwork,
 				clusterFeatureGate:      fullFeatureGate,
+				hasFRRExternalContainer: true,
+			},
+			want: true,
+		},
+		{
+			name: "all prerequisites met, cluster version is 4.22",
+			o: &OpenshiftInfraProvider{
+				clusterVersion:          version.MajorMinor(4, 22),
+				operNetwork:             fullNetwork,
 				hasFRRExternalContainer: true,
 			},
 			want: true,
@@ -313,6 +325,7 @@ func TestCheckForEVPN(t *testing.T) {
 		{
 			name: "missing EVPN feature gate",
 			o: &OpenshiftInfraProvider{
+				clusterVersion:          version.MajorMinor(4, 21),
 				operNetwork:             fullNetwork,
 				clusterFeatureGate:      nil,
 				hasFRRExternalContainer: true,
@@ -322,6 +335,7 @@ func TestCheckForEVPN(t *testing.T) {
 		{
 			name: "missing FRR route provider",
 			o: &OpenshiftInfraProvider{
+				clusterVersion: version.MajorMinor(4, 21),
 				operNetwork: &operv1.Network{
 					Spec: operv1.NetworkSpec{
 						DefaultNetwork: operv1.DefaultNetworkDefinition{
@@ -341,6 +355,7 @@ func TestCheckForEVPN(t *testing.T) {
 		{
 			name: "not local gateway mode",
 			o: &OpenshiftInfraProvider{
+				clusterVersion: version.MajorMinor(4, 21),
 				operNetwork: &operv1.Network{
 					Spec: operv1.NetworkSpec{
 						DefaultNetwork: operv1.DefaultNetworkDefinition{
@@ -365,6 +380,7 @@ func TestCheckForEVPN(t *testing.T) {
 		{
 			name: "no FRR external container",
 			o: &OpenshiftInfraProvider{
+				clusterVersion:          version.MajorMinor(4, 21),
 				operNetwork:             fullNetwork,
 				clusterFeatureGate:      fullFeatureGate,
 				hasFRRExternalContainer: false,

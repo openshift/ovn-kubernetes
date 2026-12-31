@@ -32,8 +32,9 @@ GO_VERSION ?= 1.26
 GO_IMAGE = quay.io/projectquay/golang:${GO_VERSION}
 OVN_KUBERNETES_DIR ?= .
 KUBECTL_MINOR ?= $(shell awk '/^[[:space:]]*k8s.io\/kubernetes v/ {gsub(/^v/, "", $$2); split($$2, version, "."); print version[1] "." version[2]; exit}' ../../go-controller/go.mod)
-UBUNTU_BASE_IMAGE ?= ubuntu:26.04
-FEDORA_BASE_IMAGE ?= quay.io/fedora/fedora:43
+UBUNTU_BASE_IMAGE ?= ubuntu:26.10
+OVN_DEB_VERSION ?= 26.09.0-1
+FEDORA_BASE_IMAGE ?= quay.io/fedora/fedora:44
 
 ifeq ($(strip $(KUBECTL_MINOR)),)
 $(error failed to derive KUBECTL_MINOR from ../../go-controller/go.mod)
@@ -52,6 +53,7 @@ ubuntu-image:
 		--build-arg BUILDER_IMAGE=${GO_IMAGE} \
 		--build-arg KUBECTL_MINOR=${KUBECTL_MINOR} \
 		--build-arg UBUNTU_BASE_IMAGE=${UBUNTU_BASE_IMAGE} \
+		--build-arg OVN_DEB_VERSION=${OVN_DEB_VERSION} \
 		--platform=linux/${ARCH} \
 		-t ${UBUNTU_IMAGE} \
 		-f Dockerfile.ubuntu ../..

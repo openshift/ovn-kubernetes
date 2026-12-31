@@ -15,6 +15,7 @@ import (
 
 	cnitypes "github.com/containernetworking/cni/pkg/types"
 	nettypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
+	nadclientfake "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/fake"
 	nadlisters "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/listers/k8s.cni.cncf.io/v1"
 	"github.com/onsi/gomega"
 	"github.com/onsi/gomega/format"
@@ -23,7 +24,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 
@@ -44,7 +47,7 @@ func TestNADNeedsUpdate_NotifiesReconcilersOnNoopUpdate(t *testing.T) {
 	keyCh := make(chan string, 1)
 	r := controller.NewReconciler("test-nad-reconciler", &controller.ReconcilerConfig{
 		RateLimiter: workqueue.DefaultTypedControllerRateLimiter[string](),
-		Reconcile: func(key string) error {
+		Reconcile: func(_ context.Context, key string) error {
 			keyCh <- key
 			return nil
 		},
@@ -76,7 +79,7 @@ func TestNADNeedsUpdate_DoesNotNotifyReconcilersOnRelevantUpdate(t *testing.T) {
 	keyCh := make(chan string, 1)
 	r := controller.NewReconciler("test-nad-reconciler", &controller.ReconcilerConfig{
 		RateLimiter: workqueue.DefaultTypedControllerRateLimiter[string](),
-		Reconcile: func(key string) error {
+		Reconcile: func(_ context.Context, key string) error {
 			keyCh <- key
 			return nil
 		},
@@ -103,6 +106,54 @@ func TestNADNeedsUpdate_DoesNotNotifyReconcilersOnRelevantUpdate(t *testing.T) {
 	g.Consistently(keyCh, 200*time.Millisecond).ShouldNot(gomega.Receive())
 }
 
+func TestNADNeedsUpdate_TunnelKeysAnnotation(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		oldKeys    string
+		newKeys    string
+		ownUpdate  bool
+		resync     bool
+		wantUpdate bool
+	}{
+		{name: "added", newKeys: "[16711684,16715779]", wantUpdate: true},
+		{name: "changed", oldKeys: "[16711684,16715779]", newKeys: "[16711684,16715780]", wantUpdate: true},
+		{name: "removed", oldKeys: "[16711684,16715779]", wantUpdate: true},
+		{name: "unchanged", oldKeys: "[16711684,16715779]", newKeys: "[16711684,16715779]"},
+		{name: "own allocation", newKeys: "[16711684,16715779]", ownUpdate: true},
+		{name: "resync", oldKeys: "[16711684,16715779]", newKeys: "[16711684,16715779]", resync: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &nadController{name: "test-nad-controller"}
+			oldNAD := &nettypes.NetworkAttachmentDefinition{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "ns", Name: "nad", ResourceVersion: "1",
+					Annotations: map[string]string{},
+				},
+			}
+			if tc.oldKeys != "" {
+				oldNAD.Annotations[types.OvnNetworkTunnelKeysAnnotation] = tc.oldKeys
+			}
+			newNAD := oldNAD.DeepCopy()
+			newNAD.ResourceVersion = "2"
+			if tc.newKeys == "" {
+				delete(newNAD.Annotations, types.OvnNetworkTunnelKeysAnnotation)
+			} else {
+				newNAD.Annotations[types.OvnNetworkTunnelKeysAnnotation] = tc.newKeys
+			}
+			if tc.ownUpdate {
+				updatedAt := metav1.NewTime(time.Unix(1, 0))
+				newNAD.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: c.name, Time: &updatedAt}}
+			}
+			if tc.resync {
+				newNAD.ResourceVersion = oldNAD.ResourceVersion
+			}
+			if got := c.nadNeedsUpdate(oldNAD, newNAD); got != tc.wantUpdate {
+				t.Fatalf("nadNeedsUpdate() = %t, want %t", got, tc.wantUpdate)
+			}
+		})
+	}
+}
+
 func TestSyncNAD_NotifiesReconcilers(t *testing.T) {
 	g := gomega.NewWithT(t)
 
@@ -114,7 +165,7 @@ func TestSyncNAD_NotifiesReconcilers(t *testing.T) {
 	keyCh := make(chan string, 1)
 	r := controller.NewReconciler("test-nad-reconciler-sync", &controller.ReconcilerConfig{
 		RateLimiter: workqueue.DefaultTypedControllerRateLimiter[string](),
-		Reconcile: func(key string) error {
+		Reconcile: func(_ context.Context, key string) error {
 			keyCh <- key
 			return nil
 		},
@@ -159,8 +210,49 @@ func TestSyncNAD_NotifiesReconcilers(t *testing.T) {
 
 	// The NAD has no network ID annotation so syncNAD will not ensure the network,
 	// but it should still notify all reconcilers.
-	g.Expect(c.syncNAD(nadKey, nad)).To(gomega.Succeed())
+	g.Expect(c.syncNAD(context.Background(), nadKey, nad)).To(gomega.Succeed())
 	g.Eventually(keyCh, time.Second).Should(gomega.Receive(gomega.Equal(nadKey)))
+}
+
+// TestGetActiveNetworkForNamespaceReturnsLiveDefaultNetwork ensures that for a
+// default-network (non-UDN) namespace, GetActiveNetworkForNamespace returns a netInfo
+// carrying the live default network's managed state (e.g. pod-network advertisement),
+// rather than a blank DefaultNetInfo. Before the fix it returned &util.DefaultNetInfo{},
+// so advertisement state was lost and callers (e.g. the EgressIP teardown path) wrongly
+// treated the advertised default network as not advertised.
+func TestGetActiveNetworkForNamespaceReturnsLiveDefaultNetwork(t *testing.T) {
+	g := gomega.NewWithT(t)
+
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+	t.Cleanup(func() {
+		g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+	})
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+
+	const nodeName = "node1"
+
+	// The live/managed default network is advertised at nodeName.
+	defaultNet := util.NewMutableNetInfo(&util.DefaultNetInfo{})
+	defaultNet.SetPodNetworkAdvertisedVRFs(map[string][]string{nodeName: {types.DefaultNetworkName}})
+
+	nc := &networkController{
+		networks:           map[string]util.MutableNetInfo{types.DefaultNetworkName: defaultNet},
+		networkControllers: map[string]*networkControllerState{},
+	}
+	c := &nadController{
+		name:              "test-nad-controller",
+		networkController: nc,
+		nads:              map[string]string{},
+		primaryNADs:       map[string]string{},
+		namespaceLister:   &fakeNamespaceLister{noUDNLabel: true},
+	}
+
+	netInfo, err := c.GetActiveNetworkForNamespace("default-namespace")
+	g.Expect(err).ToNot(gomega.HaveOccurred())
+	g.Expect(netInfo.GetNetworkName()).To(gomega.Equal(types.DefaultNetworkName))
+	g.Expect(util.IsPodNetworkAdvertisedAtNode(netInfo, nodeName)).To(gomega.BeTrue(),
+		"GetActiveNetworkForNamespace must return the live default network's advertisement state, not a blank DefaultNetInfo")
 }
 
 type testNetworkController struct {
@@ -192,7 +284,11 @@ func (tr *testNetworkRefReconciler) Reconcile(node, networkName string) {
 func (tnc *testNetworkController) Start(context.Context) error {
 	tnc.tcm.Lock()
 	delay := tnc.tcm.startDelay
+	beforeStart := tnc.tcm.beforeStart
 	tnc.tcm.Unlock()
+	if beforeStart != nil {
+		beforeStart()
+	}
 	if delay > 0 {
 		// Simulate a slow UDN Start so async syncAll can return before Start finishes.
 		time.Sleep(delay)
@@ -214,7 +310,7 @@ func (tnc *testNetworkController) Stop() {
 	tnc.tcm.stopped = append(tnc.tcm.stopped, testNetworkKey(tnc))
 }
 
-func (tnc *testNetworkController) Cleanup() error {
+func (tnc *testNetworkController) Cleanup(context.Context) error {
 	tnc.tcm.Lock()
 	defer tnc.tcm.Unlock()
 	fmt.Printf("cleaning up network: %s\n", testNetworkKey(tnc))
@@ -222,11 +318,11 @@ func (tnc *testNetworkController) Cleanup() error {
 	return tnc.tcm.raiseErrorWhenCleaningController
 }
 
-func (tnc *testNetworkController) Reconcile(netInfo util.NetInfo) error {
+func (tnc *testNetworkController) Reconcile(_ context.Context, netInfo util.NetInfo) error {
 	return util.ReconcileNetInfo(tnc.ReconcilableNetInfo, netInfo)
 }
 
-func (tnc *testNetworkController) HandleNetworkRefChange(node string, active bool) {
+func (tnc *testNetworkController) HandleNetworkRefChange(_ context.Context, node string, active bool) {
 	if tnc.handleRefChange != nil {
 		tnc.handleRefChange(node, active)
 	}
@@ -265,7 +361,7 @@ func TestSyncNAD_ForceDeleteKeepsCacheForExistingNAD(t *testing.T) {
 		},
 	}
 
-	g.Expect(c.syncNAD(key, nad)).To(gomega.Succeed())
+	g.Expect(c.syncNAD(context.Background(), key, nad)).To(gomega.Succeed())
 	g.Expect(c.nads).To(gomega.HaveKeyWithValue(key, "netA"))
 	g.Expect(c.primaryNADs).To(gomega.HaveKeyWithValue(ns, key))
 	g.Expect(c.markedForRemoval).ToNot(gomega.HaveKey(key))
@@ -292,7 +388,7 @@ func TestSyncNAD_ForceDeleteRemovesCacheOnActualDelete(t *testing.T) {
 		},
 	}
 
-	g.Expect(c.syncNAD(key, nil)).To(gomega.Succeed())
+	g.Expect(c.syncNAD(context.Background(), key, nil)).To(gomega.Succeed())
 	g.Expect(c.nads).ToNot(gomega.HaveKey(key))
 	g.Expect(c.primaryNADs).ToNot(gomega.HaveKey(ns))
 	g.Expect(c.markedForRemoval).ToNot(gomega.HaveKey(key))
@@ -328,10 +424,14 @@ func (f *fakeNADNamespaceLister) Get(name string) (*nettypes.NetworkAttachmentDe
 }
 
 type fakeNADLister struct {
-	nads map[string]*nettypes.NetworkAttachmentDefinition
+	nads    map[string]*nettypes.NetworkAttachmentDefinition
+	nadList []*nettypes.NetworkAttachmentDefinition
 }
 
 func (f *fakeNADLister) List(_ labels.Selector) ([]*nettypes.NetworkAttachmentDefinition, error) {
+	if f.nadList != nil {
+		return f.nadList, nil
+	}
 	result := []*nettypes.NetworkAttachmentDefinition{}
 	for _, nad := range f.nads {
 		result = append(result, nad)
@@ -376,7 +476,8 @@ type testControllerManager struct {
 	raiseErrorWhenStartingController error
 	raiseErrorWhenCleaningController error
 	// startDelay is applied inside testNetworkController.Start for async start tests.
-	startDelay time.Duration
+	startDelay  time.Duration
+	beforeStart func()
 
 	valid []util.NetInfo
 }
@@ -412,7 +513,11 @@ func (tcm *testControllerManager) Filter(*nettypes.NetworkAttachmentDefinition) 
 	return false, nil
 }
 
-type fakeNamespaceLister struct{}
+type fakeNamespaceLister struct {
+	// noUDNLabel, when true, returns namespaces WITHOUT the required UDN label,
+	// i.e. default-network namespaces. The zero value returns UDN namespaces.
+	noUDNLabel bool
+}
 
 func (f *fakeNamespaceLister) List(labels.Selector) (ret []*corev1.Namespace, err error) {
 	return nil, nil
@@ -421,10 +526,14 @@ func (f *fakeNamespaceLister) List(labels.Selector) (ret []*corev1.Namespace, er
 // Get retrieves the Namespace from the index for a given name.
 // Objects returned here must be treated as read-only.
 func (f *fakeNamespaceLister) Get(name string) (*corev1.Namespace, error) {
+	nsLabels := map[string]string{types.RequiredUDNNamespaceLabel: ""}
+	if f.noUDNLabel {
+		nsLabels = nil
+	}
 	return &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   name,
-			Labels: map[string]string{types.RequiredUDNNamespaceLabel: ""},
+			Labels: nsLabels,
 		},
 	}, nil
 }
@@ -923,7 +1032,7 @@ func TestNADController(t *testing.T) {
 					networkNames.Insert(currNetwork)
 				}
 				for _, network := range networkNames.UnsortedList() {
-					g.Expect(netController.syncNetwork(network)).To(gomega.Succeed())
+					g.Expect(netController.syncNetwork(context.Background(), network)).To(gomega.Succeed())
 				}
 			}
 
@@ -941,7 +1050,7 @@ func TestNADController(t *testing.T) {
 				}
 
 				prevNetwork := nadController.nads[args.nad]
-				err = nadController.syncNAD(args.nad, nad)
+				err = nadController.syncNAD(context.Background(), args.nad, nad)
 				if args.wantErr {
 					g.Expect(err).To(gomega.HaveOccurred())
 				} else {
@@ -976,20 +1085,24 @@ func TestNADController(t *testing.T) {
 						nadKeys := nadController.GetNADKeysForNetwork(name)
 						g.Expect(nadKeys).To(gomega.ConsistOf(expected.nads),
 							fmt.Sprintf("matching NADs for network %s", name))
-						id, err := nadController.networkIDAllocator.AllocateID(name)
-						g.Expect(err).ToNot(gomega.HaveOccurred())
-						g.Expect(netController.networks[name].GetNetworkID()).To(gomega.Equal(id))
+						networkID := nadController.networkIDAllocator.GetID(name)
+						g.Expect(networkID).NotTo(gomega.Equal(types.InvalidID))
+						g.Expect(netController.networks[name].GetNetworkID()).To(gomega.Equal(networkID))
 						if netInfo.TopologyType() == types.Layer2Topology && netInfo.IsPrimaryNetwork() {
-							tunnelKeys, err := nadController.tunnelKeysAllocator.AllocateKeys(name, id, 2)
-							g.Expect(err).ToNot(gomega.HaveOccurred())
-							g.Expect(netController.networks[name].GetTunnelKeys()).To(gomega.Equal(tunnelKeys))
+							tunnelKeys := netController.networks[name].GetTunnelKeys()
+							g.Expect(tunnelKeys).To(gomega.HaveLen(2))
+							g.Expect(tunnelKeys[0]).To(gomega.Equal(16711683 + networkID))
+							// Another owner cannot reserve the dynamic key, while the network
+							// can reserve its existing keys again without changing them.
+							g.Expect(nadController.tunnelKeysAllocator.ReserveKeys("test/"+name, tunnelKeys[1:])).NotTo(gomega.Succeed())
+							g.Expect(nadController.tunnelKeysAllocator.ReserveKeys(id.NetworkTunnelKeyOwner(name), tunnelKeys)).To(gomega.Succeed())
 						}
 						// test that the actual controllers have the expected config and NADs
 						if !netInfo.IsDefault() {
 							g.Expect(tcm.controllers).To(gomega.HaveKey(testNetworkKey))
 							g.Expect(util.AreNetworksCompatible(tcm.controllers[testNetworkKey], netInfo)).To(gomega.BeTrue(),
 								fmt.Sprintf("matching network config for network %s", name))
-							g.Expect(tcm.controllers[testNetworkKey].GetNetworkID()).To(gomega.Equal(id))
+							g.Expect(tcm.controllers[testNetworkKey].GetNetworkID()).To(gomega.Equal(networkID))
 							expectRunning = append(expectRunning, testNetworkKey)
 						}
 					}()
@@ -1101,7 +1214,7 @@ func TestNetworkGracePeriodCleanup(t *testing.T) {
 		NetworkAttachmentDefinitions(nad.Namespace).
 		Create(context.Background(), nad, metav1.CreateOptions{})
 	g.Expect(err).ToNot(gomega.HaveOccurred())
-	err = nadController.syncNAD(nadKey, nad)
+	err = nadController.syncNAD(context.Background(), nadKey, nad)
 	g.Expect(err).ToNot(gomega.HaveOccurred())
 	netInfo, err := util.NewNetInfo(netConf)
 	g.Expect(err).ToNot(gomega.HaveOccurred())
@@ -1118,7 +1231,7 @@ func TestNetworkGracePeriodCleanup(t *testing.T) {
 	// --- Step 2: Mark as inactive ---
 	// This triggers the grace-period timer, not immediate deletion.
 	nadController.podTracker.nodeNADToPodCache = map[string]map[string]map[string]struct{}{}
-	err = nadController.syncNAD(nadKey, nad)
+	err = nadController.syncNAD(context.Background(), nadKey, nad)
 	g.Expect(err).ToNot(gomega.HaveOccurred())
 	// --- Step 3: Verify that within the grace period, cleanup has NOT happened ---
 	g.Consistently(func() []string {
@@ -1186,11 +1299,11 @@ func TestFilteredNADDeleteReleasesNetworkID(t *testing.T) {
 	g.Expect(err).ToNot(gomega.HaveOccurred())
 
 	// Dynamic UDN is on and node is filtered, expect ID to be reserved anyway
-	g.Expect(nadController.syncNAD(nadKey, nad)).To(gomega.Succeed())
+	g.Expect(nadController.syncNAD(context.Background(), nadKey, nad)).To(gomega.Succeed())
 	g.Expect(nadController.networkIDAllocator.GetID(netInfo.GetNetworkName())).To(gomega.Equal(2))
 
 	// Simulate a delete on filtered network and makes sure it still releases the ID
-	g.Expect(nadController.syncNAD(nadKey, nil)).To(gomega.Succeed())
+	g.Expect(nadController.syncNAD(context.Background(), nadKey, nil)).To(gomega.Succeed())
 	g.Expect(nadController.networkIDAllocator.GetID(netInfo.GetNetworkName())).To(gomega.Equal(types.InvalidID))
 }
 
@@ -1260,16 +1373,16 @@ func TestFilteredAndActiveNADDeleteRetainsIDUntilNoRefs(t *testing.T) {
 	}}
 
 	// Active NAD should render, filtered NAD should not, but both should reserve ID.
-	g.Expect(nadController.syncNAD(nadKey1, nad1)).To(gomega.Succeed())
-	g.Expect(nadController.syncNAD(nadKey2, nad2)).To(gomega.Succeed())
+	g.Expect(nadController.syncNAD(context.Background(), nadKey1, nad1)).To(gomega.Succeed())
+	g.Expect(nadController.syncNAD(context.Background(), nadKey2, nad2)).To(gomega.Succeed())
 	g.Expect(nadController.networkIDAllocator.GetID(netConf.Name)).To(gomega.Equal(2))
 
 	// Delete active NAD; filtered NAD still references the network, so ID stays reserved.
-	g.Expect(nadController.syncNAD(nadKey1, nil)).To(gomega.Succeed())
+	g.Expect(nadController.syncNAD(context.Background(), nadKey1, nil)).To(gomega.Succeed())
 	g.Expect(nadController.networkIDAllocator.GetID(netConf.Name)).To(gomega.Equal(2))
 
 	// Delete filtered NAD; now no refs remain, so ID is released.
-	g.Expect(nadController.syncNAD(nadKey2, nil)).To(gomega.Succeed())
+	g.Expect(nadController.syncNAD(context.Background(), nadKey2, nil)).To(gomega.Succeed())
 	g.Expect(nadController.networkIDAllocator.GetID(netConf.Name)).To(gomega.Equal(types.InvalidID))
 }
 
@@ -1339,7 +1452,7 @@ func TestNodeHasNetworkIgnoresDynamicFilteringForBareNADs(t *testing.T) {
 				}}
 			}
 
-			g.Expect(nadController.syncNAD(nadKey, nad)).To(gomega.Succeed())
+			g.Expect(nadController.syncNAD(context.Background(), nadKey, nad)).To(gomega.Succeed())
 			g.Expect(nadController.NodeHasNetwork("node1", netConf.Name)).To(gomega.Equal(tt.expectNodeHasNet))
 			g.Expect(nadController.NodeHasNetwork("node2", netConf.Name)).To(gomega.Equal(tt.expectNodeHasNet))
 		})
@@ -1386,13 +1499,103 @@ func TestDynamicDeleteDoesNotReleaseNetworkID(t *testing.T) {
 	g.Expect(err).ToNot(gomega.HaveOccurred())
 
 	// Initial sync reserves the ID.
-	g.Expect(nadController.syncNAD(nadKey, nad)).To(gomega.Succeed())
+	g.Expect(nadController.syncNAD(context.Background(), nadKey, nad)).To(gomega.Succeed())
 	g.Expect(nadController.networkIDAllocator.GetID(netConf.Name)).To(gomega.Equal(2))
 
 	// Simulate inactive transition via expired grace period.
 	nadController.markedForRemoval = map[string]time.Time{nadKey: time.Now().Add(-time.Minute)}
-	g.Expect(nadController.syncNAD(nadKey, nad)).To(gomega.Succeed())
+	g.Expect(nadController.syncNAD(context.Background(), nadKey, nad)).To(gomega.Succeed())
 	g.Expect(nadController.networkIDAllocator.GetID(netConf.Name)).To(gomega.Equal(2))
+}
+
+func TestSyncAllReservesExistingAndLegacyIDsBeforeAllocation(t *testing.T) {
+	g := gomega.NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	fakeClient := util.GetOVNClientset(&corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "node",
+			Annotations: map[string]string{util.OvnNetworkIDs: `{"legacy":"2"}`},
+		},
+	}).GetClusterManagerClientset()
+	wf, err := factory.NewClusterManagerWatchFactory(fakeClient)
+	g.Expect(err).ToNot(gomega.HaveOccurred())
+	tcm := &testControllerManager{controllers: map[string]NetworkController{}}
+	controller, err := NewForCluster(tcm, wf, fakeClient, nil, id.NewTunnelKeyAllocator("TunnelKeys"))
+	g.Expect(err).ToNot(gomega.HaveOccurred())
+	defer controller.Stop()
+
+	nads := []*nettypes.NetworkAttachmentDefinition{}
+	for _, entry := range []struct {
+		name      string
+		networkID string
+	}{
+		{name: "new-network"},
+		{name: "healthy", networkID: "1"},
+		{name: "legacy"},
+	} {
+		annotations := map[string]string{types.OvnNetworkIDAnnotation: entry.networkID}
+		nad, err := buildNADWithAnnotations(entry.name, "test", &ovncnitypes.NetConf{
+			NetConf:  cnitypes.NetConf{Name: entry.name, Type: "ovn-k8s-cni-overlay"},
+			Topology: types.LocalnetTopology,
+			MTU:      1400,
+			NADName:  "test/" + entry.name,
+		}, annotations)
+		g.Expect(err).ToNot(gomega.HaveOccurred())
+		_, err = fakeClient.NetworkAttchDefClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("test").
+			Create(context.Background(), nad, metav1.CreateOptions{})
+		g.Expect(err).ToNot(gomega.HaveOccurred())
+		nads = append(nads, nad)
+	}
+	g.Expect(wf.Start()).To(gomega.Succeed())
+	defer wf.Shutdown()
+	c := controller.(*nadController)
+	// Allocate the new network only after existing and legacy IDs are reserved.
+	c.nadLister = &fakeNADLister{nadList: nads}
+	g.Expect(c.syncAll()).To(gomega.Succeed())
+	for name, wantID := range map[string]string{"new-network": "3", "healthy": "1", "legacy": "2"} {
+		nad, err := fakeClient.NetworkAttchDefClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("test").
+			Get(context.Background(), name, metav1.GetOptions{})
+		g.Expect(err).ToNot(gomega.HaveOccurred())
+		g.Expect(nad.Annotations[types.OvnNetworkIDAnnotation]).To(gomega.Equal(wantID), "network %s changed ID", name)
+	}
+}
+
+// A network rename can temporarily leave two NADs with the same valid allocation
+// annotation. Resolving that conflict must not take another network's existing ID.
+func TestSyncAllNetworkRenamePreservesOtherIDs(t *testing.T) {
+	g := gomega.NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	client := util.GetOVNClientset().GetClusterManagerClientset()
+	wf, err := factory.NewClusterManagerWatchFactory(client)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	manager, err := NewForCluster(&testControllerManager{controllers: map[string]NetworkController{}}, wf, client, nil, id.NewTunnelKeyAllocator("TunnelKeys"))
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	t.Cleanup(manager.Stop)
+	nads := []*nettypes.NetworkAttachmentDefinition{}
+	for _, entry := range []struct{ name, network, networkID, previous string }{
+		{"renamed", "renamed-network", "1", "original-network"},
+		{"original", "original-network", "1", "original-network"},
+		{"untouched", "untouched-network", "2", "untouched-network"},
+	} {
+		nad, buildErr := buildNADWithAnnotations(entry.name, "test", &ovncnitypes.NetConf{
+			NetConf:  cnitypes.NetConf{Name: entry.network, Type: "ovn-k8s-cni-overlay"},
+			Topology: types.LocalnetTopology, MTU: 1400, NADName: "test/" + entry.name,
+		}, map[string]string{types.OvnNetworkIDAnnotation: entry.networkID, types.OvnNetworkNameAnnotation: entry.previous})
+		g.Expect(buildErr).NotTo(gomega.HaveOccurred())
+		_, err = client.NetworkAttchDefClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("test").Create(context.Background(), nad, metav1.CreateOptions{})
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		nads = append(nads, nad)
+	}
+	g.Expect(wf.Start()).To(gomega.Succeed())
+	t.Cleanup(wf.Shutdown)
+	c := manager.(*nadController)
+	c.nadLister = &fakeNADLister{nadList: nads}
+	g.Expect(c.syncAll()).To(gomega.Succeed())
+	untouched, err := client.NetworkAttchDefClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("test").Get(context.Background(), "untouched", metav1.GetOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(untouched.Annotations[types.OvnNetworkIDAnnotation]).To(gomega.Equal("2"))
 }
 
 func TestSyncAll(t *testing.T) {
@@ -1714,10 +1917,23 @@ func TestSyncAll(t *testing.T) {
 			g.Expect(err).ToNot(gomega.HaveOccurred())
 			defer wf.Shutdown()
 
-			err = controller.Start()
-			g.Expect(err).ToNot(gomega.HaveOccurred())
-			// sync has already happened, stop
-			controller.Stop()
+			// Exercise initial synchronization without starting workers: annotation
+			// updates can otherwise reconcile NADs while the network controller
+			// takes the cleanup snapshot asserted below.
+			nadController := controller.(*nadController)
+			defer controller.Stop()
+			g.Expect(nadController.syncAll()).To(gomega.Succeed())
+			g.Expect(nadController.networkController.syncAll()).To(gomega.Succeed())
+
+			if tt.expectGeneratedID {
+				for _, testNAD := range tt.testNADs {
+					namespace, name, _ := strings.Cut(testNAD.name, "/")
+					nad, err := fakeClient.NetworkAttchDefClient.K8sCniCncfIoV1().
+						NetworkAttachmentDefinitions(namespace).Get(context.Background(), name, metav1.GetOptions{})
+					g.Expect(err).ToNot(gomega.HaveOccurred())
+					g.Expect(nad.Annotations[types.OvnNetworkIDAnnotation]).To(gomega.Equal("1"))
+				}
+			}
 
 			actualNetworks := map[string]util.NetInfo{}
 			for _, network := range tcm.valid {
@@ -1819,7 +2035,7 @@ func TestResourceCleanup(t *testing.T) {
 	g.Expect(err).ToNot(gomega.HaveOccurred())
 
 	// make annotation update fail (nad doesn't exist), make sure networkID and tunnel keys are released
-	err = nadController.syncNAD(nadKey, nad)
+	err = nadController.syncNAD(context.Background(), nadKey, nad)
 	g.Expect(err).To(gomega.HaveOccurred())
 	g.Expect(err.Error()).To(gomega.ContainSubstring("failed to annotate network ID and/or tunnel keys"))
 	// we know the allocated network ID was 1 and tunnelKeys were [16711684, 16715779] (first available IDs after Default network)
@@ -1828,6 +2044,81 @@ func TestResourceCleanup(t *testing.T) {
 	g.Expect(err).ToNot(gomega.HaveOccurred())
 	err = nadController.tunnelKeysAllocator.ReserveKeys("networkB", []int{16711684, 16715779})
 	g.Expect(err).ToNot(gomega.HaveOccurred())
+}
+
+func newClusterNADTestController(t *testing.T) (*nadController, *util.OVNClusterManagerClientset) {
+	t.Helper()
+	g := gomega.NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+	config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	tcm := &testControllerManager{
+		controllers: map[string]NetworkController{},
+		defaultNetwork: &testNetworkController{
+			ReconcilableNetInfo: &util.DefaultNetInfo{},
+		},
+	}
+	fakeClient := util.GetOVNClientset().GetClusterManagerClientset()
+	wf, err := factory.NewClusterManagerWatchFactory(fakeClient)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	c := &nadController{
+		nads:                map[string]string{},
+		primaryNADs:         map[string]string{},
+		networkController:   newNetworkController("", "", tcm, nil, false),
+		networkIDAllocator:  id.NewIDAllocator("NetworkIDs", MaxNetworks),
+		tunnelKeysAllocator: id.NewTunnelKeyAllocator("TunnelKeys"),
+		nadClient:           fakeClient.NetworkAttchDefClient,
+		namespaceLister:     &fakeNamespaceLister{},
+		nodeLister:          wf.NodeCoreInformer().Lister(),
+	}
+	g.Expect(c.networkIDAllocator.ReserveID(types.DefaultNetworkName, types.DefaultNetworkID)).To(gomega.Succeed())
+	g.Expect(c.networkController.Start()).To(gomega.Succeed())
+	t.Cleanup(c.networkController.Stop)
+	return c, fakeClient
+}
+
+func primaryLayer2NADConfig(nadKey string) *ovncnitypes.NetConf {
+	return &ovncnitypes.NetConf{
+		Topology: types.Layer2Topology,
+		NetConf: cnitypes.NetConf{
+			Name: "networkAPrimary",
+			Type: "ovn-k8s-cni-overlay",
+		},
+		Subnets: "10.1.130.0/24",
+		Role:    types.NetworkRolePrimary,
+		MTU:     1400,
+		NADName: nadKey,
+	}
+}
+
+func TestSyncNADKeepsReservedTunnelKeys(t *testing.T) {
+	g := gomega.NewWithT(t)
+	nadController, fakeClient := newClusterNADTestController(t)
+
+	nadNs := "test"
+	nadName := "nad_1"
+	nadKey := nadNs + "/" + nadName
+	netConf := primaryLayer2NADConfig(nadKey)
+	annotatedKeys := []int{16711684, 16715779}
+	nad, err := buildNADWithAnnotations(nadName, nadNs, netConf, map[string]string{
+		types.OvnNetworkIDAnnotation:         "1",
+		types.OvnNetworkTunnelKeysAnnotation: "[16711684,16715779]",
+	})
+	g.Expect(err).ToNot(gomega.HaveOccurred())
+	_, err = fakeClient.NetworkAttchDefClient.K8sCniCncfIoV1().
+		NetworkAttachmentDefinitions(nadNs).Create(context.Background(), nad, metav1.CreateOptions{})
+	g.Expect(err).ToNot(gomega.HaveOccurred())
+	// stand in for initTunnelKeysAllocator having seen this NAD at start up
+	g.Expect(nadController.networkIDAllocator.ReserveID(netConf.Name, 1)).To(gomega.Succeed())
+	g.Expect(nadController.tunnelKeysAllocator.ReserveKeys(id.NetworkTunnelKeyOwner(netConf.Name), annotatedKeys)).To(gomega.Succeed())
+
+	g.Expect(nadController.syncNAD(context.Background(), nadKey, nad)).To(gomega.Succeed())
+
+	updated, err := fakeClient.NetworkAttchDefClient.K8sCniCncfIoV1().
+		NetworkAttachmentDefinitions(nadNs).Get(context.Background(), nadName, metav1.GetOptions{})
+	g.Expect(err).ToNot(gomega.HaveOccurred())
+	g.Expect(updated.Annotations[types.OvnNetworkTunnelKeysAnnotation]).To(gomega.Equal("[16711684,16715779]"))
+	g.Expect(updated.Annotations[types.OvnNetworkIDAnnotation]).To(gomega.Equal("1"))
 }
 
 func buildNADWithAnnotations(name, namespace string, network *ovncnitypes.NetConf, annotations map[string]string) (*nettypes.NetworkAttachmentDefinition, error) {
@@ -1979,7 +2270,7 @@ func TestSyncCNCSyncsOnlyRequestedCNC(t *testing.T) {
 		},
 	}
 
-	g.Expect(nc.syncCNC(cncAB.Name)).To(gomega.Succeed())
+	g.Expect(nc.syncCNC(context.Background(), cncAB.Name)).To(gomega.Succeed())
 
 	g.Expect(nc.cncConnectedNetworks["net-a"].Has("net-b")).To(gomega.BeTrue())
 	g.Expect(nc.cncConnectedNetworks["net-b"].Has("net-a")).To(gomega.BeTrue())
@@ -1995,7 +2286,7 @@ func TestSyncCNCIndexesUnresolvedNetworkIDs(t *testing.T) {
 		"test-unresolved-cnc-index-reconciler",
 		&controller.ControllerConfig[networkconnectv1.ClusterNetworkConnect]{
 			RateLimiter: workqueue.DefaultTypedControllerRateLimiter[string](),
-			Reconcile: func(key string) error {
+			Reconcile: func(_ context.Context, key string) error {
 				reconcileCh <- key
 				return nil
 			},
@@ -2027,7 +2318,7 @@ func TestSyncCNCIndexesUnresolvedNetworkIDs(t *testing.T) {
 		},
 	}
 
-	g.Expect(nc.syncCNC(cnc.Name)).To(gomega.Succeed())
+	g.Expect(nc.syncCNC(context.Background(), cnc.Name)).To(gomega.Succeed())
 	g.Expect(nc.cncConnectedNetworks).To(gomega.BeEmpty())
 	g.Expect(nc.cncsByNetworkID[7].Has(cnc.Name)).To(gomega.BeTrue())
 
@@ -2088,7 +2379,7 @@ func TestSyncCNCDeletePreservesOtherConnectivity(t *testing.T) {
 	g.Expect(nc.cncConnectedNetworks["net-b"].Has("net-c")).To(gomega.BeTrue())
 
 	delete(cncLister.cncs, cncAB.Name)
-	g.Expect(nc.syncCNC(cncAB.Name)).To(gomega.Succeed())
+	g.Expect(nc.syncCNC(context.Background(), cncAB.Name)).To(gomega.Succeed())
 
 	g.Expect(nc.cncConnectedNetworks["net-b"].Has("net-c")).To(gomega.BeTrue())
 	g.Expect(nc.cncConnectedNetworks["net-c"].Has("net-b")).To(gomega.BeTrue())
@@ -2106,7 +2397,7 @@ func TestReconcileCNCsForNetworkIDsTargetsMatchingCNCs(t *testing.T) {
 		"test-targeted-cnc-reconciler",
 		&controller.ControllerConfig[networkconnectv1.ClusterNetworkConnect]{
 			RateLimiter: workqueue.DefaultTypedControllerRateLimiter[string](),
-			Reconcile: func(key string) error {
+			Reconcile: func(_ context.Context, key string) error {
 				reconcileCh <- key
 				return nil
 			},
@@ -2159,7 +2450,7 @@ func TestOnNetworkRefChangeReconcilesCNCConnectedNetworks(t *testing.T) {
 		"test-nad-sync-controller",
 		&controller.ControllerConfig[string]{
 			RateLimiter: workqueue.DefaultTypedControllerRateLimiter[string](),
-			Reconcile: func(key string) error {
+			Reconcile: func(_ context.Context, key string) error {
 				reconcileCh <- key
 				return nil
 			},
@@ -2267,7 +2558,7 @@ func TestSyncNADNotFilteredWhenCNCConnectedNetworkActive(t *testing.T) {
 	}}
 
 	nadKey := util.GetNADName(nadB.Namespace, nadB.Name)
-	g.Expect(nc.syncNAD(nadKey, nadB)).To(gomega.Succeed())
+	g.Expect(nc.syncNAD(context.Background(), nadKey, nadB)).To(gomega.Succeed())
 
 	// net-b must be rendered (not filtered) because net-a is active on this
 	// node and net-b is CNC-connected to net-a.
@@ -2325,7 +2616,7 @@ func TestSyncNADClearsStaleRemovalMarkWhenDynamicNetworkActive(t *testing.T) {
 		Controller: ptrTo(true),
 	}}
 
-	g.Expect(nc.syncNAD(key, nad)).To(gomega.Succeed())
+	g.Expect(nc.syncNAD(context.Background(), key, nad)).To(gomega.Succeed())
 
 	g.Expect(nc.networkController.getNetwork("net-a")).ToNot(gomega.BeNil())
 	g.Expect(nc.markedForRemoval).ToNot(gomega.HaveKey(key))
@@ -2383,7 +2674,7 @@ func TestSyncNADClearsExpiredRemovalMarkWhenDynamicNetworkActive(t *testing.T) {
 		cncConnectedNetworks:   map[string]sets.Set[string]{},
 	}
 
-	g.Expect(nc.syncNAD(key, nad)).To(gomega.Succeed())
+	g.Expect(nc.syncNAD(context.Background(), key, nad)).To(gomega.Succeed())
 
 	g.Expect(nc.markedForRemoval).ToNot(gomega.HaveKey(key))
 	g.Expect(nc.dynamicallyRemovedNADs.Has(key)).To(gomega.BeFalse())
@@ -2444,12 +2735,12 @@ func TestSyncNADDoesNotRescheduleAlreadyDynamicallyRemovedNAD(t *testing.T) {
 		cncConnectedNetworks:   map[string]sets.Set[string]{},
 	}
 
-	g.Expect(nc.syncNAD(key, nad)).To(gomega.Succeed())
+	g.Expect(nc.syncNAD(context.Background(), key, nad)).To(gomega.Succeed())
 	g.Expect(nc.markedForRemoval).ToNot(gomega.HaveKey(key))
 	g.Expect(nc.dynamicallyRemovedNADs.Has(key)).To(gomega.BeTrue())
 	g.Expect(nc.networkController.getNetwork("net-a")).To(gomega.BeNil())
 
-	g.Expect(nc.syncNAD(key, nad)).To(gomega.Succeed())
+	g.Expect(nc.syncNAD(context.Background(), key, nad)).To(gomega.Succeed())
 	g.Expect(nc.markedForRemoval).ToNot(gomega.HaveKey(key))
 	g.Expect(nc.dynamicallyRemovedNADs.Has(key)).To(gomega.BeTrue())
 }
@@ -2518,7 +2809,7 @@ func TestSyncNADDynamicRemovalDeletesNetworkWhenOtherNADsAlreadyRemoved(t *testi
 	nc, keyA, keyB, nadA := newDynamicRemovalTestController(g)
 	nc.dynamicallyRemovedNADs.Insert(keyB)
 
-	g.Expect(nc.syncNAD(keyA, nadA)).To(gomega.Succeed())
+	g.Expect(nc.syncNAD(context.Background(), keyA, nadA)).To(gomega.Succeed())
 	g.Expect(nc.markedForRemoval).ToNot(gomega.HaveKey(keyA))
 	g.Expect(nc.dynamicallyRemovedNADs.Has(keyA)).To(gomega.BeTrue())
 	g.Expect(nc.dynamicallyRemovedNADs.Has(keyB)).To(gomega.BeTrue())
@@ -2534,7 +2825,7 @@ func TestSyncNADDynamicRemovalKeepsNetworkWhileOtherNADInGracePeriod(t *testing.
 	nc, keyA, keyB, nadA := newDynamicRemovalTestController(g)
 	nc.markedForRemoval[keyB] = time.Now().Add(time.Hour)
 
-	g.Expect(nc.syncNAD(keyA, nadA)).To(gomega.Succeed())
+	g.Expect(nc.syncNAD(context.Background(), keyA, nadA)).To(gomega.Succeed())
 	g.Expect(nc.markedForRemoval).ToNot(gomega.HaveKey(keyA))
 	g.Expect(nc.markedForRemoval).To(gomega.HaveKey(keyB))
 	g.Expect(nc.dynamicallyRemovedNADs.Has(keyA)).To(gomega.BeTrue())
@@ -2551,7 +2842,7 @@ func TestSyncNADDeleteKeepsNetworkIDWhileOtherNADDynamicallyRemoved(t *testing.T
 
 	// nad-a is deleted from the API while nad-b, still in the informer, is
 	// only removed locally: the network goes away but keeps its ID for nad-b.
-	g.Expect(nc.syncNAD(keyA, nil)).To(gomega.Succeed())
+	g.Expect(nc.syncNAD(context.Background(), keyA, nil)).To(gomega.Succeed())
 	g.Expect(nc.nads).NotTo(gomega.HaveKey(keyA))
 	g.Expect(nc.nadsByNetwork["net-a"].UnsortedList()).To(gomega.ConsistOf(keyB))
 	g.Expect(nc.networkController.getNetwork("net-a")).To(gomega.BeNil())
@@ -2586,7 +2877,7 @@ func TestOnNetworkRefChangeNotifiesNetworkRefReconcilers(t *testing.T) {
 		"test-nad-sync-controller-for-network-ref",
 		&controller.ControllerConfig[string]{
 			RateLimiter: workqueue.DefaultTypedControllerRateLimiter[string](),
-			Reconcile: func(string) error {
+			Reconcile: func(_ context.Context, _ string) error {
 				return nil
 			},
 			Threadiness: 1,
@@ -2652,7 +2943,7 @@ func TestOnNetworkRefChangeNotifiesConnectedNetworkRefReconcilers(t *testing.T) 
 		"test-nad-sync-controller-for-connected-network-ref",
 		&controller.ControllerConfig[string]{
 			RateLimiter: workqueue.DefaultTypedControllerRateLimiter[string](),
-			Reconcile: func(string) error {
+			Reconcile: func(_ context.Context, _ string) error {
 				return nil
 			},
 			Threadiness: 1,
@@ -2757,7 +3048,7 @@ func TestOnNetworkRefChangeRendersCNCConnectedNetworksWhenNodeBecomesActive(t *t
 		"test-nad-sync-controller",
 		&controller.ControllerConfig[string]{
 			RateLimiter: workqueue.DefaultTypedControllerRateLimiter[string](),
-			Reconcile: func(key string) error {
+			Reconcile: func(_ context.Context, key string) error {
 				namespace, name, err := cache.SplitMetaNamespaceKey(key)
 				if err != nil {
 					return err
@@ -2770,7 +3061,7 @@ func TestOnNetworkRefChangeRendersCNCConnectedNetworksWhenNodeBecomesActive(t *t
 				if err != nil {
 					return err
 				}
-				return nc.syncNAD(key, nad)
+				return nc.syncNAD(context.Background(), key, nad)
 			},
 			Threadiness: 1,
 		},
@@ -2798,8 +3089,8 @@ func TestOnNetworkRefChangeRendersCNCConnectedNetworksWhenNodeBecomesActive(t *t
 	keyB := util.GetNADName(nadB.Namespace, nadB.Name)
 
 	// Initially no local refs: both networks stay filtered.
-	g.Expect(nc.syncNAD(keyA, nadA)).To(gomega.Succeed())
-	g.Expect(nc.syncNAD(keyB, nadB)).To(gomega.Succeed())
+	g.Expect(nc.syncNAD(context.Background(), keyA, nadA)).To(gomega.Succeed())
+	g.Expect(nc.syncNAD(context.Background(), keyB, nadB)).To(gomega.Succeed())
 	g.Expect(nc.networkController.getNetwork("net-a")).To(gomega.BeNil())
 	g.Expect(nc.networkController.getNetwork("net-b")).To(gomega.BeNil())
 
@@ -2906,7 +3197,7 @@ func TestOnNetworkRefChangeClearsCNCConnectedRemovalMarks(t *testing.T) {
 	}
 
 	nc.OnNetworkRefChange("node1", keyA, true)
-	g.Expect(nc.syncNAD(keyB, nadB)).To(gomega.Succeed())
+	g.Expect(nc.syncNAD(context.Background(), keyB, nadB)).To(gomega.Succeed())
 
 	g.Expect(nc.markedForRemoval).ToNot(gomega.HaveKey(keyB))
 }
@@ -2997,8 +3288,8 @@ func TestOnNetworkRefChangeMarksCNCConnectedNetworksInactive(t *testing.T) {
 	}
 
 	nc.OnNetworkRefChange("node1", keyA, false)
-	g.Expect(nc.syncNAD(keyA, nadA)).To(gomega.Succeed())
-	g.Expect(nc.syncNAD(keyB, nadB)).To(gomega.Succeed())
+	g.Expect(nc.syncNAD(context.Background(), keyA, nadA)).To(gomega.Succeed())
+	g.Expect(nc.syncNAD(context.Background(), keyB, nadB)).To(gomega.Succeed())
 
 	g.Expect(nc.markedForRemoval).To(gomega.HaveKey(keyA))
 	g.Expect(nc.markedForRemoval).To(gomega.HaveKey(keyB))
@@ -3075,7 +3366,7 @@ func TestOnNetworkRefChangeKeepsNADActiveWhenAnotherTrackerStillReferencesIt(t *
 	}
 
 	nc.OnNetworkRefChange("node1", key, false)
-	g.Expect(nc.syncNAD(key, nad)).To(gomega.Succeed())
+	g.Expect(nc.syncNAD(context.Background(), key, nad)).To(gomega.Succeed())
 
 	g.Expect(nc.markedForRemoval).ToNot(gomega.HaveKey(key))
 }
@@ -3287,7 +3578,7 @@ func TestOnNetworkRefChangeNotifiesNetworkController(t *testing.T) {
 
 			// Trigger network ref change.
 			nc.OnNetworkRefChange(nodeName, util.GetNADName(nad.Namespace, nad.Name), tt.notifyActive)
-			err = nc.networkController.syncNetwork(networkName)
+			err = nc.networkController.syncNetwork(context.Background(), networkName)
 			g.Expect(err).ToNot(gomega.HaveOccurred())
 
 			g.Expect(callCount).To(gomega.Equal(1))
@@ -3431,8 +3722,8 @@ func TestOnNetworkRefChangeNotifiesConnectedRemoteNetworkControllers(t *testing.
 			}
 
 			nc.OnNetworkRefChange("remote-node", keyA, tt.notifyActive)
-			g.Expect(nc.networkController.syncNetwork("net-a")).To(gomega.Succeed())
-			g.Expect(nc.networkController.syncNetwork("net-b")).To(gomega.Succeed())
+			g.Expect(nc.networkController.syncNetwork(context.Background(), "net-a")).To(gomega.Succeed())
+			g.Expect(nc.networkController.syncNetwork(context.Background(), "net-b")).To(gomega.Succeed())
 
 			for _, networkName := range []string{"net-a", "net-b"} {
 				g.Expect(callCount[networkName]).To(gomega.Equal(1), "network %s", networkName)
@@ -3478,4 +3769,254 @@ func TestGetActiveNetworkForNamespace_ReturnsNotFoundWhenNamespaceAbsent(t *test
 	_, err := c.GetActiveNetworkForNamespace("missing-ns")
 	g.Expect(err).To(gomega.HaveOccurred())
 	g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+}
+
+func TestNetworkChangePatchFailurePreservesPreviousAllocation(t *testing.T) {
+	g := gomega.NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+	config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	fakeClient := util.GetOVNClientset().GetClusterManagerClientset()
+	c := &nadController{
+		nadsByNetwork: map[string]sets.Set[string]{"old-network": sets.New("test/nad")},
+		networkController: newNetworkController("", "", &testControllerManager{
+			controllers: map[string]NetworkController{},
+		}, nil, false),
+		networkIDAllocator:  id.NewIDAllocator("NetworkIDs", MaxNetworks),
+		tunnelKeysAllocator: id.NewTunnelKeyAllocator("TunnelKeys"),
+		nadClient:           fakeClient.NetworkAttchDefClient,
+	}
+	g.Expect(c.networkIDAllocator.ReserveID(types.DefaultNetworkName, types.DefaultNetworkID)).To(gomega.Succeed())
+	g.Expect(c.networkIDAllocator.ReserveID("old-network", 1)).To(gomega.Succeed())
+	oldKeys, err := c.tunnelKeysAllocator.AllocateKeys(id.NetworkTunnelKeyOwner("old-network"), 1, 2)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	oldAnnotation, err := util.FormatTunnelKeysAnnotation(oldKeys)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	conf := &ovncnitypes.NetConf{
+		NetConf:  cnitypes.NetConf{Name: "new-network", Type: "ovn-k8s-cni-overlay"},
+		Topology: types.Layer2Topology,
+		Subnets:  "10.1.130.0/24",
+		Role:     types.NetworkRolePrimary,
+		NADName:  "test/nad",
+	}
+	nad, err := buildNADWithAnnotations("nad", "test", conf, map[string]string{
+		types.OvnNetworkNameAnnotation:       "old-network",
+		types.OvnNetworkIDAnnotation:         "1",
+		types.OvnNetworkTunnelKeysAnnotation: oldAnnotation,
+	})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	_, err = c.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("test").Create(context.Background(), nad, metav1.CreateOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	netInfo, err := util.NewNetInfo(conf)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	newNetwork := util.NewMutableNetInfo(netInfo)
+	failPatch := true
+	fakeClient.NetworkAttchDefClient.(*nadclientfake.Clientset).PrependReactor("patch", "network-attachment-definitions", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		if failPatch {
+			return true, nil, fmt.Errorf("temporary API failure")
+		}
+		return false, nil, nil
+	})
+
+	g.Expect(c.handleNetworkAnnotations(context.Background(), newNetwork, nad, "test/nad", "old-network")).To(gomega.MatchError(gomega.ContainSubstring("temporary API failure")))
+	g.Expect(c.networkIDAllocator.GetID("old-network")).To(gomega.Equal(1))
+	g.Expect(c.networkIDAllocator.GetID("new-network")).To(gomega.Equal(types.InvalidID))
+	g.Expect(c.networkIDAllocator.ReserveID("other", 1)).NotTo(gomega.Succeed())
+	g.Expect(c.tunnelKeysAllocator.ReserveKeys("other", oldKeys[1:])).NotTo(gomega.Succeed())
+	// Only the newly allocated dynamic key is released after the failed patch.
+	g.Expect(c.tunnelKeysAllocator.ReserveKeys("probe", []int{oldKeys[1] + 1})).To(gomega.Succeed())
+	c.tunnelKeysAllocator.ReleaseKeys("probe")
+	unchanged, err := c.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("test").Get(context.Background(), "nad", metav1.GetOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(unchanged.Annotations).To(gomega.Equal(nad.Annotations))
+
+	failPatch = false
+	g.Expect(c.handleNetworkAnnotations(context.Background(), newNetwork, nad, "test/nad", "old-network")).To(gomega.Succeed())
+	updated, err := c.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("test").Get(context.Background(), "nad", metav1.GetOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(updated.Annotations[types.OvnNetworkNameAnnotation]).To(gomega.Equal("new-network"))
+	g.Expect(updated.Annotations[types.OvnNetworkIDAnnotation]).To(gomega.Equal(strconv.Itoa(newNetwork.GetNetworkID())))
+	g.Expect(c.networkIDAllocator.GetID("old-network")).To(gomega.Equal(types.InvalidID))
+	g.Expect(c.networkIDAllocator.ReserveID("other", 1)).To(gomega.Succeed())
+	g.Expect(c.tunnelKeysAllocator.ReserveKeys("other", oldKeys[1:])).To(gomega.Succeed())
+	g.Expect(c.networkIDAllocator.ReserveID("probe", newNetwork.GetNetworkID())).NotTo(gomega.Succeed())
+	g.Expect(c.tunnelKeysAllocator.ReserveKeys("probe", newNetwork.GetTunnelKeys()[1:])).NotTo(gomega.Succeed())
+}
+
+func TestSyncNADPatchFailureCleansAllocations(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retry=%t", retry), func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			nadController, fakeClient := newClusterNADTestController(t)
+
+			nadNs := "test"
+			nadName := "nad_1"
+			nadKey := nadNs + "/" + nadName
+			netConf := primaryLayer2NADConfig(nadKey)
+			// A NAD can retain CM-written allocations while a non-OVN config is
+			// skipped at startup, then return to OVN with a different network name.
+			annotations := map[string]string{
+				types.OvnNetworkNameAnnotation:       "previous-network",
+				types.OvnNetworkIDAnnotation:         "1",
+				types.OvnNetworkTunnelKeysAnnotation: "[16711684,16715790]",
+			}
+			nad, err := buildNADWithAnnotations(nadName, nadNs, netConf, annotations)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			_, err = nadController.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions(nadNs).Create(context.Background(), nad, metav1.CreateOptions{})
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			failPatch := true
+			fakeClient.NetworkAttchDefClient.(*nadclientfake.Clientset).PrependReactor("patch", "network-attachment-definitions", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+				if failPatch {
+					return true, nil, fmt.Errorf("temporary API failure")
+				}
+				return false, nil, nil
+			})
+			g.Expect(nadController.syncNAD(context.Background(), nadKey, nad)).To(gomega.MatchError(gomega.ContainSubstring("temporary API failure")))
+			g.Expect(nadController.networkIDAllocator.GetID(netConf.Name)).To(gomega.Equal(types.InvalidID))
+			g.Expect(nadController.nads).NotTo(gomega.HaveKey(nadKey))
+			unchanged, err := nadController.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions(nadNs).Get(context.Background(), nadName, metav1.GetOptions{})
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(unchanged.Annotations).To(gomega.Equal(nad.Annotations))
+			g.Expect(nadController.tunnelKeysAllocator.ReserveKeys("probe", []int{16715790})).To(gomega.Succeed())
+			nadController.tunnelKeysAllocator.ReleaseKeys("probe")
+
+			var repairedKeys []int
+			if retry {
+				failPatch = false
+				g.Expect(nadController.syncNAD(context.Background(), nadKey, nad)).To(gomega.Succeed())
+				updated, getErr := nadController.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions(nadNs).Get(context.Background(), nadName, metav1.GetOptions{})
+				g.Expect(getErr).NotTo(gomega.HaveOccurred())
+				repairedKeys, err = util.ParseTunnelKeysAnnotation(updated.Annotations[types.OvnNetworkTunnelKeysAnnotation])
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				networkID := nadController.networkIDAllocator.GetID(netConf.Name)
+				g.Expect(repairedKeys).To(gomega.HaveLen(2))
+				g.Expect(repairedKeys[0]).To(gomega.Equal(16711683 + networkID))
+				g.Expect(nadController.tunnelKeysAllocator.ReserveKeys("probe", repairedKeys[1:])).NotTo(gomega.Succeed())
+				g.Expect(nadController.syncNAD(context.Background(), nadKey, updated)).To(gomega.Succeed())
+			}
+
+			// A delete before retry has no cached network; rollback must already have freed its reservations.
+			g.Expect(nadController.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions(nadNs).Delete(context.Background(), nadName, metav1.DeleteOptions{})).To(gomega.Succeed())
+			g.Expect(nadController.syncNAD(context.Background(), nadKey, nil)).To(gomega.Succeed())
+			g.Expect(nadController.networkIDAllocator.GetID(netConf.Name)).To(gomega.Equal(types.InvalidID))
+			g.Expect(nadController.networkIDAllocator.ReserveID("other", 1)).To(gomega.Succeed())
+			g.Expect(nadController.tunnelKeysAllocator.ReserveKeys("other", []int{16715790})).To(gomega.Succeed())
+			if len(repairedKeys) > 0 && repairedKeys[1] != 16715790 {
+				g.Expect(nadController.tunnelKeysAllocator.ReserveKeys("retry-probe", repairedKeys[1:])).To(gomega.Succeed())
+			}
+		})
+	}
+}
+
+func TestSyncNADConfigChangeUpdatesTunnelKeyCount(t *testing.T) {
+	g := gomega.NewWithT(t)
+	c, client := newClusterNADTestController(t)
+	conf := primaryLayer2NADConfig("test/nad")
+	nad, err := buildNADWithAnnotations("nad", "test", conf, nil)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	_, err = client.NetworkAttchDefClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("test").Create(context.Background(), nad, metav1.CreateOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(c.syncNAD(context.Background(), "test/nad", nad)).To(gomega.Succeed())
+	current, err := c.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("test").Get(context.Background(), "nad", metav1.GetOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	oldKeys, err := util.ParseTunnelKeysAnnotation(current.Annotations[types.OvnNetworkTunnelKeysAnnotation])
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(oldKeys).To(gomega.HaveLen(2))
+	failPatch := true
+	client.NetworkAttchDefClient.(*nadclientfake.Clientset).PrependReactor("patch", "network-attachment-definitions", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		if failPatch {
+			return true, nil, fmt.Errorf("temporary API failure")
+		}
+		return false, nil, nil
+	})
+	// Only the configuration changes; cluster-manager's annotations stay intact.
+	conf.Role = types.NetworkRoleSecondary
+	changed, err := buildNADWithAnnotations("nad", "test", conf, current.Annotations)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	_, err = c.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("test").Update(context.Background(), changed, metav1.UpdateOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(c.syncNAD(context.Background(), "test/nad", changed)).To(gomega.HaveOccurred())
+	g.Expect(c.tunnelKeysAllocator.ReserveKeys("probe", oldKeys[1:])).NotTo(gomega.Succeed())
+	failPatch = false
+	g.Expect(c.syncNAD(context.Background(), "test/nad", changed)).To(gomega.Succeed())
+	secondary, err := c.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("test").Get(context.Background(), "nad", metav1.GetOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	secondaryKeys, parseErr := util.ParseTunnelKeysAnnotation(secondary.Annotations[types.OvnNetworkTunnelKeysAnnotation])
+	g.Expect(parseErr).NotTo(gomega.HaveOccurred())
+	g.Expect(secondaryKeys).To(gomega.BeEmpty())
+	g.Expect(c.tunnelKeysAllocator.ReserveKeys("probe", oldKeys[1:])).To(gomega.Succeed())
+	c.tunnelKeysAllocator.ReleaseKeys("probe")
+	conf.Role = types.NetworkRolePrimary
+	changed, err = buildNADWithAnnotations("nad", "test", conf, secondary.Annotations)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	_, err = c.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("test").Update(context.Background(), changed, metav1.UpdateOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(c.syncNAD(context.Background(), "test/nad", changed)).To(gomega.Succeed())
+	primary, err := c.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("test").Get(context.Background(), "nad", metav1.GetOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	keys, err := util.ParseTunnelKeysAnnotation(primary.Annotations[types.OvnNetworkTunnelKeysAnnotation])
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(keys).To(gomega.HaveLen(2))
+	g.Expect(keys[0]).To(gomega.Equal(16711683 + c.networkIDAllocator.GetID(conf.Name)))
+	g.Expect(c.tunnelKeysAllocator.ReserveKeys("probe", keys[1:])).NotTo(gomega.Succeed())
+}
+
+func TestSyncNADPatchFailurePreservesSharedNetworkTunnelKeys(t *testing.T) {
+	g := gomega.NewWithT(t)
+	c, client := newClusterNADTestController(t)
+	conf := primaryLayer2NADConfig("first/nad")
+	first, err := buildNADWithAnnotations("nad", "first", conf, nil)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	_, err = c.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("first").Create(context.Background(), first, metav1.CreateOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(c.syncNAD(context.Background(), "first/nad", first)).To(gomega.Succeed())
+	saved, err := c.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("first").Get(context.Background(), "nad", metav1.GetOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	keys, err := util.ParseTunnelKeysAnnotation(saved.Annotations[types.OvnNetworkTunnelKeysAnnotation])
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	conf.NADName = "second/nad"
+	second, err := buildNADWithAnnotations("nad", "second", conf, nil)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	_, err = c.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("second").Create(context.Background(), second, metav1.CreateOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	client.NetworkAttchDefClient.(*nadclientfake.Clientset).PrependReactor("patch", "network-attachment-definitions", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, fmt.Errorf("temporary API failure")
+	})
+	g.Expect(c.syncNAD(context.Background(), "second/nad", second)).To(gomega.HaveOccurred())
+	g.Expect(c.tunnelKeysAllocator.ReserveKeys("probe", keys[1:])).NotTo(gomega.Succeed())
+	g.Expect(c.networkIDAllocator.GetID(conf.Name)).To(gomega.Equal(1))
+}
+
+func TestSyncNADPreservesTunnelKeysAfterSharedNetworkRename(t *testing.T) {
+	g := gomega.NewWithT(t)
+	c, _ := newClusterNADTestController(t)
+	oldKeys := []int{16711684, 16715779}
+	// A shared network's NAD was renamed in spec.config while CM was stopped.
+	// Startup reservation order can retain its keys under the new name while
+	// syncAll retains the original network's ID and assigns the renamed one ID 2.
+	g.Expect(c.tunnelKeysAllocator.ReserveKeys(id.NetworkTunnelKeyOwner("renamed"), oldKeys)).To(gomega.Succeed())
+	g.Expect(c.networkIDAllocator.ReserveID("original", 1)).To(gomega.Succeed())
+	g.Expect(c.networkIDAllocator.ReserveID("renamed", 2)).To(gomega.Succeed())
+	allocated := map[string][]int{}
+	for _, name := range []string{"original", "renamed"} {
+		conf := primaryLayer2NADConfig(name + "/nad")
+		conf.Name = name
+		nad, err := buildNADWithAnnotations("nad", name, conf, map[string]string{
+			types.OvnNetworkIDAnnotation:         "1",
+			types.OvnNetworkTunnelKeysAnnotation: "[16711684,16715779]",
+		})
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		_, err = c.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions(name).Create(context.Background(), nad, metav1.CreateOptions{})
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(c.syncNAD(context.Background(), name+"/nad", nad)).To(gomega.Succeed())
+		updated, err := c.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions(name).Get(context.Background(), "nad", metav1.GetOptions{})
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		allocated[name], err = util.ParseTunnelKeysAnnotation(updated.Annotations[types.OvnNetworkTunnelKeysAnnotation])
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(allocated[name]).To(gomega.HaveLen(2))
+		g.Expect(allocated[name][0]).To(gomega.Equal(16711683 + c.networkIDAllocator.GetID(name)))
+		g.Expect(c.tunnelKeysAllocator.ReserveKeys("probe", allocated[name][1:])).NotTo(gomega.Succeed())
+	}
+	g.Expect(allocated["renamed"][1:]).To(gomega.Equal(oldKeys[1:]))
+	g.Expect(allocated["original"][1]).NotTo(gomega.Equal(allocated["renamed"][1]))
 }

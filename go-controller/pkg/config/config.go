@@ -270,8 +270,10 @@ var (
 		ASNumber: 64512, // Default AS number
 	}
 
-	// Layer2UsesTransitRouter indicated whether the layer2 primary networks will use transit router.
-	// It is a per-node setting and is also reflected in the node annotations.
+	// Layer2UsesTransitRouter selects the current primary Layer2 topology.
+	// Both controller managers enable it at startup.
+	//
+	// DEPRECATED: retained only until the legacy topology branches are removed.
 	Layer2UsesTransitRouter bool
 )
 
@@ -508,8 +510,9 @@ type MetricsConfig struct {
 
 // TLSConfig holds TLS-related configuration parameters.
 type TLSConfig struct {
-	MinVersion   string `gcfg:"tls-min-version"`
-	CipherSuites string `gcfg:"tls-cipher-suites"`
+	MinVersion       string `gcfg:"tls-min-version"`
+	CipherSuites     string `gcfg:"tls-cipher-suites"`
+	CurvePreferences string `gcfg:"tls-curve-preferences"`
 
 	// ApplyOptions is the parsed and validated TLS configuration function
 	// that can be applied to tls.Config. This is populated during config
@@ -528,6 +531,34 @@ func (c *TLSConfig) ParseCipherSuites() []string {
 		}
 	}
 	return result
+}
+
+// ParseCurvePreferences parses the comma-separated CurvePreferences string into a slice of integers.
+// Returns an error if any value is not a valid integer or if a nonempty input contains no curve IDs.
+func (c *TLSConfig) ParseCurvePreferences() ([]int, error) {
+	// Empty string returns empty slice (default behavior)
+	if c.CurvePreferences == "" {
+		return nil, nil
+	}
+
+	curves := strings.Split(c.CurvePreferences, ",")
+	result := make([]int, 0, len(curves))
+	for _, curve := range curves {
+		if trimmed := strings.TrimSpace(curve); trimmed != "" {
+			val, err := strconv.Atoi(trimmed)
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, val)
+		}
+	}
+
+	// Reject nonempty input that yields no curve IDs (e.g., "," or ",,")
+	if len(result) == 0 {
+		return nil, fmt.Errorf("nonempty value contains no curve IDs")
+	}
+
+	return result, nil
 }
 
 // OVNKubernetesFeatureConfig holds OVN-Kubernetes feature enhancement config file parameters and command-line overrides
@@ -1156,9 +1187,9 @@ var CommonFlags = []cli.Flag{
 	},
 	&cli.StringFlag{
 		Name:        "cnilogfile",
-		Usage:       "path of a file to direct log from cni shim to output to",
+		Usage:       "path of a file to direct log from cni shim to output to, must be inside " + CNILogDir,
 		Destination: &cliConfig.Logging.CNIFile,
-		Value:       "/var/log/ovn-kubernetes/ovn-k8s-cni-overlay.log",
+		Value:       CNILogDir + "/ovn-k8s-cni-overlay.log",
 	},
 	&cli.StringFlag{
 		Name:        "libovsdblogfile",
@@ -1616,6 +1647,16 @@ var TLSFlags = []cli.Flag{
 		Name:        "tls-cipher-suites",
 		Usage:       "Comma-separated list of cipher suites (TLS 1.0-1.2 only; ignored for TLS 1.3)",
 		Destination: &cliConfig.TLS.CipherSuites,
+	},
+	&cli.StringFlag{
+		Name: "tls-curve-preferences",
+		Usage: "Comma-separated list of numeric Go crypto/tls CurveID values, as the allowed key exchange mechanisms " +
+			"for the server. The supported values depend on the Go version used. " +
+			"See https://pkg.go.dev/crypto/tls#CurveID for values supported for each Go version. " +
+			"The order of the list is ignored, and key exchange mechanisms are chosen " +
+			"by Go from this list using an internal preference order. " +
+			"If omitted, the default Go key-exchange mechanisms will be used.",
+		Destination: &cliConfig.TLS.CurvePreferences,
 	},
 }
 
@@ -2262,8 +2303,11 @@ func buildTLSConfig(cli, file *config) error {
 	}
 
 	// Parse and validate the TLS config, storing the result
-	var err error
-	TLS.ApplyOptions, err = tls.NewApplyConfigOptions(TLS.MinVersion, TLS.ParseCipherSuites())
+	curvePreferences, err := TLS.ParseCurvePreferences()
+	if err != nil {
+		return fmt.Errorf("invalid TLS curve preferences: %v", err)
+	}
+	TLS.ApplyOptions, err = tls.NewApplyConfigOptions(TLS.MinVersion, TLS.ParseCipherSuites(), curvePreferences)
 	if err != nil {
 		return fmt.Errorf("invalid TLS configuration: %v", err)
 	}
@@ -2841,16 +2885,22 @@ func InitConfigSa(ctx *cli.Context, exec kexec.Interface, saPath string, default
 	return initConfigWithPath(ctx, exec, saPath, defaults)
 }
 
-// stripTokenFromK8sConfig removes k8s SA token & CAData values
-// from the KubernetesConfig struct used for logging.
-func stripTokenFromK8sConfig() KubernetesConfig {
-	k8sConf := Kubernetes
-	// Token and CAData are sensitive fields so stripping
-	// them while logging.
+// redactKubernetesConfig returns a copy of k8sConf with the bearer token and
+// CA material cleared. Every log line that prints a KubernetesConfig must go
+// through it, and any new field carrying inline credentials must be cleared here.
+func redactKubernetesConfig(k8sConf KubernetesConfig) KubernetesConfig {
 	k8sConf.Token = ""
 	k8sConf.CACertData = ""
 	k8sConf.CAData = []byte{}
 	return k8sConf
+}
+
+// redactConfig returns a copy of cfg safe to log. The Kubernetes section is
+// the only one that carries inline credentials; every other section holds
+// file paths or non-secret settings.
+func redactConfig(cfg config) config {
+	cfg.Kubernetes = redactKubernetesConfig(cfg.Kubernetes)
+	return cfg
 }
 
 // initConfigWithPath reads the given config file (or if empty, reads the config file
@@ -2910,7 +2960,7 @@ func initConfigWithPath(ctx *cli.Context, exec kexec.Interface, saPath string, d
 			klog.Warningf("Warning on parsing config file: %s", err)
 		}
 		klog.Infof("Parsed config file %s", f.Name())
-		klog.Infof("Parsed config: %+v", cfg)
+		klog.Infof("Parsed config: %+v", redactConfig(cfg))
 	}
 
 	if defaults == nil {
@@ -2936,6 +2986,9 @@ func initConfigWithPath(ctx *cli.Context, exec kexec.Interface, saPath string, d
 	var level klog.Level
 	if err := level.Set(strconv.Itoa(Logging.Level)); err != nil {
 		return "", fmt.Errorf("failed to set klog log level %v", err)
+	}
+	if err := ValidateCNILogFile(Logging.CNIFile); err != nil {
+		return "", err
 	}
 	if Logging.File != "" {
 		klogFlags := flag.NewFlagSet("klog", flag.ExitOnError)
@@ -3054,7 +3107,7 @@ func initConfigWithPath(ctx *cli.Context, exec kexec.Interface, saPath string, d
 	klog.V(5).Infof("Monitoring config: %+v", Monitoring)
 	klog.V(5).Infof("IPFIX config: %+v", IPFIX)
 	klog.V(5).Infof("CNI config: %+v", CNI)
-	klog.V(5).Infof("Kubernetes config: %+v", stripTokenFromK8sConfig())
+	klog.V(5).Infof("Kubernetes config: %+v", redactKubernetesConfig(Kubernetes))
 	klog.V(5).Infof("Gateway config: %+v", Gateway)
 	klog.V(5).Infof("OVN North config: %+v", OvnNorth)
 	klog.V(5).Infof("OVN South config: %+v", OvnSouth)
@@ -3278,7 +3331,7 @@ func buildOvnKubeNodeConfig(cli, file *config) error {
 	// configure the management port.
 	if OvnKubeNode.MgmtPortNetdev != "" && OvnKubeNode.MgmtPortDPResourceName != "" {
 		klog.Warningf("ovnkube-node-mgmt-port-netdev (%s) and ovnkube-node-mgmt-port-dp-resource-name (%s) "+
-			"both specified. The provided netdev in ovnkube-node-mgmt-port-netdev will be overriden by a netdev "+
+			"both specified. The provided netdev in ovnkube-node-mgmt-port-netdev will be overridden by a netdev "+
 			"chosen by the resource provided by ovnkube-node-mgmt-port-dp-resource-name.",
 			OvnKubeNode.MgmtPortNetdev, OvnKubeNode.MgmtPortDPResourceName)
 	}
