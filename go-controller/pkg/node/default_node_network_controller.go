@@ -737,6 +737,22 @@ func createNodeManagementPortController(
 	return managementport.NewManagementPortController(ovsClient, node, subnets, netdevName, rep, routeManager, netInfo)
 }
 
+// removeStaleDPUHostAddressAnnotation clears state owned by DPU-host mode before
+// full-mode initialization continues, so consumers do not classify this node as a DPU host.
+func (nc *DefaultNodeNetworkController) removeStaleDPUHostAddressAnnotation() error {
+	if !config.IsModeFull() {
+		return nil
+	}
+
+	nodeAnnotator := kube.NewNodeAnnotator(nc.Kube, nc.name)
+	nodeAnnotator.Delete(util.OVNNodePrimaryDPUHostAddr)
+	if err := nodeAnnotator.Run(); err != nil {
+		return fmt.Errorf("failed to remove stale %s annotation from node %s: %w",
+			util.OVNNodePrimaryDPUHostAddr, nc.name, err)
+	}
+	return nil
+}
+
 // Init executes the first steps to start the DefaultNodeNetworkController.
 // It is split from Start() and executed before UserDefinedNodeNetworkController (UDNNC)
 // to allow UDNNC to reference the openflow manager created in Init.
@@ -745,6 +761,9 @@ func (nc *DefaultNodeNetworkController) Init(ctx context.Context) error {
 
 	if nc.name == "" {
 		return fmt.Errorf("ovnkube-node name is required")
+	}
+	if err := nc.removeStaleDPUHostAddressAnnotation(); err != nil {
+		return err
 	}
 
 	var err error
@@ -795,10 +814,8 @@ func (nc *DefaultNodeNetworkController) Init(ctx context.Context) error {
 	}
 
 	if !config.IsModeDPUHost() {
-		for _, auth := range []config.OvnAuthConfig{config.OvnNorth, config.OvnSouth} {
-			if err := auth.SetDBAuth(); err != nil {
-				return err
-			}
+		if err := config.OvnSouth.SetOVNRemote(); err != nil {
+			return err
 		}
 
 		err = setupOVNNode(node)
@@ -892,10 +909,8 @@ func (nc *DefaultNodeNetworkController) Init(ctx context.Context) error {
 
 	// Connect ovn-controller to SBDB
 	if config.IsModeDPU() || config.IsModeFull() {
-		for _, auth := range []config.OvnAuthConfig{config.OvnNorth, config.OvnSouth} {
-			if err := auth.SetDBAuth(); err != nil {
-				return fmt.Errorf("unable to set the authentication towards OVN local dbs")
-			}
+		if err := config.OvnSouth.SetOVNRemote(); err != nil {
+			return fmt.Errorf("unable to configure the local OVN Southbound database endpoint: %w", err)
 		}
 	}
 

@@ -20,10 +20,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	kerrors "k8s.io/apimachinery/pkg/util/errors"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 
@@ -54,6 +56,10 @@ type hostInterfaceState struct {
 	macAddress      net.HardwareAddr
 	ipAddresses     []*net.IPNet
 	defaultGateways []net.IP
+	// hostFunction identifies the SR-IOV function backing the host
+	// interface (a PF, or a VF on that PF); nil when the interface is
+	// neither or its indices cannot be resolved.
+	hostFunction *uplinkv1alpha1.HostFunction
 }
 
 type hostInterfaceDiscoverer interface {
@@ -63,6 +69,13 @@ type hostInterfaceDiscoverer interface {
 type ovsBridgeResolver interface {
 	// Resolve finds the OVS bridge for a host interface in Full mode.
 	Resolve(hostInterfaceName string) (string, error)
+	// ResolveByHostFunction finds the OVS bridge holding the representor of
+	// the host PF or VF identified by its host function in DPU mode.
+	// details must be non-nil. The resolved representor must peer with
+	// hostMAC: the published MAC is the uplink's identity, so indices that
+	// resolve a representor of some other host function are an error, not
+	// a match.
+	ResolveByHostFunction(details *uplinkv1alpha1.HostFunction, hostMAC net.HardwareAddr, nodeName string) (string, error)
 	// ResolveByHostMAC finds the OVS bridge by its host-side MAC in DPU mode.
 	ResolveByHostMAC(hostMAC net.HardwareAddr, nodeName string) (string, error)
 	// BridgeUplink returns the physical uplink port attached to an OVS bridge.
@@ -82,6 +95,17 @@ func newDiscoveryError(reason string, err error) error {
 	return &discoveryError{reason: reason, err: err}
 }
 
+// GatewayStateManager owns the node-local gateway cache and the gateway
+// condition published from it.
+type GatewayStateManager interface {
+	RepublishGatewayCondition(uplinkName string) error
+	// ConditionType is the UplinkState condition this manager publishes:
+	// GatewayReady, or HostGatewayReady on the DPU-host.
+	ConditionType() string
+	InvalidateGatewayState(uplinkName string)
+	DeleteGatewayState(uplinkName string)
+}
+
 // Controller publishes UplinkState discovery status for this node.
 type Controller struct {
 	nodeName string
@@ -91,8 +115,9 @@ type Controller struct {
 	uplinkStateLister uplinklisters.UplinkStateLister
 	nodeLister        corelisters.NodeLister
 
-	hostDiscoverer hostInterfaceDiscoverer
-	bridgeResolver ovsBridgeResolver
+	hostDiscoverer      hostInterfaceDiscoverer
+	bridgeResolver      ovsBridgeResolver
+	gatewayStateManager GatewayStateManager
 
 	uplinkController      controllerutil.Controller
 	uplinkStateController controllerutil.Controller
@@ -112,15 +137,17 @@ func discoveryRateLimiter() workqueue.TypedRateLimiter[string] {
 
 // NewController creates an ovnkube-node Uplink controller.
 func NewController(nodeName string, wf factory.NodeWatchFactory, ovnClient *util.OVNNodeClientset, ovsClient libovsdbclient.Client,
+	gatewayStateManager GatewayStateManager,
 ) *Controller {
 	c := &Controller{
-		nodeName:          nodeName,
-		uplinkClient:      ovnClient.UplinkClient,
-		uplinkLister:      wf.UplinkInformer().Lister(),
-		uplinkStateLister: wf.UplinkStateInformer().Lister(),
-		nodeLister:        wf.NodeCoreInformer().Lister(),
-		hostDiscoverer:    netlinkHostInterfaceDiscoverer{},
-		bridgeResolver:    defaultOVSBridgeResolver{ovsClient: ovsClient},
+		nodeName:            nodeName,
+		uplinkClient:        ovnClient.UplinkClient,
+		uplinkLister:        wf.UplinkInformer().Lister(),
+		uplinkStateLister:   wf.UplinkStateInformer().Lister(),
+		nodeLister:          wf.NodeCoreInformer().Lister(),
+		hostDiscoverer:      netlinkHostInterfaceDiscoverer{},
+		bridgeResolver:      defaultOVSBridgeResolver{ovsClient: ovsClient},
+		gatewayStateManager: gatewayStateManager,
 	}
 
 	uplinkCfg := &controllerutil.ControllerConfig[uplinkv1alpha1.Uplink]{
@@ -193,6 +220,9 @@ func (c *Controller) reconcileUplink(key string) error {
 	uplink, err := c.uplinkLister.Get(key)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
+			if c.gatewayStateManager != nil {
+				c.gatewayStateManager.DeleteGatewayState(key)
+			}
 			return c.deleteUplinkState(uplinkutil.StateName(key, c.nodeName))
 		}
 		return fmt.Errorf("failed to get Uplink %s: %w", key, err)
@@ -205,6 +235,9 @@ func (c *Controller) reconcileUplink(key string) error {
 
 	nodeConfig, nodeConfigErr := selectedNodeConfigForNode(uplink, node)
 	if nodeConfigErr == nil && nodeConfig == nil {
+		if c.gatewayStateManager != nil {
+			c.gatewayStateManager.InvalidateGatewayState(uplink.Name)
+		}
 		return c.deleteUplinkState(uplinkutil.StateName(uplink.Name, c.nodeName))
 	}
 
@@ -245,7 +278,7 @@ func (c *Controller) reconcileUplinkState(key string) error {
 	state, err := c.uplinkStateLister.Get(key)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil
+			return c.reconcileOwnerOfDeletedUplinkState(key)
 		}
 		return fmt.Errorf("failed to get UplinkState %s: %w", key, err)
 	}
@@ -254,6 +287,9 @@ func (c *Controller) reconcileUplinkState(key string) error {
 	uplink, err := c.uplinkLister.Get(uplinkName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
+			if c.gatewayStateManager != nil {
+				c.gatewayStateManager.DeleteGatewayState(uplinkName)
+			}
 			return nil
 		}
 		return fmt.Errorf("failed to get Uplink %s: %w", uplinkName, err)
@@ -277,7 +313,25 @@ func (c *Controller) reconcileUplinkState(key string) error {
 		))
 	}
 	if nodeConfig == nil {
+		if c.gatewayStateManager != nil {
+			c.gatewayStateManager.InvalidateGatewayState(uplinkName)
+		}
 		return c.deleteUplinkState(state.Name)
+	}
+
+	// An UplinkState recreated after an out-of-band deletion lost the gateway
+	// condition this node publishes, and nothing republishes it until a
+	// network event runs gateway reconciliation: restore it only after
+	// confirming this Uplink still selects the node. Intentional deselection
+	// starts a new gateway lifecycle and must not restore cached readiness.
+	// The gate checks the manager's own condition type: on a DPU-host that is
+	// HostGatewayReady, while GatewayReady on the same UplinkState belongs to
+	// the DPU and says nothing about the host-side condition.
+	if c.gatewayStateManager != nil &&
+		meta.FindStatusCondition(state.Status.Conditions, c.gatewayStateManager.ConditionType()) == nil {
+		if err := c.gatewayStateManager.RepublishGatewayCondition(uplinkName); err != nil {
+			return fmt.Errorf("failed to republish gateway condition for Uplink %s: %w", uplinkName, err)
+		}
 	}
 
 	hostInterfaceName := string(nodeConfig.HostInterfaceName)
@@ -339,7 +393,33 @@ func (c *Controller) reconcileUplinkState(key string) error {
 	}
 
 	if config.OvnKubeNode.Mode == ovntypes.NodeModeDPU {
-		bridgeName, err := c.bridgeResolver.ResolveByHostMAC(hostState.macAddress, c.nodeName)
+		// The published host function is a hint that resolves the
+		// representor and its bridge directly; a resolved representor is
+		// verified against the published host MAC, the uplink's identity.
+		// The host MAC scan over every bridge is the authoritative path:
+		// it serves DPU-hosts that publish no host function (non-SR-IOV
+		// host interface, or an older DPU-host) and is the fallback when
+		// the hint does not resolve, so a published host function can
+		// never break an uplink the MAC scan would resolve.
+		var bridgeName string
+		// The Resolved message names the resolution method so misbehavior of
+		// one method is observable from the UplinkState alone: the methods
+		// resolve the same bridge, so nothing else distinguishes them.
+		resolvedVia := "host MAC"
+		if hostState.hostFunction != nil {
+			bridgeName, err = c.bridgeResolver.ResolveByHostFunction(
+				hostState.hostFunction, hostState.macAddress, c.nodeName)
+			if err != nil {
+				klog.Warningf("UplinkState %s: host function %s did not resolve an OVS bridge, "+
+					"falling back to the host MAC scan: %v",
+					state.Name, util.HostFunctionName(hostState.hostFunction.PFID, hostState.hostFunction.VFID), err)
+				bridgeName, err = c.bridgeResolver.ResolveByHostMAC(hostState.macAddress, c.nodeName)
+			} else {
+				resolvedVia = "host function"
+			}
+		} else {
+			bridgeName, err = c.bridgeResolver.ResolveByHostMAC(hostState.macAddress, c.nodeName)
+		}
 		if err != nil {
 			return errors.Join(err, c.updateUplinkStateStatus(
 				state,
@@ -367,7 +447,7 @@ func (c *Controller) reconcileUplinkState(key string) error {
 			hostInterfaceName,
 			hostState,
 			bridgeName,
-			"Uplink DPU bridge discovery succeeded",
+			fmt.Sprintf("Uplink DPU bridge discovery succeeded via %s", resolvedVia),
 		)
 	}
 
@@ -402,6 +482,35 @@ func (c *Controller) reconcileUplinkState(key string) error {
 		bridgeName,
 		"Uplink discovery succeeded",
 	)
+}
+
+// reconcileOwnerOfDeletedUplinkState reacts to an UplinkState deletion: the deletion
+// generates no event on the Uplink that owns it, so reconcile that Uplink
+// here to recreate the UplinkState.
+func (c *Controller) reconcileOwnerOfDeletedUplinkState(key string) error {
+	uplinks, err := c.uplinkLister.List(labels.Everything())
+	if err != nil {
+		return fmt.Errorf("failed to list Uplinks: %w", err)
+	}
+	uplink, found := uplinkutil.UplinkForState(uplinks, []string{c.nodeName}, key)
+	if !found {
+		return nil
+	}
+	// The cluster-manager finalizer flow deletes the UplinkStates of a
+	// terminating Uplink before releasing it; don't recreate them.
+	if !uplink.DeletionTimestamp.IsZero() {
+		if c.gatewayStateManager != nil {
+			c.gatewayStateManager.DeleteGatewayState(uplink.Name)
+		}
+		return nil
+	}
+	klog.Infof("UplinkState %s was deleted, reconciling Uplink %s to recreate it", key, uplink.Name)
+	// Rate-limited so recreation backs off while the informer cache still
+	// misses a just-created UplinkState. Successful recreations reset the
+	// per-key backoff, so a persistent deleter is only throttled to the
+	// rate limiter's sustained token-bucket rate.
+	c.uplinkController.ReconcileRateLimited(uplink.Name)
+	return nil
 }
 
 func selectedNodeConfigForNode(
@@ -544,6 +653,14 @@ func (c *Controller) updateUplinkStateStatus(
 		}
 		statusApply = statusApply.WithIPAddresses(ipAddressCIDRs(hostState.ipAddresses)...)
 		statusApply = statusApply.WithDefaultGateways(ipAddresses(hostState.defaultGateways)...)
+		if hostState.hostFunction != nil {
+			hostFunctionApply := uplinkapply.HostFunction().
+				WithPFID(hostState.hostFunction.PFID)
+			if hostState.hostFunction.VFID != nil {
+				hostFunctionApply = hostFunctionApply.WithVFID(*hostState.hostFunction.VFID)
+			}
+			statusApply = statusApply.WithHostFunction(hostFunctionApply)
+		}
 	}
 	if config.OvnKubeNode.Mode != ovntypes.NodeModeDPUHost && bridgeName != "" {
 		statusApply = statusApply.WithOVSBridge(
@@ -607,12 +724,14 @@ func setUplinkStateHostStatus(status *uplinkv1alpha1.UplinkStateStatus, hostStat
 	status.MACAddress = ""
 	status.IPAddresses = nil
 	status.DefaultGateways = nil
+	status.HostFunction = nil
 	if hostState == nil {
 		return
 	}
 	if hostState.macAddress != nil {
 		status.MACAddress = uplinkv1alpha1.MACAddress(hostState.macAddress.String())
 	}
+	status.HostFunction = hostState.hostFunction.DeepCopy()
 	if ipAddresses := ipAddressCIDRs(hostState.ipAddresses); len(ipAddresses) > 0 {
 		status.IPAddresses = ipAddresses
 	}
@@ -825,6 +944,7 @@ func hostInterfaceStateFromStatus(
 		macAddress:      macAddress,
 		ipAddresses:     ipAddresses,
 		defaultGateways: defaultGateways,
+		hostFunction:    state.Status.HostFunction.DeepCopy(),
 	}, nil
 }
 
@@ -935,7 +1055,33 @@ func (d netlinkHostInterfaceDiscoverer) Discover(hostInterfaceName string) (*hos
 		macAddress:      macAddress,
 		ipAddresses:     addrs,
 		defaultGateways: defaultGateways,
+		hostFunction:    discoverHostFunction(hostInterfaceName),
 	}, nil
+}
+
+// discoverHostFunction resolves the PF (and, for a VF, the VF) index of the
+// host interface for the DPU side to resolve its representor and OVS bridge
+// directly. It is best-effort: only the DPU-host publishes host function,
+// and only an SR-IOV function has them, so any resolution failure means the
+// DPU falls back to resolving the bridge by host MAC.
+func discoverHostFunction(hostInterfaceName string) *uplinkv1alpha1.HostFunction {
+	if config.OvnKubeNode.Mode != ovntypes.NodeModeDPUHost {
+		return nil
+	}
+	vfDetails, vfErr := util.GetDPUOps().ResolveDeviceDetails(hostInterfaceName)
+	if vfErr == nil {
+		return &uplinkv1alpha1.HostFunction{
+			PFID: int32(vfDetails.PfId),
+			VFID: ptr.To(int32(vfDetails.FuncId)),
+		}
+	}
+	pfIndex, pfErr := util.GetDPUOps().ResolvePFIndex(hostInterfaceName)
+	if pfErr == nil {
+		return &uplinkv1alpha1.HostFunction{PFID: int32(pfIndex)}
+	}
+	klog.V(5).Infof("No host function for host interface %s: not a VF (%v), not a PF (%v)",
+		hostInterfaceName, vfErr, pfErr)
+	return nil
 }
 
 func isDefaultRoute(route netlink.Route) bool {
@@ -995,14 +1141,10 @@ func (r defaultOVSBridgeResolver) BridgeUplink(bridgeName string) (string, error
 		)
 	}
 
-	bridgePortIDs := make(map[string]struct{}, len(bridge.Ports))
-	for _, portID := range bridge.Ports {
-		bridgePortIDs[portID] = struct{}{}
-	}
-	ports, err := libovsdbops.FindOVSPortsWithPredicate(r.ovsClient, func(port *vswitchd.Port) bool {
-		_, ok := bridgePortIDs[port.UUID]
-		return ok
-	})
+	ctx, cancel := context.WithTimeout(context.Background(), config.Default.OVSDBTxnTimeout)
+	ports := []*vswitchd.Port{}
+	err = r.ovsClient.WhereCacheByUUIDs(func(*vswitchd.Port) bool { return true }, bridge.Ports...).List(ctx, &ports)
+	cancel()
 	if err != nil {
 		return "", newDiscoveryError(
 			uplinkv1alpha1.UplinkStateReasonBridgeUplinkNotFound,
@@ -1010,16 +1152,14 @@ func (r defaultOVSBridgeResolver) BridgeUplink(bridgeName string) (string, error
 		)
 	}
 
-	interfaceIDs := map[string]struct{}{}
+	interfaceIDs := []string{}
 	for _, port := range ports {
-		for _, interfaceID := range port.Interfaces {
-			interfaceIDs[interfaceID] = struct{}{}
-		}
+		interfaceIDs = append(interfaceIDs, port.Interfaces...)
 	}
-	interfaces, err := ovsops.FindInterfacesWithPredicate(r.ovsClient, func(iface *vswitchd.Interface) bool {
-		_, ok := interfaceIDs[iface.UUID]
-		return ok
-	})
+	interfaces := []*vswitchd.Interface{}
+	ctx, cancel = context.WithTimeout(context.Background(), config.Default.OVSDBTxnTimeout)
+	err = r.ovsClient.WhereCacheByUUIDs(func(*vswitchd.Interface) bool { return true }, interfaceIDs...).List(ctx, &interfaces)
+	cancel()
 	if err != nil {
 		return "", newDiscoveryError(
 			uplinkv1alpha1.UplinkStateReasonBridgeUplinkNotFound,
@@ -1113,6 +1253,47 @@ func (r defaultOVSBridgeResolver) BridgeUplink(bridgeName string) (string, error
 	return uplinkName, nil
 }
 
+// ResolveByHostFunction turns published host function data into the OVS
+// bridge holding the uplink representor. The DPU-host publishes, best
+// effort, two ways to identify the backing function, and the DPU tries
+// the corresponding lookups in order:
+//
+//	published input             lookup on the DPU
+//
+//	1. hostFunction.pfID/vfID   phys_port_name match on "c1pf<P>vf<V>"
+//	   (indices)                or legacy "pf<P>vf<V>" (pfID 0/1 only)
+//
+//	2. macAddress               scan every bridge for the representor
+//	   (identity)               whose host peer MAC is macAddress
+//
+// A representor from 1 must peer with macAddress when that peer MAC is
+// readable, and its bridge comes from the OVS port-to-bridge lookup.
+// Method 2 needs no verification (the match is the identity) and yields
+// the bridge directly; the reconcile loop runs it as the fallback when 1
+// fails (see ResolveByHostMAC).
+func (r defaultOVSBridgeResolver) ResolveByHostFunction(
+	details *uplinkv1alpha1.HostFunction,
+	hostMAC net.HardwareAddr,
+	nodeName string,
+) (string, error) {
+	function := util.HostFunctionName(details.PFID, details.VFID)
+	rep, err := util.FindHostRepresentorByFunction(details.PFID, details.VFID, hostMAC, nodeName)
+	if err != nil {
+		return "", newDiscoveryError(uplinkv1alpha1.UplinkStateReasonBridgeNotFound, err)
+	}
+	bridgeName, err := r.bridgeForPortOrInterface(rep)
+	if err != nil {
+		return "", newDiscoveryError(
+			uplinkv1alpha1.UplinkStateReasonBridgeNotFound,
+			fmt.Errorf("failed to resolve OVS bridge for host function %s representor %s: %w",
+				function, rep, err),
+		)
+	}
+	klog.Infof("Resolved Uplink host function %s to OVS bridge %s via DPU representor %s",
+		function, bridgeName, rep)
+	return bridgeName, nil
+}
+
 func (r defaultOVSBridgeResolver) ResolveByHostMAC(hostMAC net.HardwareAddr, nodeName string) (string, error) {
 	bridges, err := ovsops.ListBridges(r.ovsClient)
 	if err != nil {
@@ -1152,30 +1333,9 @@ func (r defaultOVSBridgeResolver) ResolveByHostMAC(hostMAC net.HardwareAddr, nod
 }
 
 func (r defaultOVSBridgeResolver) bridgeForPortOrInterface(name string) (string, error) {
-	interfaces, err := ovsops.FindInterfacesWithPredicate(r.ovsClient, func(iface *vswitchd.Interface) bool {
-		return iface.Name == name
-	})
+	ports, err := libovsdbops.FindPortsForPortOrInterface(r.ovsClient, name)
 	if err != nil {
-		return "", fmt.Errorf("failed to look up OVS interface %s: %w", name, err)
-	}
-	interfaceIDs := make(map[string]struct{}, len(interfaces))
-	for _, iface := range interfaces {
-		interfaceIDs[iface.UUID] = struct{}{}
-	}
-
-	ports, err := libovsdbops.FindOVSPortsWithPredicate(r.ovsClient, func(port *vswitchd.Port) bool {
-		if port.Name == name {
-			return true
-		}
-		for _, interfaceID := range port.Interfaces {
-			if _, ok := interfaceIDs[interfaceID]; ok {
-				return true
-			}
-		}
-		return false
-	})
-	if err != nil {
-		return "", fmt.Errorf("failed to look up OVS port for %s: %w", name, err)
+		return "", err
 	}
 	if len(ports) == 0 {
 		return "", fmt.Errorf("OVS port or interface %s not found: %w", name, libovsdbclient.ErrNotFound)

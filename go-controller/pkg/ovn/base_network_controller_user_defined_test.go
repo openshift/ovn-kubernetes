@@ -10,6 +10,8 @@ import (
 	gotesting "testing"
 	"time"
 
+	cnitypes "github.com/containernetworking/cni/pkg/types"
+	nettypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	corev1 "k8s.io/api/core/v1"
@@ -19,6 +21,7 @@ import (
 	utilnet "k8s.io/utils/net"
 	"k8s.io/utils/ptr"
 
+	ovncnitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
@@ -641,6 +644,168 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 		})
 	})
 
+	It("removes a cached pod port after its NAD mapping is deleted", func() {
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		layer2NAD := ovntest.GenerateNAD("bluenet", "rednad", "greenamespace",
+			types.Layer2Topology, "100.128.0.0/16", types.NetworkRoleSecondary)
+		netInfo, err := util.ParseNADInfo(layer2NAD)
+		Expect(err).NotTo(HaveOccurred())
+
+		const (
+			nodeName      = "worker1"
+			podName       = "pod1"
+			nadKey        = "greenamespace/rednad"
+			foreignNADKey = "greenamespace/orangenad"
+			foreignSwitch = "orangenet_ovn-layer2-switch"
+		)
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "greenamespace",
+				Name:      podName,
+			},
+			Spec: corev1.PodSpec{NodeName: nodeName},
+		}
+		podIPs, err := util.ParseIPNets([]string{"100.128.0.2/16"})
+		Expect(err).NotTo(HaveOccurred())
+		podMAC, err := net.ParseMAC("0a:58:64:80:00:02")
+		Expect(err).NotTo(HaveOccurred())
+		pod.Annotations, err = util.MarshalPodAnnotation(pod.Annotations,
+			&util.PodAnnotation{IPs: podIPs, MAC: podMAC}, nadKey)
+		Expect(err).NotTo(HaveOccurred())
+		pod.Annotations, err = util.MarshalPodAnnotation(pod.Annotations,
+			&util.PodAnnotation{IPs: podIPs, MAC: podMAC}, foreignNADKey)
+		Expect(err).NotTo(HaveOccurred())
+
+		switchName := netInfo.GetNetworkScopedSwitchName(types.OVNLayer2Switch)
+		lspName := util.GetUserDefinedNetworkLogicalPortName(
+			pod.Namespace, pod.Name, nadKey)
+		foreignLSPName := util.GetUserDefinedNetworkLogicalPortName(
+			pod.Namespace, pod.Name, foreignNADKey)
+		lsp := &nbdb.LogicalSwitchPort{UUID: lspName + "-UUID", Name: lspName}
+		foreignLSP := &nbdb.LogicalSwitchPort{
+			UUID: foreignLSPName + "-UUID",
+			Name: foreignLSPName,
+		}
+		logicalSwitch := &nbdb.LogicalSwitch{
+			UUID:  switchName + "-UUID",
+			Name:  switchName,
+			Ports: []string{lsp.UUID},
+		}
+		foreignLogicalSwitch := &nbdb.LogicalSwitch{
+			UUID:  foreignSwitch + "-UUID",
+			Name:  foreignSwitch,
+			Ports: []string{foreignLSP.UUID},
+		}
+
+		fakeOVN := NewFakeOVN(false, nodeName)
+		fakeOVN.startWithDBSetup(libovsdbtest.TestSetup{
+			NBData: []libovsdbtest.TestData{
+				logicalSwitch,
+				lsp,
+				foreignLogicalSwitch,
+				foreignLSP,
+			},
+		}, pod)
+		DeferCleanup(fakeOVN.shutdown)
+		Expect(fakeOVN.NewUserDefinedNetworkController(layer2NAD)).To(Succeed())
+		controller, ok := fakeOVN.userDefinedNetworkControllers["bluenet"]
+		Expect(ok).To(BeTrue())
+		controller.bnc.networkManager = (&networkmanager.FakeNetworkManager{
+			PrimaryNetworks: map[string]util.NetInfo{},
+			NADNetworks:     map[string]util.NetInfo{},
+		}).Interface()
+
+		portInfoMap := map[string]*lpInfo{
+			nadKey: fakeOVN.portCache.add(
+				pod, switchName, nadKey, lsp.UUID, podMAC, podIPs),
+			foreignNADKey: fakeOVN.portCache.add(
+				pod, foreignSwitch, foreignNADKey,
+				foreignLSP.UUID, podMAC, podIPs),
+		}
+		Expect(controller.bnc.removePodForUserDefinedNetwork(
+			pod, portInfoMap)).To(Succeed())
+
+		expectedSwitch := logicalSwitch.DeepCopy()
+		expectedSwitch.Ports = nil
+		Expect(fakeOVN.nbClient).To(libovsdbtest.HaveData(
+			expectedSwitch,
+			foreignLogicalSwitch,
+			foreignLSP,
+		))
+	})
+
+	It("processes a primary UDN pod delete while its namespace exists after the NAD mapping is deleted", func() {
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+		layer2NAD := ovntest.GenerateNAD("bluenet", "rednad", "greenamespace",
+			types.Layer2Topology, "100.128.0.0/16", types.NetworkRolePrimary)
+		netInfo, err := util.ParseNADInfo(layer2NAD)
+		Expect(err).NotTo(HaveOccurred())
+
+		const (
+			nodeName = "worker1"
+			podName  = "pod1"
+			nadKey   = "greenamespace/rednad"
+		)
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "greenamespace",
+				Name:      podName,
+			},
+			Spec: corev1.PodSpec{NodeName: nodeName},
+		}
+		podIPs, err := util.ParseIPNets([]string{"100.128.0.2/16"})
+		Expect(err).NotTo(HaveOccurred())
+		podMAC, err := net.ParseMAC("0a:58:64:80:00:02")
+		Expect(err).NotTo(HaveOccurred())
+		pod.Annotations, err = util.MarshalPodAnnotation(pod.Annotations,
+			&util.PodAnnotation{IPs: podIPs, MAC: podMAC}, nadKey)
+		Expect(err).NotTo(HaveOccurred())
+
+		switchName := netInfo.GetNetworkScopedSwitchName(types.OVNLayer2Switch)
+		logicalSwitch := &nbdb.LogicalSwitch{
+			UUID: switchName + "-UUID",
+			Name: switchName,
+		}
+		lspName := util.GetUserDefinedNetworkLogicalPortName(
+			pod.Namespace, pod.Name, nadKey)
+		lsp := &nbdb.LogicalSwitchPort{UUID: lspName + "-UUID", Name: lspName}
+
+		fakeOVN := NewFakeOVN(false, nodeName)
+		fakeOVN.startWithDBSetup(libovsdbtest.TestSetup{
+			NBData: []libovsdbtest.TestData{logicalSwitch},
+		})
+		DeferCleanup(fakeOVN.shutdown)
+		Expect(fakeOVN.NewUserDefinedNetworkController(layer2NAD)).To(Succeed())
+		controller, ok := fakeOVN.userDefinedNetworkControllers["bluenet"]
+		Expect(ok).To(BeTrue())
+		fakeNetworkManager := &networkmanager.FakeNetworkManager{
+			PrimaryNetworks: map[string]util.NetInfo{pod.Namespace: netInfo},
+			NADNetworks:     map[string]util.NetInfo{},
+		}
+		controller.bnc.networkManager = fakeNetworkManager.Interface()
+		Expect(controller.bnc.WatchPods()).To(Succeed())
+
+		_, err = fakeOVN.fakeClient.KubeClient.CoreV1().Pods(pod.Namespace).
+			Create(context.Background(), pod, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() error {
+			_, err := fakeOVN.watcher.GetPod(pod.Namespace, pod.Name)
+			return err
+		}).Should(Succeed())
+
+		Expect(libovsdbops.CreateOrUpdateLogicalSwitchPortsOnSwitch(
+			fakeOVN.nbClient, &nbdb.LogicalSwitch{Name: switchName}, lsp)).To(Succeed())
+		fakeOVN.portCache.add(pod, switchName, nadKey, lsp.UUID, podMAC, podIPs)
+		_, err = fakeNetworkManager.GetPrimaryNADForNamespace(pod.Namespace)
+		Expect(err).To(MatchError(util.IsInvalidPrimaryNetworkError, "IsInvalidPrimaryNetworkError"))
+		Expect(controller.bnc.FilterOutResource(factory.PodType, pod)).To(BeTrue())
+
+		Expect(fakeOVN.fakeClient.KubeClient.CoreV1().Pods(pod.Namespace).
+			Delete(context.Background(), pod.Name, metav1.DeleteOptions{})).To(Succeed())
+		Eventually(fakeOVN.nbClient).Should(libovsdbtest.HaveData(logicalSwitch))
+	})
+
 })
 
 func TestAdvertisedSharedGatewaySNATUsesLiveAllowedExtIPSets(t *gotesting.T) {
@@ -866,6 +1031,243 @@ func expectAdvertisedSNATUsesDestinationMatch(
 	g.Expect(snats[1].AllowedExtIPs).To(BeNil())
 	g.Expect(snats[1].ExemptedExtIPs).To(BeNil())
 }
+
+var _ = Describe("dhcpPodNetworkUpdated", func() {
+	newController := func(ipamType string) *BaseUserDefinedNetworkController {
+		netconf := &ovncnitypes.NetConf{
+			NetConf: cnitypes.NetConf{
+				Name: "localnet-net",
+				Type: "ovn-k8s-cni-overlay",
+				IPAM: cnitypes.IPAM{Type: ipamType},
+			},
+			NADName:  "foo-ns/localnet-nad",
+			Topology: types.LocalnetTopology,
+		}
+		netInfo, err := util.NewNetInfo(netconf)
+		Expect(err).NotTo(HaveOccurred())
+		return &BaseUserDefinedNetworkController{
+			BaseNetworkController: BaseNetworkController{
+				ReconcilableNetInfo: util.NewReconcilableNetInfo(netInfo),
+				networkManager: &networkmanager.FakeNetworkManager{
+					NADNetworks: map[string]util.NetInfo{"foo-ns/localnet-nad": netInfo},
+				},
+			},
+		}
+	}
+
+	// podNetworks maps NAD keys to their pod-networks annotation entries;
+	// a nil map stands for "no pod at all"
+	type podNetworks map[string]*util.PodAnnotation
+
+	podWithNetworks := func(networks podNetworks) *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "bar-pod",
+				Namespace: "foo-ns",
+			},
+		}
+		for nadKey, entry := range networks {
+			var err error
+			pod.Annotations, err = util.MarshalPodAnnotation(pod.Annotations, entry, nadKey)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		return pod
+	}
+
+	const nadKey = "foo-ns/localnet-nad"
+	var (
+		// this network's entry as the CNI first writes it, before the DHCP
+		// exchange, and after patching the learned lease into it
+		dhcpMACOnly = &util.PodAnnotation{
+			MAC:      ovntest.MustParseMAC("0a:58:fd:98:00:01"),
+			Role:     types.NetworkRoleSecondary,
+			IPAMMode: types.IPAMTypeDHCP,
+		}
+		dhcpLeased = &util.PodAnnotation{
+			IPs:      ovntest.MustParseIPNets("10.1.192.102/24"),
+			MAC:      ovntest.MustParseMAC("0a:58:fd:98:00:01"),
+			Gateways: ovntest.MustParseIPs("10.1.192.1"),
+			Role:     types.NetworkRoleSecondary,
+			IPAMMode: types.IPAMTypeDHCP,
+		}
+		// the default network's entry every multi-homed pod carries alongside
+		defaultNetEntry = &util.PodAnnotation{
+			IPs:  ovntest.MustParseIPNets("10.244.1.5/24"),
+			MAC:  ovntest.MustParseMAC("0a:58:0a:f4:01:05"),
+			Role: types.NetworkRolePrimary,
+		}
+	)
+
+	dhcpPodNetworkUpdated := func(ipamType string, oldNetworks, newNetworks podNetworks) bool {
+		bsnc := newController(ipamType)
+		var oldPod *corev1.Pod
+		if oldNetworks != nil {
+			oldPod = podWithNetworks(oldNetworks)
+		}
+		return bsnc.dhcpPodNetworkUpdated(oldPod, podWithNetworks(newNetworks))
+	}
+
+	DescribeTable("re-triggers port processing when this network's entry is added or updated",
+		func(ipamType string, oldNetworks, newNetworks podNetworks) {
+			Expect(dhcpPodNetworkUpdated(ipamType, oldNetworks, newNetworks)).To(BeTrue())
+		},
+		Entry("when the annotation gains the DHCP-learned IPs",
+			types.IPAMTypeDHCP, podNetworks{nadKey: dhcpMACOnly}, podNetworks{nadKey: dhcpLeased}),
+		// the CNI clears the stale lease at the start of a repeat ADD so the
+		// port security is relaxed to MAC-only for the new DHCP exchange
+		Entry("when the CNI clears the previous lease on a repeat ADD",
+			types.IPAMTypeDHCP, podNetworks{nadKey: dhcpLeased}, podNetworks{nadKey: dhcpMACOnly}),
+		Entry("on the CNI lease patch of this network's entry in a multi-homed annotation",
+			types.IPAMTypeDHCP,
+			podNetworks{nadKey: dhcpMACOnly, "default": defaultNetEntry},
+			podNetworks{nadKey: dhcpLeased, "default": defaultNetEntry}),
+	)
+
+	DescribeTable("does not re-trigger port processing",
+		func(ipamType string, oldNetworks, newNetworks podNetworks) {
+			Expect(dhcpPodNetworkUpdated(ipamType, oldNetworks, newNetworks)).To(BeFalse())
+		},
+		Entry("when the annotation is unchanged",
+			types.IPAMTypeDHCP, podNetworks{nadKey: dhcpLeased}, podNetworks{nadKey: dhcpLeased}),
+		Entry("on non-DHCP networks",
+			"", podNetworks{nadKey: dhcpMACOnly}, podNetworks{nadKey: dhcpLeased}),
+		Entry("without an old pod",
+			types.IPAMTypeDHCP, nil, podNetworks{nadKey: dhcpLeased}),
+		Entry("when only another network's entry changes",
+			types.IPAMTypeDHCP,
+			podNetworks{nadKey: dhcpMACOnly},
+			podNetworks{nadKey: dhcpMACOnly, "default": defaultNetEntry}),
+		// nothing legitimately removes a DHCP entry from a live pod, and
+		// reprocessing the port without its annotation would only churn
+		Entry("when this network's entry is removed",
+			types.IPAMTypeDHCP, podNetworks{nadKey: dhcpLeased}, podNetworks{}),
+	)
+})
+
+var _ = Describe("localnet DHCP IPAM pod lifecycle", func() {
+	const (
+		namespaceName = "foo-ns"
+		nadName       = "localnet-nad"
+		networkName   = "localnet-net"
+		nodeName      = "node1"
+		chassisID     = "chassis-node1"
+		podName       = "bar-pod"
+		nadKey        = namespaceName + "/" + nadName
+		podMAC        = "0a:58:fd:98:00:01"
+		podIP         = "10.1.192.102"
+
+		macOnlyAnnotation = `{"foo-ns/localnet-nad":{"mac_address":"0a:58:fd:98:00:01","role":"secondary","ipam_mode":"dhcp"}}`
+		leasedAnnotation  = `{"foo-ns/localnet-nad":{"ip_addresses":["10.1.192.102/24"],"mac_address":"0a:58:fd:98:00:01","gateway_ips":["10.1.192.1"],"role":"secondary","ipam_mode":"dhcp"}}`
+	)
+
+	BeforeEach(func() {
+		Expect(config.PrepareTestConfig()).To(Succeed())
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+	})
+
+	It("creates the LSP with the CNI-minted MAC and tightens it after the DHCP lease patch", func() {
+		nad := ovntest.GenerateNADWithConfig(nadName, namespaceName, fmt.Sprintf(`
+{
+        "cniVersion": "1.0.0",
+        "name": %q,
+        "type": "ovn-k8s-cni-overlay",
+        "topology": "localnet",
+        "netAttachDefName": %q,
+        "ipam": {"type": "dhcp"}
+}
+`, networkName, nadKey))
+		ovntest.AnnotateNADWithNetworkID("3", nad)
+		netInfo, err := util.ParseNADInfo(nad)
+		Expect(err).NotTo(HaveOccurred())
+		switchName := netInfo.GetNetworkScopedName(types.OVNLocalnetSwitch)
+
+		logicalSwitch := &nbdb.LogicalSwitch{
+			UUID: switchName + "-UUID",
+			Name: switchName,
+		}
+
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: namespaceName,
+				Name:      podName,
+				UID:       podName,
+				Annotations: map[string]string{
+					nettypes.NetworkAttachmentAnnot: nadKey,
+					types.OvnPodAnnotationName:      macOnlyAnnotation,
+				},
+			},
+			Spec:   corev1.PodSpec{NodeName: nodeName},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+
+		fakeOVN := NewFakeOVN(false, nodeName)
+		fakeOVN.startWithDBSetup(
+			libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{logicalSwitch}},
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        nodeName,
+					Annotations: map[string]string{"k8s.ovn.org/node-chassis-id": chassisID},
+				},
+			},
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName}},
+			pod,
+			&nettypes.NetworkAttachmentDefinitionList{Items: []nettypes.NetworkAttachmentDefinition{*nad}},
+		)
+		DeferCleanup(fakeOVN.shutdown)
+
+		Expect(fakeOVN.NewUserDefinedNetworkController(nad)).To(Succeed())
+		controller, ok := fakeOVN.userDefinedNetworkControllers[networkName]
+		Expect(ok).To(BeTrue())
+		bnc := controller.bnc
+
+		Expect(bnc.lsManager.AddOrUpdateSwitch(switchName, nil, nil)).To(Succeed())
+
+		Expect(bnc.WatchPods()).To(Succeed())
+
+		portName := util.GetUserDefinedNetworkLogicalPortName(namespaceName, podName, nadKey)
+		newExpectedLSP := func(addresses string) *nbdb.LogicalSwitchPort {
+			return &nbdb.LogicalSwitchPort{
+				UUID:         portName + "-UUID",
+				Name:         portName,
+				Addresses:    []string{addresses},
+				PortSecurity: []string{addresses},
+				ExternalIDs: map[string]string{
+					"pod":                    "true",
+					"namespace":              namespaceName,
+					types.NetworkExternalID:  networkName,
+					types.NADExternalID:      nadKey,
+					types.TopologyExternalID: types.LocalnetTopology,
+				},
+				Options: map[string]string{
+					"requested-chassis": chassisID,
+					"iface-id-ver":      podName,
+				},
+			}
+		}
+		expectedSwitch := &nbdb.LogicalSwitch{
+			UUID:  switchName + "-UUID",
+			Name:  switchName,
+			Ports: []string{portName + "-UUID"},
+		}
+
+		By("the pod add creates the LSP with just the MAC Address")
+		Eventually(fakeOVN.nbClient).Should(libovsdbtest.HaveData(expectedSwitch, newExpectedLSP(podMAC)))
+
+		By("the CNI patches the DHCP-learned IP into the pod-networks annotation and the pod-update event tightens the LSP to MAC+IP")
+		updatedPod, err := fakeOVN.fakeClient.KubeClient.CoreV1().Pods(namespaceName).
+			Get(context.Background(), podName, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		updatedPod.Annotations[types.OvnPodAnnotationName] = leasedAnnotation
+		// the fake clientset doesn't bump ResourceVersion; informers need it
+		// to change to deliver the update event
+		updatedPod.ResourceVersion = "42"
+		_, err = fakeOVN.fakeClient.KubeClient.CoreV1().Pods(namespaceName).
+			Update(context.Background(), updatedPod, metav1.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(fakeOVN.nbClient).Should(libovsdbtest.HaveData(expectedSwitch, newExpectedLSP(podMAC+" "+podIP)))
+	})
+})
 
 // nadKeyNameOverlay keeps GetPrimaryNADForNamespace (and thus namespace-informer
 // NotFound) on the wrapped manager, while allowing tests to claim a NAD key.
