@@ -33,6 +33,14 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 )
 
+func init() {
+	// Disable VF collection for package-level link operations; it is costly on PFs
+	// with many VFs and unnecessary.
+	if err := netlink.ConfigureHandle(netlink.HandleOptions{DisableVFInfoCollection: true}); err != nil {
+		panic(fmt.Sprintf("failed to configure netlink package handle: %v", err))
+	}
+}
+
 type NetLinkOps interface {
 	LinkList() ([]netlink.Link, error)
 	LinkByName(ifaceName string) (netlink.Link, error)
@@ -59,6 +67,7 @@ type NetLinkOps interface {
 	RouteAdd(route *netlink.Route) error
 	RouteReplace(route *netlink.Route) error
 	RouteListFiltered(family int, filter *netlink.Route, filterMask uint64) ([]netlink.Route, error)
+	RouteListFilteredIter(family int, filter *netlink.Route, filterMask uint64, f func(netlink.Route) bool) error
 	RuleListFiltered(family int, filter *netlink.Rule, filterMask uint64) ([]netlink.Rule, error)
 	RuleAdd(rule *netlink.Rule) error
 	RuleDel(rule *netlink.Rule) error
@@ -97,6 +106,28 @@ type defaultNetLinkOps struct {
 var netLinkOps NetLinkOps = &defaultNetLinkOps{}
 
 // SetNetLinkOpMockInst method would be used by unit tests in other packages
+// LinkByNameOrAlias returns the link named name, falling back to the link
+// whose alias matches name. Callers that rename a link record its original
+// name as the alias so it can be found and renamed back later; name-based
+// resolution (e.g. simulated DPU netdevices, which have no PCI identity)
+// needs the fallback to survive such renames.
+func LinkByNameOrAlias(name string) (netlink.Link, error) {
+	link, err := GetNetLinkOps().LinkByName(name)
+	if err != nil && GetNetLinkOps().IsLinkNotFoundError(err) {
+		links, listErr := GetNetLinkOps().LinkList()
+		if listErr != nil {
+			return nil, fmt.Errorf("link %s not found and listing links failed: %v", name, listErr)
+		}
+		for _, l := range links {
+			if attrs := l.Attrs(); attrs != nil && attrs.Alias == name {
+				klog.Infof("Resolved netdevice %s by alias on link %s", name, attrs.Name)
+				return l, nil
+			}
+		}
+	}
+	return link, err
+}
+
 func SetNetLinkOpMockInst(mockInst NetLinkOps) {
 	netLinkOps = mockInst
 }
@@ -234,6 +265,10 @@ func (defaultNetLinkOps) RouteReplace(route *netlink.Route) error {
 
 func (defaultNetLinkOps) RouteListFiltered(family int, filter *netlink.Route, filterMask uint64) ([]netlink.Route, error) {
 	return netlink.RouteListFiltered(family, filter, filterMask)
+}
+
+func (defaultNetLinkOps) RouteListFilteredIter(family int, filter *netlink.Route, filterMask uint64, f func(netlink.Route) bool) error {
+	return netlink.RouteListFilteredIter(family, filter, filterMask, f)
 }
 
 func (defaultNetLinkOps) RuleListFiltered(family int, filter *netlink.Rule, filterMask uint64) ([]netlink.Rule, error) {
